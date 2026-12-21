@@ -13,7 +13,9 @@ iteration uses a cursor. Save positions with `tell()` and restore them with
 positions for BAM, BCF and BGZF VCF, and byte offsets for plain VCF.
 Indexed queries use separate streams. For VCF, an index can supply contig
 names absent from the source header. The original header stays unchanged.
-BCF still requires its header dictionary. Close writers explicitly or use `with`.
+The VCF parser uses the reserved integer type for undeclared INFO/END
+when decoding records and building indexes. Explicit definitions take
+precedence. BCF still requires its header dictionary. Close writers explicitly or use `with`.
 
 ## Selecting and checking variants
 

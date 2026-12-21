@@ -12,3 +12,23 @@ pub mod query;
 pub mod sort;
 pub mod stats;
 pub mod view;
+
+/// Supply the reserved integer END type while parsing text VCF. Keep
+/// explicit definitions intact and never edit a BCF dictionary.
+pub(crate) fn vcf_read_header(mut h: noodles::vcf::Header) -> noodles::vcf::Header {
+    use noodles::vcf::header::record::value::{
+        map::{
+            info::{Number, Type},
+            Info,
+        },
+        Map,
+    };
+    h.infos_mut().entry("END".into()).or_insert_with(|| {
+        Map::<Info>::new(
+            Number::Count(1),
+            Type::Integer,
+            "End position of the variant",
+        )
+    });
+    h
+}

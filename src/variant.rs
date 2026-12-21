@@ -248,6 +248,11 @@ impl VariantFile {
                 ($fmt:ident, $reader:expr) => {{
                     let mut reader = $reader;
                     let source = reader.read_header()?;
+                    let source = if self.is_bcf() {
+                        source
+                    } else {
+                        crate::tools::bcftools::vcf_read_header(source)
+                    };
                     if let Some(p) = &self.projection {
                         p.check(&source)?;
                     }
@@ -314,8 +319,12 @@ impl VariantFile {
         };
         let start = reader.tell()?;
         let stream = VariantStream {
+            source: if matches!(&reader, Source::Bcf(_)) {
+                header.clone()
+            } else {
+                crate::tools::bcftools::vcf_read_header(header.clone())
+            },
             reader,
-            source: header.clone(),
             start,
         };
         Ok(Self {

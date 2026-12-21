@@ -21,6 +21,7 @@ versioning follows [SemVer](https://semver.org/) starting at v0.3.0.
 - Detect compressed FASTX by signature, handle wrapped FASTQ and reject
   truncated records and mismatched quality lengths.
 - Resolve VCF contig names from TBI or CSI when the header omits them.
+  Treat undeclared VCF INFO/END as an integer to preserve variant spans.
 - Use four workers by default in the Python depth CLI.
 
 

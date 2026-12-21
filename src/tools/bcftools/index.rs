@@ -55,26 +55,19 @@ fn index_path(input: &Path, kind: IndexKind) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Build a TBI index for a bgzipped VCF file.
-fn build_tbi(input: &Path) -> io::Result<tabix::Index> {
-    match vcf::fs::index(input)? {
-        vcf::Index::Tabix(index) => Ok(index),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "reference too long for TBI, use CSI",
-        )),
-    }
-}
-
-fn build_csi_vcfgz(input: &Path) -> io::Result<csi::Index> {
+/// Index both formats with the same span semantics as the VCF reader.
+fn build_vcf_index(input: &Path, format: vcf::index::Format) -> io::Result<vcf::Index> {
     use csi::binning_index::index::reference_sequence::bin::Chunk;
     let mut reader =
         vcf::io::Reader::new(bgzf::io::Reader::new(BufReader::new(File::open(input)?)));
-    let header = reader.read_header()?;
-    let mut indexer = vcf::index::Indexer::builder()
-        .set_format(vcf::index::Format::Csi)
-        .build()
-        .map_err(io::Error::other)?;
+    let header = super::vcf_read_header(reader.read_header()?);
+    let mut builder = vcf::index::Indexer::builder().set_format(format);
+    if let Some(len) = header.contigs().values().filter_map(|c| c.length()).max() {
+        let max = noodles::core::Position::new(len)
+            .ok_or_else(|| io::Error::other("zero reference length"))?;
+        builder = builder.set_max_position_hint(max);
+    }
+    let mut indexer = builder.build().map_err(io::Error::other)?;
     let mut record = vcf::Record::default();
     let mut start = reader.get_ref().virtual_position();
     while reader.read_record(&mut record)? != 0 {
@@ -93,10 +86,7 @@ fn build_csi_vcfgz(input: &Path) -> io::Result<csi::Index> {
             .map_err(io::Error::other)?;
         start = stop;
     }
-    match indexer.build() {
-        vcf::Index::Csi(idx) => Ok(idx),
-        _ => Err(io::Error::other("expected CSI")),
-    }
+    Ok(indexer.build())
 }
 
 /// Build a CSI index for a BCF file.
@@ -132,7 +122,9 @@ pub fn index_native(input: &str, kind: IndexKind, force: bool) -> io::Result<Pat
 
     match (fmt, kind) {
         (InputKind::VcfGz, IndexKind::Tbi) => {
-            let idx = build_tbi(path)?;
+            let vcf::Index::Tabix(idx) = build_vcf_index(path, vcf::index::Format::Tabix)? else {
+                return Err(io::Error::other("expected TBI"));
+            };
             index_output::write(path, &out_path, force, |file| {
                 let mut writer = tabix::io::Writer::new(file);
                 writer.write_index(&idx)?;
@@ -141,7 +133,9 @@ pub fn index_native(input: &str, kind: IndexKind, force: bool) -> io::Result<Pat
             })?;
         }
         (InputKind::VcfGz, IndexKind::Csi) => {
-            let idx = build_csi_vcfgz(path)?;
+            let vcf::Index::Csi(idx) = build_vcf_index(path, vcf::index::Format::Csi)? else {
+                return Err(io::Error::other("expected CSI"));
+            };
             index_output::write(path, &out_path, force, |file| {
                 let mut writer = csi::io::Writer::new(file);
                 writer.write_index(&idx)?;

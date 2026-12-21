@@ -411,3 +411,34 @@ d\t9\t.\tT\tC\t.\tPASS\t.
             f.fetch("absent", 0, 1)
         with pytest.raises(ValueError):
             f.fetch("absent", 0, 0)
+
+
+@pytest.mark.parametrize("csi", [False, True])
+def test_undeclared_reserved_end_is_numeric_for_read_index_and_fetch(tmp_path, csi):
+    from rubam.tools import bcftools
+
+    src = str(tmp_path / "input.vcf")
+    dest = str(tmp_path / "input.vcf.gz")
+    Path(src).write_bytes(b"""##fileformat=VCFv4.2
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO
+c\t4\t.\tA\t<DEL>\t.\tPASS\tEND=40000
+""")
+    with rubam.VariantFile(src) as f, rubam.VariantFile(dest, "wz", header=f.header) as w:
+        r = next(iter(f))
+        assert r.stop == 40000
+        assert r.info["END"] == 40000
+        w.write(r)
+    bcftools.index(dest, csi=csi)
+    with rubam.VariantFile(dest, drop_samples=True) as f:
+        assert [r.stop for r in f.fetch("c", 39999, 40000)] == [40000]
+        assert not list(f.fetch("c", 40000, 40001))
+
+
+def test_undeclared_end_cannot_hide_invalid_numbers(tmp_path):
+    p = tmp_path / "input.vcf"
+    p.write_bytes(b"""##fileformat=VCFv4.2
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO
+c\t4\t.\tA\t<DEL>\t.\tPASS\tEND=bad
+""")
+    with rubam.VariantFile(str(p)) as f, pytest.raises(OSError):
+        next(iter(f))

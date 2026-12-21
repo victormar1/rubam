@@ -231,6 +231,11 @@ pub fn view_native(
         )
     };
     let mut header = source.clone();
+    let source = if input.ends_with(".bcf") {
+        source
+    } else {
+        super::vcf_read_header(source)
+    };
     // 2. Parse region filter.
     let region_filter: Option<(String, Option<(usize, usize)>)> =
         region.map(parse_region).transpose()?;
