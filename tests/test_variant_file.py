@@ -1,6 +1,7 @@
 """Smoke tests for the v0.3 VariantFile / VariantRecord."""
 
 import rubam
+from _wsl_probe import wsl_usable
 
 
 _TINY_VCF = """##fileformat=VCFv4.3
@@ -214,15 +215,18 @@ def _build_indexed_vcf(tmp_path_factory):
         # Native bgzip / tabix available (Linux CI or WSL shell)
         subprocess.check_call(["bgzip", "-c", str(plain)], stdout=open(str(gz), "wb"))
         subprocess.check_call(["tabix", "-p", "vcf", str(gz)])
-    elif shutil.which("wsl") is not None:
+    elif wsl_usable():
         cmd = (
             f"bgzip -c {_to_wsl(plain)} > {_to_wsl(gz)} && "
             f"tabix -p vcf {_to_wsl(gz)}"
         )
-        result = subprocess.run(
-            ["wsl", "-d", "Ubuntu", "bash", "-lc", cmd],
-            capture_output=True,
-        )
+        try:
+            result = subprocess.run(
+                ["wsl", "-d", "Ubuntu", "bash", "-lc", cmd],
+                capture_output=True, timeout=30,
+            )
+        except subprocess.TimeoutExpired:
+            pytest.skip("WSL bgzip/tabix timed out")
         if result.returncode != 0:
             pytest.skip("bgzip/tabix not available in WSL")
     else:

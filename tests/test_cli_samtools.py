@@ -144,9 +144,8 @@ def test_samtools_faidx_index_only_no_region(tmp_path):
     assert os.path.exists(fai) and os.path.getsize(fai) > 0
 
 
-def test_samtools_calmd_emits_bam_to_stdout(tmp_path):
-    fa = tmp_path / "ref.fa"
-    fa.write_text(">chr1\n" + "N" * 250_000_000 + "\n")
+def test_samtools_calmd_emits_bam_to_stdout(calmd_reference):
+    fa = calmd_reference
     # Build the .fai first
     r = run("faidx", str(fa))
     assert r.returncode == 0, r.stderr

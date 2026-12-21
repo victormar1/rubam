@@ -8,12 +8,9 @@ import rubam.tools
 EXAMPLE_BAM = str(Path(__file__).parent / "example.bam")
 
 
-def test_calmd_runs_and_emits_bam():
+def test_calmd_runs_and_emits_bam(calmd_reference):
     with tempfile.TemporaryDirectory() as td:
-        fa = os.path.join(td, "ref.fa")
-        with open(fa, "w") as f:
-            f.write(">chr1\n")
-            f.write("N" * 250_000_000 + "\n")
+        fa = calmd_reference
         rubam.tools.faidx(fa)
         out = os.path.join(td, "with_md.bam")
         rubam.tools.calmd(EXAMPLE_BAM, fa, output=out)
@@ -23,14 +20,11 @@ def test_calmd_runs_and_emits_bam():
         assert n > 0
 
 
-def test_calmd_inserts_NM_tag():
+def test_calmd_inserts_NM_tag(calmd_reference):
     """NM tag should be present on every record after calmd, even if some
     inputs already had it (replaced)."""
     with tempfile.TemporaryDirectory() as td:
-        fa = os.path.join(td, "ref.fa")
-        with open(fa, "w") as f:
-            f.write(">chr1\n")
-            f.write("N" * 250_000_000 + "\n")
+        fa = calmd_reference
         rubam.tools.faidx(fa)
         out = os.path.join(td, "with_md.bam")
         rubam.tools.calmd(EXAMPLE_BAM, fa, output=out)
