@@ -1,5 +1,6 @@
 //! `bcftools index` — TBI for VCF.gz, CSI for BCF / VCF.gz.
 
+use crate::tools::index_output;
 use std::fs::File;
 use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
@@ -138,15 +139,30 @@ pub fn index_native(input: &str, kind: IndexKind, force: bool) -> io::Result<Pat
     match (fmt, kind) {
         (InputKind::VcfGz, IndexKind::Tbi) => {
             let idx = build_tbi(path)?;
-            tabix::fs::write(&out_path, &idx)?;
+            index_output::write(path, &out_path, force, |file| {
+                let mut writer = tabix::io::Writer::new(file);
+                writer.write_index(&idx)?;
+                writer.into_inner().finish()?;
+                Ok(())
+            })?;
         }
         (InputKind::VcfGz, IndexKind::Csi) => {
             let idx = build_csi_vcfgz(path)?;
-            csi::fs::write(&out_path, &idx)?;
+            index_output::write(path, &out_path, force, |file| {
+                let mut writer = csi::io::Writer::new(file);
+                writer.write_index(&idx)?;
+                writer.into_inner().finish()?;
+                Ok(())
+            })?;
         }
         (InputKind::Bcf, IndexKind::Csi) => {
             let idx = build_csi_bcf(path)?;
-            csi::fs::write(&out_path, &idx)?;
+            index_output::write(path, &out_path, force, |file| {
+                let mut writer = csi::io::Writer::new(file);
+                writer.write_index(&idx)?;
+                writer.into_inner().finish()?;
+                Ok(())
+            })?;
         }
         (InputKind::Bcf, IndexKind::Tbi) => {
             // Already rejected above, but keep exhaustive match

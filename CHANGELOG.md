@@ -10,6 +10,8 @@ versioning follows [SemVer](https://semver.org/) starting at v0.3.0.
 
 ### Fixed
 
+- Protect index creation against input aliases and failed writes. Regenerate
+  the out-of-date index of the synthetic compatibility BAM.
 - Protect coordinate-sorted BAM merges against incompatible headers, invalid mate
   IDs, dangling groups, incomplete streams, input aliases and failed writes.
 - Distinguish an omitted BAM end from zero. Use zero-based half-open VariantFile

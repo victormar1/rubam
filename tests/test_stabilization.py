@@ -111,3 +111,42 @@ c\t10\t.\tA\tT\t.\tPASS\t.
             assert [r.position for r in f.fetch("c", a, b)] == expected
         with pytest.raises(ValueError):
             f.fetch("c", 2, 1)
+
+
+@pytest.mark.parametrize("relative", ["fixtures/smoke.bam", "fixtures/pysam_parity.bam",
+                                      "data/harmos_compat.bam", "example.bam"])
+def test_bundled_indexes_agree_with_sequential_reads(relative):
+    with rubam.AlignmentFile(ROOT / relative, "rb") as f:
+        reads = list(f)
+        for chrom in f.references:
+            expected = [(r.query_name, r.reference_start) for r in reads if r.reference_name == chrom]
+            assert [(r.query_name, r.reference_start) for r in f.fetch(chrom)] == expected
+
+
+def test_index_never_overwrites_data_alias(tmp_path):
+    src = tmp_path / "input.bam"
+    shutil.copyfile(BAM, src)
+    os.link(src, str(src) + ".bai")
+    with pytest.raises(OSError):
+        rubam.tools.index(str(src))
+    assert src.read_bytes() == Path(BAM).read_bytes()
+
+
+@pytest.mark.parametrize("ext", [".tbi", ".csi"])
+def test_variant_index_never_overwrites_data_alias(tmp_path, ext):
+    from rubam.tools import bcftools
+
+    src = tmp_path / "input.vcf.gz"
+    shutil.copyfile(VCF, src)
+    os.link(src, str(src) + ext)
+    with pytest.raises((OSError, ValueError), match="alias"):
+        bcftools.index(str(src), csi=ext == ".csi", force=True)
+    assert src.read_bytes() == Path(VCF).read_bytes()
+
+
+def test_faidx_rejects_data_alias(tmp_path):
+    src = tmp_path / "ref.fa"
+    src.write_bytes(b">chr1\nACGT\n")
+    os.link(src, str(src) + ".fai")
+    with pytest.raises(OSError, match="alias"):
+        rubam.tools.faidx(str(src))
