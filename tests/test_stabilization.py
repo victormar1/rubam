@@ -111,3 +111,34 @@ c\t10\t.\tA\tT\t.\tPASS\t.
             assert [r.position for r in f.fetch("c", a, b)] == expected
         with pytest.raises(ValueError):
             f.fetch("c", 2, 1)
+
+
+def test_md_deletion_insertion_and_refskip():
+    with rubam.AlignmentFile(BAM, "rb") as f:
+        rec = rubam.AlignedSegment.fromstring(
+            "a\t0\tchr1\t2\t60\t1S2M1I1D2N1M\t*\t0\t0\tTACGT\tIIIII\tMD:Z:1G0^A1\tNM:i:3",
+            f.header)
+        assert rec.get_reference_sequence() == "AgAT"
+        assert rec.get_aligned_pairs(with_seq=True) == [
+            (0, None, None), (1, 1, "A"), (2, 2, "g"), (3, None, None),
+            (None, 3, "A"), (None, 4, None), (None, 5, None), (4, 6, "T")]
+        assert rec.get_aligned_pairs(matches_only=True, with_seq=True)[-1] == (4, 6, "T")
+        rec.set_tag("MD", "17")
+        with pytest.raises(ValueError):
+            rec.get_reference_sequence()
+
+
+@pytest.mark.parametrize("code", list("bBhHiIf"))
+def test_bam_array_roundtrip(tmp_path, code):
+    from array import array
+    path = str(tmp_path / "out.bam")
+    values = array(code, [0, 3, 5])
+    with rubam.AlignmentFile(BAM, "rb") as src:
+        r = next(iter(src))
+        r.set_tag("XA", values)
+        assert r.get_tag("XA") == values
+        with rubam.AlignmentFile(path, "wb", template=src) as w:
+            w.write(r)
+    with rubam.AlignmentFile(path, "rb") as f:
+        saved = next(iter(f)).get_tag("XA")
+        assert saved == values and saved.typecode == code

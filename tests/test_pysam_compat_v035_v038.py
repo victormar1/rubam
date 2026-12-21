@@ -231,9 +231,9 @@ class TestAlignedSegmentCIGARMethods:
             assert q is not None and r is not None
 
     def test_get_cigar_stats_shape(self, seg):
-        op_counts, base_counts = seg.get_cigar_stats()
-        assert len(op_counts) == 11
-        assert len(base_counts) == 11
+        bases, blocks = seg.get_cigar_stats()
+        assert list(bases) == [100] + [0] * 10
+        assert list(blocks) == [1] + [0] * 10
 
     def test_blocks_positions_aligned_pairs(self, seg):
         assert seg.blocks == seg.get_blocks()
@@ -355,11 +355,19 @@ class TestAlignedSegmentMisc:
         d = dict(seg.modified_bases_forward)
         assert isinstance(d, dict)
 
-    def test_get_reference_sequence_length_matches_alen(self, seg):
-        ref = seg.get_reference_sequence()
-        # Fallback returns "N"*alen when no FASTA repo
-        if seg.alen:
-            assert len(ref) == seg.alen
+    def test_no_md_means_no_reference(self, seg):
+        with pytest.raises(ValueError, match="MD"):
+            seg.get_reference_sequence()
+        with pytest.raises(ValueError, match="MD"):
+            seg.get_aligned_pairs(with_seq=True)
+
+    def test_real_md_and_nm(self):
+        with rubam.AlignmentFile(str(Path(__file__).parent / "example.bam"), "rb") as f:
+            rec = next(iter(f))
+            assert rec.get_cigar_stats()[0][10] == 1
+            seq = rec.get_reference_sequence()
+            assert seq == rec.query_sequence[:3] + "g" + rec.query_sequence[4:]
+            assert rec.get_aligned_pairs(with_seq=True)[3] == (3, rec.reference_start + 3, "g")
 
 
 # --- VariantFile metadata ----------------------------------------------------

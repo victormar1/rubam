@@ -299,8 +299,10 @@ fn sub_calmd(args: &[String]) -> i32 {
 
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    let mut writer = noodles::bam::io::Writer::new(noodles::bgzf::io::Writer::new(&mut out));
-    if let Err(e) = rubam::tools::calmd::calmd_native_to(&input, &reference, &mut writer) {
+    let mut writer = noodles::bam::io::Writer::new(&mut out);
+    if let Err(e) = rubam::tools::calmd::calmd_native_to(&input, &reference, &mut writer)
+        .and_then(|_| writer.into_inner().finish().map(|_| ()))
+    {
         eprintln!("calmd: {e}");
         return 1;
     }

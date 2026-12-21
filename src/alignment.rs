@@ -42,7 +42,12 @@ fn tag_value_to_py<'py>(py: Python<'py>, v: TagValue<'_>) -> PyResult<Bound<'py,
             .into_owned()
             .into_pyobject(py)?
             .into_any(),
-        V::Array(_arr) => PyList::empty(py).into_any(),
+        V::Array(a) => {
+            return record_buf_value_to_py(
+                py,
+                &noodles::sam::alignment::record_buf::data::field::Value::Array(a.try_into()?),
+            )
+        }
     })
 }
 
@@ -69,7 +74,19 @@ fn record_buf_value_to_py<'py>(
             .into_owned()
             .into_pyobject(py)?
             .into_any(),
-        BufV::Array(_) => PyList::empty(py).into_any(),
+        BufV::Array(a) => {
+            use noodles::sam::alignment::record_buf::data::field::value::Array;
+            let make = py.import("array")?.getattr("array")?;
+            match a {
+                Array::Int8(a) => make.call1(("b", PyList::new(py, a)?))?,
+                Array::UInt8(a) => make.call1(("B", PyList::new(py, a)?))?,
+                Array::Int16(a) => make.call1(("h", PyList::new(py, a)?))?,
+                Array::UInt16(a) => make.call1(("H", PyList::new(py, a)?))?,
+                Array::Int32(a) => make.call1(("i", PyList::new(py, a)?))?,
+                Array::UInt32(a) => make.call1(("I", PyList::new(py, a)?))?,
+                Array::Float(a) => make.call1(("f", PyList::new(py, a)?))?,
+            }
+        }
     })
 }
 
@@ -195,6 +212,19 @@ fn py_to_tag_value(
     obj: &Bound<'_, PyAny>,
 ) -> PyResult<noodles::sam::alignment::record_buf::data::field::Value> {
     use noodles::sam::alignment::record_buf::data::field::Value as BufV;
+    if let Ok(code) = obj.getattr("typecode") {
+        use noodles::sam::alignment::record_buf::data::field::value::Array;
+        return Ok(BufV::Array(match code.extract::<String>()?.as_str() {
+            "b" => Array::Int8(obj.extract()?),
+            "B" => Array::UInt8(obj.extract()?),
+            "h" => Array::Int16(obj.extract()?),
+            "H" => Array::UInt16(obj.extract()?),
+            "i" => Array::Int32(obj.extract()?),
+            "I" => Array::UInt32(obj.extract()?),
+            "f" => Array::Float(obj.extract()?),
+            _ => return Err(PyValueError::new_err("unsupported BAM array typecode")),
+        }));
+    }
     // bool must be checked before int because bool is a subclass of int in Python.
     if obj.is_instance_of::<pyo3::types::PyBool>() {
         let b: bool = obj.extract()?;
@@ -2644,7 +2674,36 @@ impl AlignedSegment {
                         f.into_pyobject(py)?.into_any()
                     }
                     "Z" | "H" | "A" => val.into_pyobject(py)?.into_any(),
-                    "B" => continue, // arrays — skip for now
+                    "B" => {
+                        let mut parts = val.split(',');
+                        let kind = match parts.next().unwrap_or("") {
+                            "c" => "b",
+                            "C" => "B",
+                            "s" => "h",
+                            "S" => "H",
+                            "i" => "i",
+                            "I" => "I",
+                            "f" => "f",
+                            _ => return Err(PyValueError::new_err("invalid BAM array type")),
+                        };
+                        let values = PyList::empty(py);
+                        for part in parts {
+                            if kind == "f" {
+                                values.append(
+                                    part.parse::<f32>()
+                                        .map_err(|_| PyValueError::new_err("invalid float"))?,
+                                )?;
+                            } else {
+                                values.append(
+                                    part.parse::<i64>()
+                                        .map_err(|_| PyValueError::new_err("invalid integer"))?,
+                                )?;
+                            }
+                        }
+                        py.import("array")?
+                            .getattr("array")?
+                            .call1((kind, values))?
+                    }
                     _ => continue,
                 };
                 seg.set_tag(name, &value)?;
@@ -2943,7 +3002,33 @@ impl AlignedSegment {
         matches_only: bool,
         with_seq: bool,
     ) -> PyResult<Py<PyAny>> {
-        let _ = with_seq;
+        let reference = if with_seq {
+            Some(self.get_reference_sequence()?)
+        } else {
+            None
+        };
+        let mut bases = reference.as_deref().unwrap_or("").chars();
+        let out = PyList::empty(py);
+        let mut append = |q: Option<usize>, r: Option<usize>, uses_md: bool| -> PyResult<()> {
+            let base = if uses_md && with_seq {
+                Some(
+                    bases
+                        .next()
+                        .ok_or_else(|| PyValueError::new_err("incomplete MD tag"))?,
+                )
+            } else {
+                None
+            };
+            if matches_only && (q.is_none() || r.is_none()) {
+                return Ok(());
+            }
+            if with_seq {
+                out.append((q, r, base))?;
+            } else {
+                out.append((q, r))?;
+            }
+            Ok(())
+        };
         let cig = match self.cigartuples()? {
             None => return Ok(Vec::<Py<PyAny>>::new().into_pyobject(py)?.into()),
             Some(c) => c,
@@ -2951,14 +3036,14 @@ impl AlignedSegment {
         let start = self.reference_start()?.unwrap_or(0);
         let mut q: usize = 0;
         let mut r: usize = start;
-        let mut pairs: Vec<(Option<usize>, Option<usize>)> = Vec::new();
+
         // pysam CIGAR ops: 0=M, 1=I, 2=D, 3=N, 4=S, 5=H, 6=P, 7==, 8=X.
         for (op, len) in cig {
             match op {
                 0 | 7 | 8 => {
                     // M/=/X
                     for _ in 0..len {
-                        pairs.push((Some(q), Some(r)));
+                        append(Some(q), Some(r), true)?;
                         q += 1;
                         r += 1;
                     }
@@ -2967,7 +3052,7 @@ impl AlignedSegment {
                     // I or S
                     for _ in 0..len {
                         if !matches_only {
-                            pairs.push((Some(q), None));
+                            append(Some(q), None, false)?;
                         }
                         q += 1;
                     }
@@ -2975,33 +3060,18 @@ impl AlignedSegment {
                 2 | 3 => {
                     // D or N
                     for _ in 0..len {
-                        if !matches_only {
-                            pairs.push((None, Some(r)));
-                        }
+                        append(None, Some(r), op == 2)?;
                         r += 1;
                     }
                 }
                 _ => { /* H, P: no-op */ }
             }
         }
-        // Encode into Python list of tuples
-        let out = pyo3::types::PyList::empty(py);
-        for (qp, rp) in pairs {
-            let t = pyo3::types::PyTuple::new(
-                py,
-                &[
-                    qp.map(|v| v as i64).into_pyobject(py)?.into_any(),
-                    rp.map(|v| v as i64).into_pyobject(py)?.into_any(),
-                ],
-            )?;
-            out.append(t)?;
-        }
         Ok(out.into())
     }
 
     /// pysam `get_cigar_stats()` — returns two lists of 11 elements:
-    /// (op_counts, base_counts) for ops M,I,D,N,S,H,P,=,X,B,NM.
-    /// We don't compute NM here (lookup tag if present).
+    /// (base_counts, op_counts) in MIDNSHP=XB order, with NM in the final base slot.
     fn get_cigar_stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
         let mut counts = [0u32; 11];
         let mut bases = [0u32; 11];
@@ -3023,9 +3093,12 @@ impl AlignedSegment {
                 bases[idx] += len as u32;
             }
         }
+        if self.has_tag("NM")? {
+            bases[10] = self.get_tag(py, "NM")?.extract()?;
+        }
         let oc = pyo3::types::PyList::new(py, &counts[..])?;
         let bc = pyo3::types::PyList::new(py, &bases[..])?;
-        pyo3::types::PyTuple::new(py, &[oc.into_any(), bc.into_any()])
+        pyo3::types::PyTuple::new(py, &[bc.into_any(), oc.into_any()])
     }
 
     /// pysam `get_forward_sequence()` — sequence in forward-strand orientation.
@@ -3471,15 +3544,92 @@ impl AlignedSegment {
     fn query(&self) -> PyResult<Option<String>> {
         self.query_alignment_sequence()
     }
-    /// pysam `get_reference_sequence()` — extract reference bases under
-    /// the aligned region. Without an attached reference FASTA we cannot
-    /// produce the actual bases; return the inferred region length as
-    /// `N`s as a defensible fallback (matches pysam behaviour when MD
-    /// tag is absent).
+    /// Reconstruct reference bases from the MD tag. Lower case denotes mismatches.
     fn get_reference_sequence(&self) -> PyResult<String> {
-        let s = self.reference_start()?.unwrap_or(0);
-        let e = self.reference_end()?.unwrap_or(s);
-        Ok("N".repeat(e.saturating_sub(s)))
+        let bad = || PyValueError::new_err("missing or inconsistent MD tag, CIGAR or sequence");
+        if !self.has_tag("MD")? {
+            return Err(bad());
+        }
+        let md: String = Python::attach(|py| self.get_tag(py, "MD")?.extract())?;
+        let seq = self.query_sequence()?.ok_or_else(bad)?;
+        let mut aligned = Vec::new();
+        let mut q = 0;
+        for (op, len) in self.cigartuples()?.ok_or_else(bad)? {
+            match op {
+                0 | 7 | 8 => {
+                    aligned.extend(
+                        seq.as_bytes()
+                            .get(q..q + len)
+                            .ok_or_else(bad)?
+                            .iter()
+                            .copied()
+                            .map(Some),
+                    );
+                    q += len;
+                }
+                1 | 4 => q += len,
+                2 => {
+                    if len > md.len() {
+                        return Err(bad());
+                    }
+                    aligned.resize(aligned.len() + len, None);
+                }
+                _ => {}
+            }
+        }
+        let mut cursor = aligned.into_iter();
+        let mut bases = String::new();
+        let mut bytes = md.bytes().peekable();
+        while bytes.peek().is_some() {
+            if !bytes.peek().is_some_and(u8::is_ascii_digit) {
+                return Err(bad());
+            }
+            let mut n = 0usize;
+            while let Some(b) = bytes.next_if(u8::is_ascii_digit) {
+                n = n
+                    .checked_mul(10)
+                    .and_then(|v| v.checked_add((b - b'0') as usize))
+                    .ok_or_else(bad)?;
+            }
+            if n > cursor.len() {
+                return Err(bad());
+            }
+            for _ in 0..n {
+                bases.push(
+                    cursor
+                        .next()
+                        .flatten()
+                        .ok_or_else(bad)?
+                        .to_ascii_uppercase() as char,
+                );
+            }
+            match bytes.next() {
+                None => break,
+                Some(b'^') => {
+                    if !bytes.peek().is_some_and(u8::is_ascii_uppercase) {
+                        return Err(bad());
+                    }
+                    while let Some(b) = bytes.next_if(u8::is_ascii_uppercase) {
+                        if cursor.next() != Some(None) {
+                            return Err(bad());
+                        }
+                        bases.push(b as char);
+                    }
+                }
+                Some(b) if b.is_ascii_uppercase() => {
+                    cursor.next().flatten().ok_or_else(bad)?;
+                    bases.push(b.to_ascii_lowercase() as char);
+                }
+                _ => return Err(bad()),
+            }
+            if bytes.peek().is_none() {
+                return Err(bad());
+            }
+        }
+        if cursor.next().is_some() || q != seq.len() || md.is_empty() {
+            return Err(bad());
+        }
+        Ok(bases)
     }
 }
 

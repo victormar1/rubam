@@ -24,13 +24,13 @@ pub enum Aux<'a> {
     Double(f64),
     String(&'a str),
     HexByteArray(&'a str),
-    ArrayI8(&'a [i8]),
-    ArrayU8(&'a [u8]),
-    ArrayI16(&'a [i16]),
-    ArrayU16(&'a [u16]),
-    ArrayI32(&'a [i32]),
-    ArrayU32(&'a [u32]),
-    ArrayFloat(&'a [f32]),
+    ArrayI8(Vec<i8>),
+    ArrayU8(Vec<u8>),
+    ArrayI16(Vec<i16>),
+    ArrayU16(Vec<u16>),
+    ArrayI32(Vec<i32>),
+    ArrayU32(Vec<u32>),
+    ArrayFloat(Vec<f32>),
 }
 
 /// Errors produced while looking up or decoding an aux tag.
@@ -51,8 +51,7 @@ pub enum AuxError {
 /// Scalar/string variants borrow directly from the noodles value, which itself
 /// borrows from the parent record. No allocation, no arena, no leak.
 ///
-/// Array variants will require an owned-vector arena (see `AuxArena` below)
-/// when they ship in v0.4; until then they return `AuxError::Unsupported`.
+/// Array variants own their decoded vectors.
 ///
 /// **v0.3.2 (Wave 3 of the major revision)**: the previous signature took
 /// `_arena: &'a AuxArena` and forced callers to leak a `Box<AuxArena>` to
@@ -82,13 +81,17 @@ pub(crate) fn aux_from_noodles<'a>(
             std::str::from_utf8(s.as_ref())
                 .map_err(|e| AuxError::Parse(tag_str.clone(), e.to_string()))?,
         ),
-        V::Array(_arr) => {
-            return Err(AuxError::Unsupported(
-                tag_str,
-                "array tags land in v0.4 with the proper owned-vector arena. \
-                 HARMOS does not currently use array tags in the SA-tag path."
-                    .to_string(),
-            ));
+        V::Array(arr) => {
+            use noodles::sam::alignment::record_buf::data::field::value::Array;
+            match Array::try_from(arr).map_err(|e| AuxError::Parse(tag_str, e.to_string()))? {
+                Array::Int8(v) => Aux::ArrayI8(v),
+                Array::UInt8(v) => Aux::ArrayU8(v),
+                Array::Int16(v) => Aux::ArrayI16(v),
+                Array::UInt16(v) => Aux::ArrayU16(v),
+                Array::Int32(v) => Aux::ArrayI32(v),
+                Array::UInt32(v) => Aux::ArrayU32(v),
+                Array::Float(v) => Aux::ArrayFloat(v),
+            }
         }
     })
 }
