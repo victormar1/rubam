@@ -223,7 +223,7 @@ fn split_one(
     use noodles::vcf::variant::record_buf::{AlternateBases, Samples};
 
     // --- Build new ALT bases ---
-    let new_alts = AlternateBases::from(vec![alt_str.to_string()]);
+    let new_alts = AlternateBases::from(vec![Some(alt_str.to_string())]);
 
     // --- Rebuild samples ---
     // Decompose via the From impl so we can access the raw value rows.
@@ -508,7 +508,12 @@ pub fn norm_native(
 
     for record in &records {
         // Collect ALT strings.
-        let alts: Vec<String> = record.alternate_bases().as_ref().iter().cloned().collect();
+        let alts: Vec<String> = record
+            .alternate_bases()
+            .as_ref()
+            .iter()
+            .map(|a| a.clone().unwrap_or_else(|| ".".into()))
+            .collect();
 
         // Decide whether to split.
         if split_multiallelic && alts.len() > 1 {
@@ -525,6 +530,7 @@ pub fn norm_native(
                         .as_ref()
                         .first()
                         .cloned()
+                        .flatten()
                         .unwrap_or_default();
 
                     if ref_b.len() != alt_b.len() {
@@ -534,7 +540,7 @@ pub fn norm_native(
                             *split_rec.variant_start_mut() = Position::try_from(new_pos).ok();
                             *split_rec.reference_bases_mut() = new_ref;
                             *split_rec.alternate_bases_mut() =
-                                vcf::variant::record_buf::AlternateBases::from(vec![new_alt]);
+                                vcf::variant::record_buf::AlternateBases::from(vec![Some(new_alt)]);
                             left_aligned += 1;
                         }
                     }
@@ -551,8 +557,12 @@ pub fn norm_native(
                 let chrom = out_rec.reference_sequence_name().to_string();
                 let pos = out_rec.variant_start().map(|p| p.get()).unwrap_or(1);
                 let ref_b = out_rec.reference_bases().to_string();
-                let alts_single: Vec<String> =
-                    out_rec.alternate_bases().as_ref().iter().cloned().collect();
+                let alts_single: Vec<String> = out_rec
+                    .alternate_bases()
+                    .as_ref()
+                    .iter()
+                    .map(|a| a.clone().unwrap_or_else(|| ".".into()))
+                    .collect();
 
                 if alts_single.len() == 1 {
                     let alt_b = &alts_single[0];
@@ -563,7 +573,7 @@ pub fn norm_native(
                             *out_rec.variant_start_mut() = Position::try_from(new_pos).ok();
                             *out_rec.reference_bases_mut() = new_ref;
                             *out_rec.alternate_bases_mut() =
-                                vcf::variant::record_buf::AlternateBases::from(vec![new_alt]);
+                                vcf::variant::record_buf::AlternateBases::from(vec![Some(new_alt)]);
                             left_aligned += 1;
                         }
                     }

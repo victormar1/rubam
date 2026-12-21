@@ -2,13 +2,13 @@
 
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{self, BufWriter};
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
 use noodles::bcf;
 use noodles::bgzf;
 use noodles::vcf;
-use noodles::vcf::variant::record_buf::samples::Keys as SampleKeys;
+
 #[cfg(feature = "python")]
 use pyo3::exceptions::{PyIOError, PyValueError};
 #[cfg(feature = "python")]
@@ -87,42 +87,72 @@ fn record_in_region(
 // Sample-subset helpers
 // ---------------------------------------------------------------------------
 
-/// Build the list of sample indices to keep (in original order) given a keep-set.
-fn keep_indices(header: &vcf::Header, keep: &HashSet<String>) -> Vec<usize> {
-    header
-        .sample_names()
-        .iter()
-        .enumerate()
-        .filter_map(|(i, name)| {
-            if keep.contains(name.as_str()) {
-                Some(i)
-            } else {
-                None
-            }
-        })
-        .collect()
+/// A projection is tied to the exact input column order. Never apply it to a
+/// reopened file with different labels, or silently drop a missing column.
+#[derive(Clone)]
+pub(crate) struct Projection {
+    names: Vec<String>,
+    columns: Vec<usize>,
 }
-
-/// Restrict the header to only the kept sample names (modifies in-place).
-fn subset_header(header: &mut vcf::Header, keep: &HashSet<String>) {
-    header.sample_names_mut().retain(|name| keep.contains(name));
-}
-
-/// Rebuild a `RecordBuf` Samples block keeping only the indicated sample indices.
-fn subset_record_samples(record: &mut vcf::variant::RecordBuf, indices: &[usize]) {
-    use vcf::variant::record_buf::samples::sample::Value;
-
-    let orig = record.samples_mut();
-    // Clone keys (FORMAT fields don't change, only which samples we keep).
-    let new_keys: SampleKeys = orig.keys().clone();
-    // Collect all per-sample value rows via the public iterator.
-    // Sample::values() returns &[Option<Value>].
-    let orig_rows: Vec<Vec<Option<Value>>> = orig.values().map(|s| s.values().to_vec()).collect();
-    let new_values: Vec<Vec<Option<Value>>> = indices
-        .iter()
-        .filter_map(|&i| orig_rows.get(i).cloned())
-        .collect();
-    *orig = vcf::variant::record_buf::Samples::new(new_keys, new_values);
+impl Projection {
+    pub(crate) fn new(header: &mut vcf::Header, keep: &[String]) -> io::Result<Self> {
+        let set: HashSet<_> = keep.iter().collect();
+        if set.len() != keep.len()
+            || keep
+                .iter()
+                .any(|name| !header.sample_names().contains(name))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "duplicate or unknown sample",
+            ));
+        }
+        let names: Vec<_> = header.sample_names().iter().cloned().collect();
+        let columns = names
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| set.contains(n).then_some(i))
+            .collect();
+        header.sample_names_mut().retain(|n| set.contains(n));
+        // Strip arbitrary provenance, SAMPLE, PEDIGREE and command lines.
+        header.other_records_mut().clear();
+        Ok(Self { names, columns })
+    }
+    pub(crate) fn check(&self, h: &vcf::Header) -> io::Result<()> {
+        if !self.names.iter().eq(h.sample_names().iter()) {
+            return Err(io::Error::other("input sample order changed"));
+        }
+        Ok(())
+    }
+    pub(crate) fn apply(&self, r: &mut vcf::variant::RecordBuf) -> io::Result<()> {
+        let rows: Vec<_> = r
+            .samples()
+            .values()
+            .map(|sample| sample.values().to_vec())
+            .collect();
+        if rows.len() != self.names.len() {
+            return Err(io::Error::other("sample column count differs from header"));
+        }
+        *r.samples_mut() = if self.columns.is_empty() {
+            Default::default()
+        } else {
+            vcf::variant::record_buf::Samples::new(
+                r.samples().keys().clone(),
+                self.columns.iter().map(|&i| rows[i].clone()).collect(),
+            )
+        };
+        // All other INFO, including cohort counts and arbitrary strings, is
+        // discarded. END is needed to preserve structural variant spans.
+        let end = r.info().get("END").flatten().cloned();
+        r.info_mut().clear();
+        if let Some(vcf::variant::record_buf::info::field::Value::Integer(end)) = end {
+            r.info_mut().insert(
+                "END".into(),
+                Some(vcf::variant::record_buf::info::field::Value::Integer(end)),
+            );
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -159,47 +189,10 @@ impl Writer {
 
     fn finish(self) -> io::Result<()> {
         match self {
-            Self::Plain(_) => Ok(()),
-            Self::Bgzf(mut w) => w.get_mut().try_finish(),
-            Self::Bcf(mut w) => w.try_finish(),
+            Self::Plain(mut w) => w.get_mut().flush(),
+            Self::Bgzf(w) => w.into_inner().finish()?.flush(),
+            Self::Bcf(w) => w.into_inner().finish()?.flush(),
         }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Input — support VCF, VCF.gz and BCF via a unified RecordBuf iterator
-// ---------------------------------------------------------------------------
-
-fn read_all_records_vcf(path: &str) -> io::Result<(vcf::Header, Vec<vcf::variant::RecordBuf>)> {
-    let mut reader = vcf::io::reader::Builder::default().build_from_path(path)?;
-    let header = reader.read_header()?;
-    let mut records: Vec<vcf::variant::RecordBuf> = Vec::new();
-    for result in reader.record_bufs(&header) {
-        records.push(result?);
-    }
-    Ok((header, records))
-}
-
-fn read_all_records_bcf(path: &str) -> io::Result<(vcf::Header, Vec<vcf::variant::RecordBuf>)> {
-    let f = File::open(path)?;
-    let mut reader = bcf::io::Reader::new(f);
-    let header = reader.read_header()?;
-    let mut buf = vcf::variant::RecordBuf::default();
-    let mut records: Vec<vcf::variant::RecordBuf> = Vec::new();
-    loop {
-        match reader.read_record_buf(&header, &mut buf)? {
-            0 => break,
-            _ => records.push(buf.clone()),
-        }
-    }
-    Ok((header, records))
-}
-
-fn read_input(input: &str) -> io::Result<(vcf::Header, Vec<vcf::variant::RecordBuf>)> {
-    if input.ends_with(".bcf") {
-        read_all_records_bcf(input)
-    } else {
-        read_all_records_vcf(input)
     }
 }
 
@@ -219,22 +212,32 @@ pub fn view_native(
     header_only: bool,
     no_header: bool,
 ) -> io::Result<usize> {
-    // 1. Read everything into memory (RecordBuf).
-    let (mut header, records) = read_input(input)?;
-
+    let file = File::open(input)?;
+    let (source, mut next): (
+        _,
+        Box<dyn FnMut(&vcf::Header, &mut vcf::variant::RecordBuf) -> io::Result<usize>>,
+    ) = if input.ends_with(".bcf") {
+        let mut reader = bcf::io::Reader::new(file);
+        (
+            reader.read_header()?,
+            Box::new(move |h, r| reader.read_record_buf(h, r)),
+        )
+    } else {
+        let mut reader = vcf::io::reader::Builder::default().build_from_path(input)?;
+        (
+            reader.read_header()?,
+            Box::new(move |h, r| reader.read_record_buf(h, r)),
+        )
+    };
+    let mut header = source.clone();
     // 2. Parse region filter.
     let region_filter: Option<(String, Option<(usize, usize)>)> =
         region.map(parse_region).transpose()?;
 
     // 3. Build sample-subset info (indices + modified header).
-    let indices_opt: Option<Vec<usize>> = if let Some(keep_names) = samples {
-        let keep_set: HashSet<String> = keep_names.iter().cloned().collect();
-        let idx = keep_indices(&header, &keep_set);
-        subset_header(&mut header, &keep_set);
-        Some(idx)
-    } else {
-        None
-    };
+    let projection = samples
+        .map(|keep| Projection::new(&mut header, keep))
+        .transpose()?;
 
     // 4. Open output writer (requires header to be final before opening).
     let out_path = output.ok_or_else(|| {
@@ -244,8 +247,12 @@ pub fn view_native(
         )
     })?;
 
+    if out_path.try_exists()? && same_file::is_same_file(input, out_path)? {
+        return Err(io::Error::other("output aliases input"));
+    }
+    let tmp = tempfile::NamedTempFile::new_in(out_path.parent().unwrap_or(Path::new(".")))?;
     let mut writer: Writer = {
-        let f = File::create(out_path)?;
+        let f = tmp.reopen()?;
         let buf = BufWriter::new(f);
         match format {
             OutputFormat::Vcf => Writer::Plain(vcf::io::Writer::new(buf)),
@@ -262,12 +269,14 @@ pub fn view_native(
     // 6. Return early if --header-only.
     if header_only {
         writer.finish()?;
+        tmp.persist(out_path)?;
         return Ok(0);
     }
 
     // 7. Iterate records, apply filters, write.
     let mut count = 0usize;
-    for mut rec in records {
+    let mut rec = vcf::variant::RecordBuf::default();
+    while next(&source, &mut rec)? != 0 {
         // Region filter.
         if let Some((ref chrom, range)) = region_filter {
             if !record_in_region(&rec, chrom, range) {
@@ -276,8 +285,8 @@ pub fn view_native(
         }
 
         // Sample subset.
-        if let Some(ref indices) = indices_opt {
-            subset_record_samples(&mut rec, indices);
+        if let Some(p) = &projection {
+            p.apply(&mut rec)?;
         }
 
         writer.write_record(&header, &rec)?;
@@ -285,6 +294,7 @@ pub fn view_native(
     }
 
     writer.finish()?;
+    tmp.persist(out_path)?;
     Ok(count)
 }
 

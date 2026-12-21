@@ -571,14 +571,77 @@ def test_construct_then_write_round_trip(tmp_path):
     assert recs[0].quality == 88.0
     assert recs[0].ids == ("rs77",)
 
-@pytest.mark.parametrize("method,args", [
-    ("subset_samples", (["NA12878"],)),
-    ("subset_samples", ([],)),
-    ("drop_samples", ()),
-])
-def test_unimplemented_sample_filters_cannot_silently_expose_genotypes(tmp_path, method, args):
+
+@pytest.mark.parametrize("mode,ext", [("w", ".vcf"), ("wz", ".vcf.gz"), ("wb", ".bcf")])
+@pytest.mark.parametrize("keep", [[], ["NA12891"], ["NA12892", "NA12878"]])
+def test_sample_projection_roundtrip(tmp_path, mode, ext, keep):
+    source, output = tmp_path / "source.vcf", tmp_path / ("export" + ext)
+    source.write_text(_MULTISAMPLE_VCF.replace("##contig", "##SAMPLE=<ID=private>\n##source=private\n##contig"))
+    expected = tuple(n for n in ("NA12878", "NA12891", "NA12892") if n in keep)
+    with rubam.VariantFile(str(source)) as f:
+        f.subset_samples(keep)
+        assert f.header.samples == expected
+        with rubam.VariantFile(str(output), mode, header=f.header) as w:
+            w.write(next(iter(f)))
+    if mode == "w":
+        text = output.read_text()
+        assert "private" not in text and "DP=20" not in text
+        if not keep:
+            assert len(text.splitlines()[-1].split("\t")) == 8
+    with rubam.VariantFile(str(output)) as f:
+        assert f.header.samples == expected
+        if mode != "w":
+            f.index()
+        r = next(iter(f))
+        assert tuple(r.samples) == expected
+        for n in expected:
+            assert r.samples[n]["GT"] == {"NA12878": (0, 1), "NA12891": (1, 1),
+                                           "NA12892": (None, None)}[n]
+        if mode != "w":
+            assert tuple(next(f.fetch("chr1", 99, 100)).samples) == expected
+    with rubam.VariantFile(str(output)) as f:
+        f.drop_samples()
+        assert not f.header.samples
+        assert not list(next(iter(f)).samples)
+        if mode != "w":
+            assert not list(next(f.fetch("chr1", 99, 100)).samples)
+
+
+def test_validate_selection_before_read_or_write(tmp_path):
     path = tmp_path / "samples.vcf"
     path.write_text(_MULTISAMPLE_VCF)
-    with rubam.VariantFile(str(path)) as variants:
-        with pytest.raises(NotImplementedError, match="samples"):
-            getattr(variants, method)(*args)
+    with rubam.VariantFile(str(path)) as f:
+        for keep in [["absent"], ["NA12891"] * 2]:
+            with pytest.raises(ValueError):
+                f.subset_samples(keep)
+        f.subset_samples(["NA12891"])
+        with rubam.VariantFile(str(path)) as all_samples:
+            with rubam.VariantFile(str(tmp_path / "new.vcf"), "w", header=f.header) as w:
+                with pytest.raises(ValueError):
+                    w.write(next(iter(all_samples)))
+        with f.copy() as other:
+            assert other.header.samples == ("NA12891",)
+        next(iter(f))
+        with pytest.raises(ValueError):
+            f.drop_samples()
+
+
+def test_preserve_structural_end_and_phasing(tmp_path):
+    src = tmp_path / "in.vcf"
+    src.write_bytes(b"""##fileformat=VCFv4.3
+##contig=<ID=c,length=100>
+##INFO=<ID=END,Number=1,Type=Integer,Description="End">
+##INFO=<ID=AC,Number=A,Type=Integer,Description="Allele count">
+##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\tB
+c\t1\t.\tA\t<DEL>\t.\tPASS\tEND=9;AC=4\tGT\t1/1\t0|1|1
+c\t20\t.\tA\tA]c:21]\t.\tPASS\tAC=2\tGT\t0/1\t./.
+""")
+    with rubam.VariantFile(str(src)) as f:
+        f.subset_samples(["B"])
+        with rubam.VariantFile(str(tmp_path / "x.vcf"), "w", header=f.header) as w:
+            for rec in f:
+                w.write(rec)
+    rows = (tmp_path / "x.vcf").read_text().splitlines()[-2:]
+    assert rows[0].endswith("END=9\tGT\t0|1|1")
+    assert rows[1].endswith(".\tGT\t./.")

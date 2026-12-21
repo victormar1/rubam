@@ -1,6 +1,6 @@
 [package]
 name = "rubam"
-version = "0.3.14"
+version = "0.4.0-alpha.1"
 edition = "2021"
 authors = ["Victor Marin"]
 license = "MIT"
@@ -35,7 +35,7 @@ include = [
 [dependencies]
 same-file = "1"
 tempfile = "3"
-noodles = { version = "0.107", features = [
+noodles = { version = "0.122", features = [
     "bam",
     "bcf",
     "bgzf",

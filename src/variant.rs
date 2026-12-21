@@ -7,6 +7,7 @@
 use std::cell::{Cell, RefCell};
 use std::io::{BufRead, Write};
 
+use crate::tools::bcftools::view::Projection;
 use noodles::bcf;
 use noodles::bgzf;
 use noodles::vcf;
@@ -43,6 +44,8 @@ pub struct VariantFile {
     inner: RefCell<Option<VariantIo>>,
     header: Option<vcf::Header>,
     closed: Cell<bool>,
+    projection: Option<Projection>,
+    started: Cell<bool>,
 }
 
 impl VariantFile {
@@ -114,40 +117,29 @@ impl VariantFile {
 
     fn __iter__(slf: PyRef<'_, Self>) -> PyResult<VariantFileIter> {
         slf.ensure_reader()?;
-        if slf.path.ends_with(".bcf") {
-            // BCF binary path: read all records eagerly as RecordBuf.
-            let path = slf.path.clone();
-            let f = std::fs::File::open(&path)
-                .map_err(|e| PyIOError::new_err(format!("re-open BCF: {e}")))?;
-            let mut reader = bcf::io::Reader::new(f);
-            let header = reader
-                .read_header()
-                .map_err(|e| PyIOError::new_err(format!("read BCF header: {e}")))?;
-            let mut buf = vcf::variant::RecordBuf::default();
-            let mut records: Vec<vcf::variant::RecordBuf> = Vec::new();
-            loop {
-                match reader.read_record_buf(&header, &mut buf) {
-                    Ok(0) => break,
-                    Ok(_) => records.push(buf.clone()),
-                    Err(e) => return Err(PyIOError::new_err(format!("read BCF record: {e}"))),
-                }
-            }
-            Ok(VariantFileIter {
-                inner: VariantFileIterInner::Buffered(RefCell::new(records.into_iter())),
-                header,
-            })
+        let (source, inner) = if slf.is_bcf() {
+            let mut reader = bcf::io::Reader::new(std::fs::File::open(&slf.path)?);
+            (
+                reader.read_header()?,
+                VariantFileIterInner::Bcf(RefCell::new(reader)),
+            )
         } else {
-            let mut reader = vcf::io::reader::Builder::default()
-                .build_from_path(&slf.path)
-                .map_err(|e| PyIOError::new_err(format!("re-open: {e}")))?;
-            let header = reader
-                .read_header()
-                .map_err(|e| PyIOError::new_err(format!("read header: {e}")))?;
-            Ok(VariantFileIter {
-                inner: VariantFileIterInner::Vcf(RefCell::new(reader)),
-                header,
-            })
+            let mut reader = vcf::io::reader::Builder::default().build_from_path(&slf.path)?;
+            (
+                reader.read_header()?,
+                VariantFileIterInner::Vcf(RefCell::new(reader)),
+            )
+        };
+        if let Some(p) = &slf.projection {
+            p.check(&source)?;
         }
+        slf.started.set(true);
+        Ok(VariantFileIter {
+            source,
+            inner,
+            header: slf.header()?.inner,
+            projection: slf.projection.clone(),
+        })
     }
 
     /// Write a single `VariantRecord` to the file (write modes only).
@@ -156,6 +148,17 @@ impl VariantFile {
             .header
             .as_ref()
             .ok_or_else(|| PyIOError::new_err("file is closed"))?;
+        if !record
+            .header
+            .sample_names()
+            .iter()
+            .eq(header.sample_names().iter())
+            || record.inner.samples().values().count() != header.sample_names().len()
+        {
+            return Err(PyValueError::new_err(
+                "record samples do not match output header",
+            ));
+        }
         let mut guard = self.inner.borrow_mut();
         match guard.as_mut() {
             None => Err(PyIOError::new_err("file is closed")),
@@ -183,10 +186,6 @@ impl VariantFile {
     /// Zero-based, half-open. Use fetch_1based for the older inclusive convention.
     fn fetch(&self, contig: &str, start: usize, end: usize) -> PyResult<VariantFileFetchIter> {
         self.ensure_reader()?;
-        Python::attach(|py| {
-            PyErr::warn(py,&py.get_type::<pyo3::exceptions::PyFutureWarning>(),
-            c"VariantFile.fetch now uses zero-based [start, end). Use fetch_1based for one-based inclusive intervals.",1)
-        })?;
         self.query_interval(contig, start, end)
     }
 
@@ -212,56 +211,47 @@ impl VariantFile {
     ) -> PyResult<VariantFileFetchIter> {
         use noodles::core::{Position, Region};
 
-        let path = self.path.clone();
-        let mut reader = vcf::io::indexed_reader::Builder::default()
-            .build_from_path(&path)
-            .map_err(|e| PyIOError::new_err(format!("open indexed VCF at {path}: {e}")))?;
-        let header = reader
-            .read_header()
-            .map_err(|e| PyIOError::new_err(format!("read header: {e}")))?;
-
-        // Verify contig exists in header — raise ValueError if not.
-        let ref_len_opt: Option<usize> = match header.contigs().get(contig) {
-            Some(contig_map) => contig_map.length(),
-            None => {
-                return Err(PyValueError::new_err(format!(
-                    "contig {contig} not found in VCF header"
-                )));
+        self.started.set(true);
+        let header = self.header()?.inner;
+        let length = header
+            .contigs()
+            .get(contig)
+            .ok_or_else(|| PyValueError::new_err("contig not in header"))?
+            .length();
+        let mut records = Vec::new();
+        if let Some((a, b)) = crate::common::interval(start, end, length)? {
+            let region = Region::new(
+                contig.as_bytes().to_vec(),
+                Position::new(a).unwrap()..=Position::new(b).unwrap(),
+            );
+            macro_rules! collect_records {
+                ($fmt:ident) => {{
+                    let mut reader =
+                        $fmt::io::indexed_reader::Builder::default().build_from_path(&self.path)?;
+                    let source = reader.read_header()?;
+                    if let Some(p) = &self.projection {
+                        p.check(&source)?;
+                    }
+                    let mut query = reader.query(&source, &region)?;
+                    let mut raw = $fmt::Record::default();
+                    while query.read_record(&mut raw)? != 0 {
+                        let mut record =
+                            vcf::variant::RecordBuf::try_from_variant_record(&source, &raw)?;
+                        if let Some(p) = &self.projection {
+                            p.apply(&mut record)?;
+                        }
+                        records.push(record);
+                    }
+                }};
             }
-        };
-
-        let Some((start, end)) = crate::common::interval(start, end, ref_len_opt)? else {
-            return Ok(VariantFileFetchIter {
-                records: RefCell::new(Vec::new().into_iter()),
-                header,
-            });
-        };
-        let region = Region::new(
-            contig.as_bytes().to_vec(),
-            Position::new(start).ok_or_else(|| PyValueError::new_err("start must be >= 1"))?
-                ..=Position::new(end).ok_or_else(|| PyValueError::new_err("end must be >= 1"))?,
-        );
-
-        let mut query = reader
-            .query(&header, &region)
-            .map_err(|e| PyIOError::new_err(format!("query: {e}")))?;
-
-        let mut buf: Vec<vcf::variant::RecordBuf> = Vec::new();
-        let mut raw_record = vcf::Record::default();
-        loop {
-            match query.read_record(&mut raw_record) {
-                Ok(0) => break,
-                Ok(_) => {
-                    let rb = vcf::variant::RecordBuf::try_from_variant_record(&header, &raw_record)
-                        .map_err(|e| PyIOError::new_err(format!("record conversion: {e}")))?;
-                    buf.push(rb);
-                }
-                Err(e) => return Err(PyIOError::new_err(format!("record: {e}"))),
+            if self.is_bcf() {
+                collect_records!(bcf);
+            } else {
+                collect_records!(vcf);
             }
         }
-
         Ok(VariantFileFetchIter {
-            records: RefCell::new(buf.into_iter()),
+            records: RefCell::new(records.into_iter()),
             header,
         })
     }
@@ -284,6 +274,8 @@ impl VariantFile {
                 inner: RefCell::new(None), // BCF has no streaming reader stored
                 header: Some(header),
                 closed: Cell::new(false),
+                projection: None,
+                started: Cell::new(false),
             })
         } else {
             let mut reader = vcf::io::reader::Builder::default()
@@ -298,6 +290,8 @@ impl VariantFile {
                 inner: RefCell::new(Some(VariantIo::Reader(reader))),
                 header: Some(header),
                 closed: Cell::new(false),
+                projection: None,
+                started: Cell::new(false),
             })
         }
     }
@@ -322,6 +316,8 @@ impl VariantFile {
             inner: RefCell::new(Some(VariantIo::WriterPlain(writer))),
             header: Some(hdr),
             closed: Cell::new(false),
+            projection: None,
+            started: Cell::new(false),
         })
     }
 
@@ -340,6 +336,8 @@ impl VariantFile {
             inner: RefCell::new(Some(VariantIo::WriterBgzf(writer))),
             header: Some(hdr),
             closed: Cell::new(false),
+            projection: None,
+            started: Cell::new(false),
         })
     }
 
@@ -357,6 +355,8 @@ impl VariantFile {
             inner: RefCell::new(Some(VariantIo::WriterBcf(writer))),
             header: Some(hdr),
             closed: Cell::new(false),
+            projection: None,
+            started: Cell::new(false),
         })
     }
 }
@@ -503,16 +503,16 @@ impl VariantFile {
     fn add_hts_options(&self, _opts: Vec<String>) {}
 }
 
-/// Internal enum for `VariantFileIter`: either a live VCF stream or a buffered list of RecordBufs
-/// (used for BCF files which are read eagerly at iter construction time).
 enum VariantFileIterInner {
     Vcf(RefCell<VcfReader>),
-    Buffered(RefCell<std::vec::IntoIter<vcf::variant::RecordBuf>>),
+    Bcf(RefCell<bcf::io::Reader<bgzf::io::Reader<std::fs::File>>>),
 }
 
 /// Streaming iterator over VariantRecord. Constructed by `VariantFile.__iter__`.
 #[pyclass(unsendable)]
 pub struct VariantFileIter {
+    source: vcf::Header,
+    projection: Option<Projection>,
     inner: VariantFileIterInner,
     header: vcf::Header,
 }
@@ -524,26 +524,25 @@ impl VariantFileIter {
     }
 
     fn __next__(&self) -> PyResult<Option<VariantRecord>> {
-        match &self.inner {
-            VariantFileIterInner::Vcf(reader) => {
-                let mut record = vcf::variant::RecordBuf::default();
-                let mut guard = reader.borrow_mut();
-                match guard.read_record_buf(&self.header, &mut record) {
-                    Ok(0) => Ok(None),
-                    Ok(_) => Ok(Some(VariantRecord {
-                        inner: record,
-                        header: self.header.clone(),
-                    })),
-                    Err(e) => Err(PyIOError::new_err(format!("read_record: {e}"))),
-                }
-            }
-            VariantFileIterInner::Buffered(buf) => {
-                Ok(buf.borrow_mut().next().map(|rec| VariantRecord {
-                    inner: rec,
-                    header: self.header.clone(),
-                }))
-            }
+        let mut record = vcf::variant::RecordBuf::default();
+        let n = match &self.inner {
+            VariantFileIterInner::Vcf(reader) => reader
+                .borrow_mut()
+                .read_record_buf(&self.source, &mut record)?,
+            VariantFileIterInner::Bcf(reader) => reader
+                .borrow_mut()
+                .read_record_buf(&self.source, &mut record)?,
+        };
+        if n == 0 {
+            return Ok(None);
         }
+        if let Some(p) = &self.projection {
+            p.apply(&mut record)?;
+        }
+        Ok(Some(VariantRecord {
+            inner: record,
+            header: self.header.clone(),
+        }))
     }
 }
 
@@ -612,7 +611,7 @@ impl VariantRecord {
         let pos = Position::new(position)
             .ok_or_else(|| PyValueError::new_err("position must be >= 1"))?;
 
-        let alt_bases = AlternateBases::from(alternates);
+        let alt_bases = AlternateBases::from(alternates.into_iter().map(Some).collect::<Vec<_>>());
 
         let ids_buf: Ids = ids.unwrap_or_default().into_iter().collect();
 
@@ -719,7 +718,7 @@ impl VariantRecord {
         let mut items: Vec<String> = Vec::new();
         for entry in alts.iter() {
             let a = entry.map_err(|e| PyIOError::new_err(format!("alt: {e}")))?;
-            items.push(a.to_string());
+            items.push(a.unwrap_or(".").to_string());
         }
         Ok(PyTuple::new(py, items)?)
     }
@@ -1660,11 +1659,19 @@ impl VariantRecord {
     /// pysam `translate(other_header)` — re-bind to a different header.
     /// Currently re-uses `other_header` as the new bound header without
     /// remapping rid (the chrom-name lookup happens lazily in noodles).
-    fn translate(&self, other_header: &VariantHeader) -> VariantRecord {
-        VariantRecord {
+    fn translate(&self, other_header: &VariantHeader) -> PyResult<VariantRecord> {
+        if !self
+            .header
+            .sample_names()
+            .iter()
+            .eq(other_header.inner.sample_names().iter())
+        {
+            return Err(PyValueError::new_err("translation would relabel samples"));
+        }
+        Ok(VariantRecord {
             inner: self.inner.clone(),
             header: other_header.inner.clone(),
-        }
+        })
     }
     /// pysam `format` — list of FORMAT keys present in this record.
     #[getter]
@@ -1719,7 +1726,7 @@ impl VariantFile {
         if let Some(a) = alleles {
             if !a.is_empty() {
                 *rec.reference_bases_mut() = a[0].clone();
-                let alts: Vec<String> = a[1..].iter().cloned().collect();
+                let alts: Vec<_> = a[1..].iter().cloned().map(Some).collect();
                 *rec.alternate_bases_mut() = alts.into();
             }
         }
@@ -1736,20 +1743,22 @@ impl VariantFile {
         })
     }
 
-    /// An unsupported filter must never appear to succeed with all samples retained.
-    #[pyo3(signature = (samples))]
-    fn subset_samples(&self, samples: Vec<String>) -> PyResult<()> {
-        let _ = samples;
-        Err(pyo3::exceptions::PyNotImplementedError::new_err(
-            "subset_samples is unsupported. No samples have been filtered.",
-        ))
+    /// Select samples once, before reading. Preserve file order and only INFO/END.
+    fn subset_samples(&mut self, samples: Vec<String>) -> PyResult<()> {
+        self.ensure_reader()?;
+        if self.started.get() || self.projection.is_some() {
+            return Err(PyValueError::new_err("select samples once, before reading"));
+        }
+        let h = self
+            .header
+            .as_mut()
+            .ok_or_else(|| PyValueError::new_err("file is closed"))?;
+        self.projection =
+            Some(Projection::new(h, &samples).map_err(|e| PyValueError::new_err(e.to_string()))?);
+        Ok(())
     }
-
-    /// Reject requests to strip genotypes until both the header and records support it.
-    fn drop_samples(&self) -> PyResult<()> {
-        Err(pyo3::exceptions::PyNotImplementedError::new_err(
-            "drop_samples is unsupported. No samples have been removed.",
-        ))
+    fn drop_samples(&mut self) -> PyResult<()> {
+        self.subset_samples(Vec::new())
     }
 
     /// pysam `header_written` — True after the first write (writer mode).
@@ -1783,7 +1792,19 @@ impl VariantFile {
     /// pysam `copy()` — re-open the file in read mode at the same path.
     fn copy(&self) -> PyResult<VariantFile> {
         self.ensure_reader()?;
-        Self::open_read(&self.path)
+        let mut f = Self::open_read(&self.path)?;
+        if let Some(p) = &self.projection {
+            p.check(&f.header()?.inner)?;
+            f.subset_samples(
+                self.header()?
+                    .inner
+                    .sample_names()
+                    .iter()
+                    .cloned()
+                    .collect(),
+            )?;
+        }
+        Ok(f)
     }
     /// pysam `duplicate_filehandle` — False (noodles doesn't dup FDs).
     #[getter]
@@ -1799,12 +1820,25 @@ impl VariantFile {
     /// pysam `index(filename=None)` — build a `.tbi`/`.csi` index alongside this VCF.
     /// Routes through `tools::bcftools::index::bcftools_index_native` if available;
     /// otherwise raises NotImplementedError.
-    #[pyo3(signature = (_filename = None))]
-    fn index(&self, _filename: Option<&str>) -> PyResult<()> {
+    #[pyo3(signature = (filename = None))]
+    fn index(&self, filename: Option<&str>) -> PyResult<()> {
+        use crate::tools::bcftools::index::{index_native, IndexKind};
         self.ensure_reader()?;
-        Err(pyo3::exceptions::PyNotImplementedError::new_err(
-            "unsupported operation on this format",
-        ))
+        if filename.is_some() {
+            return Err(pyo3::exceptions::PyNotImplementedError::new_err(
+                "use the default index path",
+            ));
+        }
+        index_native(
+            &self.path,
+            if self.is_bcf() {
+                IndexKind::Csi
+            } else {
+                IndexKind::Tbi
+            },
+            false,
+        )?;
+        Ok(())
     }
     /// pysam `get_tid(name)` — contig index by name; -1 if unknown.
     fn get_tid(&self, name: &str) -> i64 {

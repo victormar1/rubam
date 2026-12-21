@@ -22,7 +22,9 @@ pub fn index(input: &str, csi: bool) -> PyResult<()> {
 
 /// Pure-Rust entry point used by the rubam-samtools shadow CLI in Phase C.
 pub fn index_native(input: &str) -> std::io::Result<()> {
-    let index = bam::fs::index(input)?;
+    let bam::Index::Bai(index) = bam::fs::index(input)? else {
+        return Err(std::io::Error::other("reference too long for BAI, use CSI"));
+    };
     let bai_path = format!("{}.bai", input);
     let bai_file = File::create(&bai_path)?;
     let mut writer = bam::bai::io::Writer::new(bai_file);

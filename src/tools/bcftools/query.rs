@@ -367,10 +367,7 @@ fn expand_record<W: Write>(
             FormatToken::Alt => {
                 let mut alts: Vec<String> = Vec::new();
                 for r in record.alternate_bases().iter() {
-                    alts.push(
-                        r.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
-                            .to_string(),
-                    );
+                    alts.push(r?.unwrap_or(".").to_string());
                 }
                 if alts.is_empty() {
                     out.write_all(b".")?;

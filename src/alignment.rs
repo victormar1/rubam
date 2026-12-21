@@ -701,14 +701,27 @@ impl AlignmentFile {
             let query = reader
                 .query(&header, &region)
                 .map_err(|e| PyIOError::new_err(format!("CRAM query: {e}")))?;
-            // CRAM record decode can panic inside noodles-cram on slices using codecs
-            // that are not yet implemented upstream (notably Huffman byte-series, used
-            // by NYGC 30x CRAMs). Catch unwinding panics across the FFI boundary and
-            // convert to a clean PyIOError so Python callers never see a process abort.
+            let mut reference = if ref_file.is_some() {
+                Some(crate::tools::calmd::ReferenceWindow::new(build_fasta_repo(
+                    ref_file,
+                )?))
+            } else {
+                None
+            };
             let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut buf: Vec<AnyRecord> = Vec::new();
-                for r in query {
-                    let rec = r.map_err(|e| PyIOError::new_err(format!("CRAM record: {e}")))?;
+                for r in query.records() {
+                    let mut rec = r.map_err(|e| PyIOError::new_err(format!("CRAM record: {e}")))?;
+                    if rec.flags().is_unmapped() && rec.mapping_quality().is_none() {
+                        *rec.mapping_quality_mut() =
+                            noodles::sam::alignment::record::MappingQuality::new(0);
+                    }
+                    let mut seq: Vec<u8> = rec.sequence().as_ref().to_vec();
+                    seq.make_ascii_uppercase();
+                    *rec.sequence_mut() = seq.into();
+                    if let Some(window) = &mut reference {
+                        window.annotate(&header, &mut rec, true)?;
+                    }
                     buf.push(AnyRecord::Cram(rec));
                 }
                 Ok::<Vec<AnyRecord>, PyErr>(buf)
@@ -718,11 +731,7 @@ impl AlignmentFile {
                 Ok(Err(e)) => return Err(e),
                 Err(_) => {
                     return Err(PyIOError::new_err(
-                        "CRAM record decode failed (likely an unsupported codec such \
-                         as Huffman byte-series in noodles-cram 0.90+). CRAM support \
-                         in rubam is currently experimental and effectively header-only \
-                         for files using unsupported codecs; opening the file and reading \
-                         the header still works.",
+                        "CRAM decoder rejected the record or codec",
                     ));
                 }
             };

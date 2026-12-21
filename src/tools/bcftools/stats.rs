@@ -189,7 +189,7 @@ pub fn stats_native(input: &str) -> io::Result<StatsResult> {
         let alt_bases: Vec<String> = record
             .alternate_bases()
             .iter()
-            .filter_map(|r| r.ok().map(|s| s.to_string()))
+            .filter_map(|r| r.ok().flatten().map(|s| s.to_string()))
             .collect();
 
         // Classify the record.

@@ -4,12 +4,10 @@ use std::fs::File;
 use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 
-use std::collections::HashMap;
-
 use noodles::bcf;
 use noodles::bgzf;
 use noodles::csi;
-use noodles::csi::binning_index::index::reference_sequence::index::BinnedIndex;
+
 use noodles::tabix;
 use noodles::vcf;
 use noodles::vcf::variant::Record as _;
@@ -58,50 +56,46 @@ fn index_path(input: &Path, kind: IndexKind) -> PathBuf {
 
 /// Build a TBI index for a bgzipped VCF file.
 fn build_tbi(input: &Path) -> io::Result<tabix::Index> {
-    vcf::fs::index(input)
+    match vcf::fs::index(input)? {
+        vcf::Index::Tabix(index) => Ok(index),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "reference too long for TBI, use CSI",
+        )),
+    }
 }
 
-/// Build a CSI index for a bgzipped VCF file.
 fn build_csi_vcfgz(input: &Path) -> io::Result<csi::Index> {
-    use noodles::csi::binning_index::index::reference_sequence::bin::Chunk;
-    use noodles::csi::binning_index::Indexer;
-
-    let file = File::open(input).map(BufReader::new)?;
-    let mut reader = vcf::io::Reader::new(bgzf::io::Reader::new(file));
+    use csi::binning_index::index::reference_sequence::bin::Chunk;
+    let mut reader =
+        vcf::io::Reader::new(bgzf::io::Reader::new(BufReader::new(File::open(input)?)));
     let header = reader.read_header()?;
-
-    // Build a name→id map from the header contigs for CSI reference_sequence_id
-    let contig_names: HashMap<String, usize> = header
-        .contigs()
-        .iter()
-        .enumerate()
-        .map(|(i, (name, _))| (name.to_string(), i))
-        .collect();
-    let contig_count = contig_names.len();
-
-    let mut indexer = Indexer::<BinnedIndex>::default();
+    let mut indexer = vcf::index::Indexer::builder()
+        .set_format(vcf::index::Format::Csi)
+        .build()
+        .map_err(io::Error::other)?;
     let mut record = vcf::Record::default();
-    let mut start_position = reader.get_ref().virtual_position();
-
+    let mut start = reader.get_ref().virtual_position();
     while reader.read_record(&mut record)? != 0 {
-        let end_position = reader.get_ref().virtual_position();
-        let chunk = Chunk::new(start_position, end_position);
-
-        let ref_name = record.reference_sequence_name();
-        let ref_id = contig_names.get(ref_name).copied().unwrap_or(contig_count);
-
-        let start = record
+        let stop = reader.get_ref().virtual_position();
+        let pos = record
             .variant_start()
             .transpose()?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing variant start"))?;
-
-        let end = record.variant_end(&header)?;
-
-        indexer.add_record(Some((ref_id, start, end, true)), chunk)?;
-        start_position = end_position;
+            .ok_or_else(|| io::Error::other("missing position"))?;
+        indexer
+            .add_record(
+                record.reference_sequence_name(),
+                pos,
+                record.variant_end(&header)?,
+                Chunk::new(start, stop),
+            )
+            .map_err(io::Error::other)?;
+        start = stop;
     }
-
-    Ok(indexer.build(header.contigs().len()))
+    match indexer.build() {
+        vcf::Index::Csi(idx) => Ok(idx),
+        _ => Err(io::Error::other("expected CSI")),
+    }
 }
 
 /// Build a CSI index for a BCF file.

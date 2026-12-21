@@ -157,16 +157,6 @@ def test_cram_has_index():
 
 
 @_CRAM_SKIP
-@pytest.mark.xfail(
-    reason=(
-        "NA12878 NYGC 30x CRAM uses Huffman byte-series encoding not yet "
-        "implemented in noodles-cram 0.90 (decode_take todo!()). "
-        "AlignmentFile.open() and .header work; .fetch() panics inside noodles. "
-        "Will become a real pass once noodles ships the codec."
-    ),
-    strict=True,
-    raises=BaseException,
-)
 def test_cram_fetch_returns_records():
     """CRAM: fetch() API wiring + AlignedSegment type checks."""
     ref = _REF if os.path.exists(_REF) else None
@@ -186,16 +176,8 @@ def test_cram_fetch_returns_records():
 
 
 @_CRAM_SKIP
-@pytest.mark.xfail(
-    reason=(
-        "NA12878 NYGC 30x CRAM uses Huffman byte-series encoding not yet "
-        "implemented in noodles-cram 0.90."
-    ),
-    strict=True,
-    raises=BaseException,
-)
 def test_cram_aligned_segment_attributes():
-    """CRAM: AlignedSegment attribute checks (xfail until noodles Huffman codec)."""
+    """CRAM: AlignedSegment attribute checks."""
     ref = _REF if os.path.exists(_REF) else None
     with rubam.AlignmentFile(_CRAM, reference_filename=ref) as f:
         refs = f.references
