@@ -43,17 +43,20 @@ def _add_filter_options(p: argparse.ArgumentParser) -> None:
 def _read_bed(path: str) -> list[tuple[str, int, int]]:
     out: list[tuple[str, int, int]] = []
     with open(path, "r", encoding="utf-8") as fh:
-        for raw in fh:
+        for line_num, raw in enumerate(fh, 1):
             line = raw.strip()
             if not line or line.startswith(("#", "track", "browser")):
                 continue
             parts = line.split("\t")
             if len(parts) < 3:
-                raise ValueError(f"BED line has fewer than 3 columns: {raw!r}")
+                raise ValueError(f"BED line {line_num} has fewer than 3 columns")
             chrom = parts[0]
             # BED is 0-based half-open; rubam APIs are 1-based inclusive.
-            start = int(parts[1]) + 1
-            end = int(parts[2])
+            try:
+                start = int(parts[1]) + 1
+                end = int(parts[2])
+            except ValueError:
+                raise ValueError(f"Invalid coordinates on BED line {line_num}") from None
             if end < start:
                 continue
             out.append((chrom, start, end))

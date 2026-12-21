@@ -268,7 +268,7 @@ pub fn stats_native(input: &str) -> io::Result<StatsResult> {
 #[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(name = "bcftools_stats")]
-pub fn bcftools_stats(py: Python<'_>, input: &str) -> PyResult<PyObject> {
+pub fn bcftools_stats(py: Python<'_>, input: &str) -> PyResult<Py<PyAny>> {
     let s = stats_native(input).map_err(|e| PyIOError::new_err(format!("bcftools stats: {e}")))?;
     let dict = PyDict::new(py);
     dict.set_item("total_records", s.total_records)?;

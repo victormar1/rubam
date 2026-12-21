@@ -30,7 +30,7 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Iterator, Optional, Sequence
+from typing import Iterator, Optional
 
 
 class TabixFile:
@@ -73,7 +73,7 @@ class TabixFile:
         # Cache the contigs by parsing `tabix -l <file>`.
         try:
             self._contigs: tuple[str, ...] = tuple(
-                subprocess.check_output([self._tabix, "-l", self._path],
+                subprocess.check_output([self._tabix, "-l", "--", self._path],
                                         text=True).strip().splitlines()
             )
         except subprocess.CalledProcessError as e:
@@ -123,19 +123,26 @@ class TabixFile:
         if region is None:
             if reference is None:
                 raise ValueError("fetch() requires either region=... or reference=...")
-            # Convert pysam-style 0-based half-open [start, end) to tabix
-            # 1-based inclusive [start+1, end] — clamp at 1 minimum.
+            # Tabix can interpret e.g. 1-0 as an unbounded interval.
+            # Resolve empty intervals before starting an external process.
+            begin = 0 if start is None else start
+            if begin < 0 or (end is not None and end < begin):
+                raise ValueError("expected 0 <= start <= end")
+            if end == begin:
+                return
             if start is None and end is None:
                 region = reference
             else:
-                s = max(1, (start or 0) + 1)
+                s = begin + 1
                 e = end if end is not None else (1 << 31) - 1
                 region = f"{reference}:{s}-{e}"
 
+        if not region or region.startswith("-"):
+            raise ValueError("expected a non-empty Tabix region")
         # Stream the output line-by-line (tabix emits the records one per
         # newline; comments are pre-filtered by tabix itself for fetch).
         proc = subprocess.Popen(
-            [self._tabix, self._path, region],
+            [self._tabix, "--", self._path, region],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

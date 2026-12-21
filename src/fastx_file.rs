@@ -219,9 +219,9 @@ impl FastxFile {
     }
     fn __exit__(
         &self,
-        _exc_type: Option<PyObject>,
-        _exc_value: Option<PyObject>,
-        _exc_tb: Option<PyObject>,
+        _exc_type: Option<Py<PyAny>>,
+        _exc_value: Option<Py<PyAny>>,
+        _exc_tb: Option<Py<PyAny>>,
     ) -> PyResult<bool> {
         self.close()?;
         Ok(false)

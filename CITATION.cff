@@ -3,14 +3,13 @@ message: "If you use rubam in academic work, please cite it as below."
 title: rubam
 abstract: >-
   Pure-Rust BAM/VCF/BCF depth, pileup, variants and statistics with Python
-  bindings. Multi-threaded, with bit-exact parity against samtools and pysam,
-  and native wheels for Linux, macOS and Windows — no htslib, no WSL.
+  bindings. Multi-threaded, with native wheels for Linux, macOS and Windows — no htslib, no WSL.
 type: software
 authors:
   - given-names: Victor
     family-names: Marin
-version: 0.3.12
-date-released: "2026-06-03"
+version: 0.3.13
+date-released: "2026-06-05"
 license: MIT
 repository-code: "https://github.com/victormar1/rubam"
 url: "https://github.com/victormar1/rubam"

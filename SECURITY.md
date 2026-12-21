@@ -2,17 +2,11 @@
 
 ## Reporting a Vulnerability
 
-If you discover a security vulnerability in **rubam**, please report it
-privately by email to:
-
-- **civi64@gmail.com**
-
-Please include:
-
-- A description of the issue and its impact.
-- Steps to reproduce (input file, command line, version of rubam, OS).
-- Any proof-of-concept code or sample BAM/VCF/BCF/CRAM that triggers the bug.
-- Whether you intend to disclose publicly and on what timeline.
+Report vulnerabilities through
+[GitHub private vulnerability reporting](https://github.com/victormar1/rubam/security/advisories/new).
+Include the version, platform, impact and minimal steps to reproduce.
+Use a small synthetic example. Never upload real patient data, raw sequencing
+files, identifying headers, private paths or credentials, even in a private report.
 
 Do **not** open a public GitHub issue for security-sensitive reports.
 
@@ -42,18 +36,17 @@ from this table.
 
 ## Supply-Chain Hardening
 
-rubam enforces the following on every PR and on a weekly cron:
-
-- **`cargo audit`** — RustSec advisory database. Blocks merges on any known
-  vulnerability in the dependency graph.
-- **`cargo deny check`** — license allowlist, source allowlist (crates.io
-  only), duplicate-major-version warnings, advisory deny. Config lives in
-  [`deny.toml`](./deny.toml).
-- **CycloneDX SBOM** — generated on each release tag (`v*`) via
-  `cargo cyclonedx` and uploaded as a workflow artifact for downstream
-  attestation. See `.github/workflows/sbom.yml`.
-- **Dependabot** — weekly updates for both the `cargo` and `github-actions`
-  ecosystems. Config in `.github/dependabot.yml`.
+- GitHub scans for supported secrets and checks pushes. Dependabot alerts
+  are enabled for known dependency vulnerabilities.
+- The security workflow runs Cargo Audit and Cargo Deny on changes to
+  main, pull requests to main and a weekly schedule. Cargo Deny includes
+  the Python feature. The fuzz harness has a separate lockfile.
+- The release workflow builds from an existing version tag. The SBOM
+  workflow generates CycloneDX reports for version tags.
+- Keep local research material outside the package. Run
+  `cargo package --list` and inspect the wheel and source archive before release.
+  Use the release workflow on GitHub-hosted runners. Locally built wheels can
+  embed the developer's paths in the native library and CycloneDX metadata.
 
 ### Reproducing the checks locally
 
@@ -63,6 +56,7 @@ The supply-chain tooling is **not** vendored. Install on demand:
 # Audit (RustSec advisories)
 cargo install cargo-audit --locked
 cargo audit
+cargo audit --file fuzz/Cargo.lock
 
 # Deny (licenses, bans, sources, advisories)
 cargo install cargo-deny --locked
@@ -74,8 +68,7 @@ cargo cyclonedx --format json
 cargo cyclonedx --format xml
 ```
 
-All three are pinned via `--locked` to honor `Cargo.lock` and avoid silent
-transitive upgrades during install.
+The `--locked` flag uses each tool’s own dependency lockfile during installation.
 
 ## Threat Model — what is in scope
 

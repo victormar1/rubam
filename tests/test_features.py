@@ -110,3 +110,14 @@ def test_flag_stats_returns_dict_with_expected_keys():
 def test_flag_stats_invalid_path_raises():
     with pytest.raises((IOError, OSError)):
         flag_stats("does_not_exist_zzz.bam")
+
+
+@pytest.mark.parametrize("line", ["private_label", "chr1\tprivate_label\t100"])
+def test_bed_errors_do_not_echo_records(tmp_path, line):
+    from rubam.cli import _read_bed
+
+    path = tmp_path / "example.bed"
+    path.write_text("# comment\n" + line + "\n")
+    with pytest.raises(ValueError, match="line 2") as exc:
+        _read_bed(str(path))
+    assert "private_label" not in str(exc.value)

@@ -570,3 +570,15 @@ def test_construct_then_write_round_trip(tmp_path):
     assert recs[0].alternates == ("C",)
     assert recs[0].quality == 88.0
     assert recs[0].ids == ("rs77",)
+
+@pytest.mark.parametrize("method,args", [
+    ("subset_samples", (["NA12878"],)),
+    ("subset_samples", ([],)),
+    ("drop_samples", ()),
+])
+def test_unimplemented_sample_filters_cannot_silently_expose_genotypes(tmp_path, method, args):
+    path = tmp_path / "samples.vcf"
+    path.write_text(_MULTISAMPLE_VCF)
+    with rubam.VariantFile(str(path)) as variants:
+        with pytest.raises(NotImplementedError, match="samples"):
+            getattr(variants, method)(*args)

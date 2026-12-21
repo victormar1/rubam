@@ -6,7 +6,17 @@ versioning follows [SemVer](https://semver.org/) starting at v0.3.0.
 
 ## [Unreleased]
 
-(nothing pending.)
+### Security
+
+- `VariantFile.subset_samples` and `VariantFile.drop_samples` now raise
+  `NotImplementedError`. Previous versions silently retained every sample.
+  Check existing exports independently before sharing them.
+- Handle empty Tabix intervals locally and reject reversed or negative bounds.
+  BED parse errors omit record contents.
+- Update PyO3, NumPy bindings, locked dependencies and the PyPI publisher.
+  Remove the advisory exception and check the Python feature and fuzz lockfile.
+- Remove local paths and personal contact details from release inputs.
+  Use GitHub private vulnerability reporting for sensitive reports.
 
 ## [0.3.13] — 2026-06-05
 

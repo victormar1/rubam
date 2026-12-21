@@ -363,7 +363,7 @@ impl AlignmentFile {
         header: Option<&Header>,
         threads: usize,
     ) -> PyResult<Self> {
-        // pyo3 0.23's FromPyObject for std::path::PathBuf accepts str, bytes,
+        // PyO3's FromPyObject for std::path::PathBuf accepts str, bytes,
         // and os.PathLike (including pathlib.Path) by calling os.fspath. This
         // closes the v0.3.2 ergonomic gap flagged by the v5 reviewer.
         let path: &str = path.to_str().ok_or_else(|| {
@@ -632,7 +632,7 @@ impl AlignmentFile {
         start: usize,
         end: usize,
         until_eof: bool,
-    ) -> PyResult<PyObject> {
+    ) -> PyResult<Py<PyAny>> {
         use noodles::core::{Position, Region};
 
         let path = self.path.clone();
@@ -1191,7 +1191,7 @@ impl AlignmentFile {
         let stats = self.get_index_statistics(py)?;
         let mut total = 0u64;
         for item in stats.iter() {
-            let d: &Bound<pyo3::types::PyDict> = item.downcast()?;
+            let d: &Bound<pyo3::types::PyDict> = item.cast()?;
             if let Some(m) = d.get_item("mapped")? {
                 total += m.extract::<u64>()?;
             }
@@ -1203,7 +1203,7 @@ impl AlignmentFile {
         let stats = self.get_index_statistics(py)?;
         let mut total = 0u64;
         for item in stats.iter() {
-            let d: &Bound<pyo3::types::PyDict> = item.downcast()?;
+            let d: &Bound<pyo3::types::PyDict> = item.cast()?;
             if let Some(u) = d.get_item("unmapped")? {
                 total += u.extract::<u64>()?;
             }
@@ -1707,7 +1707,7 @@ impl AlignedSegment {
         }
         if let Some(v) = d.get_item("tags")? {
             if !v.is_none() {
-                let list = v.downcast::<pyo3::types::PyList>().map_err(|_| {
+                let list = v.cast::<pyo3::types::PyList>().map_err(|_| {
                     PyTypeError::new_err("from_dict: 'tags' must be a list of (name, value) tuples")
                 })?;
                 seg.set_tags(list)?;
@@ -2384,7 +2384,7 @@ impl AlignedSegment {
     /// `get_aligned_pairs(matches_only=False, with_seq=False)`).
     #[getter]
     #[pyo3(name = "aligned_pairs")]
-    fn aligned_pairs_alias(&self, py: Python<'_>) -> PyResult<PyObject> {
+    fn aligned_pairs_alias(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.get_aligned_pairs(py, false, false)
     }
     /// pysam `positions` — alias of `get_reference_positions`.
@@ -2542,7 +2542,7 @@ impl AlignedSegment {
 
         // Construct using the existing `#[new]` constructor on AlignedSegment.
         // This requires a synthesized RecordBuf inside AnyRecord::Cram.
-        let mut seg = Self::py_new(Some(header.clone()))?;
+        let mut seg = Self::py_new(Some(header))?;
         seg.set_query_name(qname)?;
         seg.set_flag(flag)?;
         if rname != "*" {
@@ -2582,7 +2582,7 @@ impl AlignedSegment {
             seg.set_query_qualities(qvec)?;
         }
         // Tags: TAG:TYPE:VALUE
-        Python::with_gil(|py| -> PyResult<()> {
+        Python::attach(|py| -> PyResult<()> {
             for tag in fields {
                 let mut tparts = tag.splitn(3, ':');
                 let name = tparts.next().unwrap_or("");
@@ -2774,7 +2774,7 @@ impl Header {
 
     /// pysam-compatible `__getitem__(section)` — return the named section
     /// from the header dict (e.g. `hdr["SQ"]`, `hdr["RG"]`).
-    fn __getitem__<'py>(&self, py: Python<'py>, key: &str) -> PyResult<PyObject> {
+    fn __getitem__<'py>(&self, py: Python<'py>, key: &str) -> PyResult<Py<PyAny>> {
         let d = self.to_dict(py)?;
         match d.get_item(key)? {
             Some(v) => Ok(v.into()),
@@ -2903,10 +2903,10 @@ impl AlignedSegment {
         py: Python<'_>,
         matches_only: bool,
         with_seq: bool,
-    ) -> PyResult<PyObject> {
+    ) -> PyResult<Py<PyAny>> {
         let _ = with_seq;
         let cig = match self.cigartuples()? {
-            None => return Ok(Vec::<PyObject>::new().into_pyobject(py)?.into()),
+            None => return Ok(Vec::<Py<PyAny>>::new().into_pyobject(py)?.into()),
             Some(c) => c,
         };
         let start = self.reference_start()?.unwrap_or(0);
@@ -3392,7 +3392,7 @@ impl AlignedSegment {
             let cur = self.tags(py)?;
             let mut out = Vec::new();
             for entry in cur.iter() {
-                let t: &Bound<pyo3::types::PyTuple> = entry.downcast()?;
+                let t: &Bound<pyo3::types::PyTuple> = entry.cast()?;
                 out.push(t.get_item(0)?.extract::<String>()?);
             }
             out
@@ -3401,7 +3401,7 @@ impl AlignedSegment {
             let _ = self.remove_tag(&n);
         }
         for tup_any in tags {
-            let tup: &Bound<pyo3::types::PyTuple> = tup_any.downcast()?;
+            let tup: &Bound<pyo3::types::PyTuple> = tup_any.cast()?;
             let name: String = tup.get_item(0)?.extract()?;
             let value = tup.get_item(1)?;
             self.set_tag(&name, &value)?;
@@ -3465,7 +3465,7 @@ fn reg2bin(beg: usize, end: usize) -> u32 {
         return ((1 << 6) - 1) / 7 + (beg >> 23);
     }
     if beg >> 26 == end >> 26 {
-        return ((1 << 3) - 1) / 7 + (beg >> 26);
+        return 1 + (beg >> 26);
     }
     0
 }

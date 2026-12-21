@@ -6,9 +6,13 @@
 ![Python](https://img.shields.io/badge/python-3.8%20–%203.13-blue)
 ![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-informational)
 
-`rubam` is a pure-Rust BAM/VCF analysis library with first-class Python bindings. It provides per-base depth, pileup, flag statistics, read counting, VCF/BCF read+write and indexed query — multi-threaded, with **bit-exact** parity against `samtools` and `pysam`, and **native binaries** for Linux, macOS **and Windows** (no WSL, no MSYS2, no `htslib` system install). The core `AlignmentFile` surface (`fetch` / `count` / `count_coverage` / `pileup` / header access) is a drop-in for `pysam` on BAM, validated base-for-base against `pysam` on real hg38 data. CRAM is **experimental**: `AlignmentFile(path, reference_filename=...)` opens any CRAM and reads its header; record decode is panic-guarded and raises a Python error on codecs `noodles-cram` does not yet support, so it never crashes across the FFI boundary.
+`rubam` is a Rust BAM/VCF analysis library with Python bindings and native wheels for Windows, Linux and macOS. BAM depth and selected count and coverage operations are tested against samtools or pysam under the conditions below. Some compatibility wrappers require external tools. See the [API compatibility matrix](docs/pysam_compatibility_matrix.md) for limitations. CRAM is experimental. Header reading works, but record decoding can fail on unsupported codecs.
 
-> Originally forked from [`rustbam`](https://github.com/shahcompbio/rustbam) (Choi *et al.*). `rubam` is now an independent project: pure-Rust backend ([`noodles`](https://github.com/zaeleus/noodles)), expanded API, full cross-platform CI, and a peer-reviewed validation campaign.
+> **Before sharing variant data**
+>
+> Released versions through 0.3.13 silently retain all samples when calling `VariantFile.subset_samples()` or `drop_samples()`. The development version rejects these unsupported operations. Verify the header, sample columns and other identifying metadata independently before sharing any output.
+
+> Originally forked from [`rustbam`](https://github.com/shahcompbio/rustbam) (Choi *et al.*). `rubam` is now an independent project: pure-Rust backend ([`noodles`](https://github.com/zaeleus/noodles)), expanded API, cross-platform CI and comparative benchmarks.
 
 ## Why rubam
 
@@ -198,8 +202,8 @@ rubam depth sample.bam chr1 1000000 1001000 -n 12 -Q 20 -q 20 > depth.tsv
   yielding `PileupColumn` objects with `(reference_pos, depth, A/C/G/T/N)`.
 - `rubam.tools.{sort, index, view, merge, flagstat, idxstats, calmd, faidx}`
   — pure-Rust ports of the eight most-used samtools subcommands.
-- `rubam-samtools` shadow CLI binary — `alias samtools='rubam samtools'`
-  and your shell pipelines keep working, on Windows included.
+- The standalone Rust binary `rubam-samtools` implements a subset of samtools commands.
+  Build it separately with `cargo build --release --bins`.
 
 ### What's new in 0.2.1
 
@@ -224,8 +228,8 @@ rubam depth sample.bam chr1 1000000 1001000 -n 12 -Q 20 -q 20 > depth.tsv
   `clear_filters`, `set_info` mutation APIs.
 - `rubam.tools.bcftools.{view, norm, concat, query, index, sort, stats}`
   — pure-Rust ports of seven most-used bcftools subcommands.
-- `rubam-bcftools` shadow CLI — `alias bcftools='rubam bcftools'` works
-  on Windows. Same shape as `rubam-samtools`.
+- The standalone Rust binary `rubam-bcftools` implements a subset of bcftools commands.
+  Neither standalone binary is bundled in the Python wheel.
 - Cross-tool correctness: `(chrom, pos, ref, alt, ids, qual, filters)`
   extracted via both `rubam.VariantFile` and `pysam.VariantFile` agree on
   **0 / 100 records mismatch on a 3-sample synthetic VCF**.

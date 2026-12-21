@@ -47,7 +47,7 @@ pub mod variant;
 
 /// Python module: `rubam._rubam`.
 #[cfg(feature = "python")]
-#[pymodule]
+#[pymodule(gil_used = true)]
 fn _rubam(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(depth::get_depths, m)?)?;

@@ -2,25 +2,34 @@
 name = "rubam"
 version = "0.3.13"
 edition = "2021"
-authors = ["Victor Marin <civi64@gmail.com>"]
+authors = ["Victor Marin"]
 license = "MIT"
 description = "Pure-Rust BAM/VCF/BCF depth, pileup, variants and stats with Python bindings — Windows / Linux / macOS native. CRAM is experimental (header reading; record decode is panic-guarded and returns a Python error on unsupported codecs)."
 repository = "https://github.com/victormar1/rubam"
 readme = "README.md"
 keywords = ["bioinformatics", "bam", "cram", "genomics", "noodles"]
 categories = ["science::bioinformatics::genomics", "command-line-utilities"]
-exclude = [
-    "bench/**",
-    "paper/**",
-    "scripts/**",
-    "Dockerfile",
-    "CLAUDE.md",
-    ".github/**",
-    ".claude/**",
-    "data/**",
-    "results/**",
-    "rubam/_rubam.pyd",
-    "rubam/_rubam.so",
+# Only ship source, public docs and explicitly reviewed test data.
+include = [
+    "/src/**/*.rs", "/rubam/**/*.py", "/tests/**/*.rs", "/tests/**/*.py",
+    "/tests/example.bam", "/tests/example.bam.bai",
+    "/tests/fixtures/pysam_parity.bam", "/tests/fixtures/pysam_parity.bam.bai",
+    "/tests/fixtures/smoke.bam", "/tests/fixtures/smoke.bam.bai",
+    "/tests/data/harmos_compat.sam", "/tests/data/harmos_compat.bam",
+    "/tests/data/harmos_compat.bam.bai",
+    "/tests/data/validation_3sample_100rec.vcf.gz",
+    "/tests/data/validation_3sample_100rec.vcf.gz.tbi",
+    "/tests/vcf_conformance/fixtures/format_complex.vcf",
+    "/tests/vcf_conformance/fixtures/indels.vcf",
+    "/tests/vcf_conformance/fixtures/missing_values.vcf",
+    "/tests/vcf_conformance/fixtures/mnv.vcf",
+    "/tests/vcf_conformance/fixtures/multi_allelic.vcf",
+    "/tests/vcf_conformance/fixtures/multi_sample.vcf",
+    "/tests/vcf_conformance/fixtures/phased_gt.vcf",
+    "/tests/vcf_conformance/fixtures/snv_only.vcf",
+    "/tests/proptest_depth.proptest-regressions",
+    "/Cargo.lock", "/pyproject.toml", "/LICENSE", "/README.md",
+    "/CHANGELOG.md", "/SECURITY.md", "/CITATION.cff", "/docs/*.md",
 ]
 
 [dependencies]
@@ -37,8 +46,8 @@ noodles = { version = "0.107", features = [
     "tabix",
     "vcf",
 ] }
-pyo3 = { version = "0.23", features = ["extension-module", "abi3-py38", "multiple-pymethods"], optional = true }
-numpy = { version = "0.23", optional = true }
+pyo3 = { version = "0.29", features = ["extension-module", "abi3-py38", "multiple-pymethods"], optional = true }
+numpy = { version = "0.29", optional = true }
 rayon = "1.8"
 thiserror = "2"
 flate2 = "1"

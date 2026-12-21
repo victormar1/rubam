@@ -105,6 +105,7 @@ Status legend:
 | `VariantFile(path)` | full | yes | reads `.vcf`, `.vcf.gz`, `.bcf` |
 | `__iter__()` | full | yes | iterates `VariantRecord` |
 | `fetch(contig, start, end)` | **partial** | yes | indexed VCF/BCF (`.tbi`/`.csi`) only |
+| `subset_samples` / `drop_samples` | **unsupported** | yes | Raise `NotImplementedError` on main. In releases through 0.3.13 they silently retain all samples. |
 | `header` | partial | yes | basic fields exposed |
 | `close()` | full | yes |
 | `write(record)` | **full** | yes | wired in v0.3.0, validated end-to-end in v0.3.3 (220/220 records roundtrip via `tests/test_variant_file.py::test_write_*_round_trip` covering plain VCF, BGZF VCF, BCF, and constructed-record-then-write) |

@@ -756,7 +756,7 @@ impl VariantRecord {
         // record_buf::Info derefs to IndexMap<String, Option<Value>>; the
         // .iter() yields (&String, &Option<Value>) entries in insertion order.
         for (key, opt_value) in self.inner.info().as_ref().iter() {
-            let py_val: PyObject = match opt_value {
+            let py_val: Py<PyAny> = match opt_value {
                 None => py.None(),
                 Some(v) => info_value_to_py(py, v)?,
             };
@@ -958,7 +958,7 @@ impl VariantSample {
         }
     }
 
-    fn __getitem__(&self, py: Python<'_>, key: &str) -> PyResult<PyObject> {
+    fn __getitem__(&self, py: Python<'_>, key: &str) -> PyResult<Py<PyAny>> {
         use noodles::vcf::variant::record::samples::Sample as _;
         let samples = self.record.samples();
         let sample = samples
@@ -989,7 +989,7 @@ impl VariantSample {
     /// Closes the v4 reviewer's xfail on `VariantSample.phased`. Inspects the
     /// underlying noodles Genotype iterator's phasing markers.
     #[getter]
-    fn phased(&self, py: Python<'_>) -> PyResult<PyObject> {
+    fn phased(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         use noodles::vcf::variant::record::samples::series::value::genotype::Phasing;
         use noodles::vcf::variant::record::samples::Sample as _;
         let samples = self.record.samples();
@@ -1391,9 +1391,9 @@ fn py_to_info_value(
         return Ok(InfoValue::String(s));
     }
     // Collect items from list or tuple into a Vec<Bound<PyAny>>, then dispatch.
-    let items: Vec<Bound<'_, PyAny>> = if let Ok(lst) = obj.downcast::<PyList>() {
+    let items: Vec<Bound<'_, PyAny>> = if let Ok(lst) = obj.cast::<PyList>() {
         lst.iter().collect()
-    } else if let Ok(tup) = obj.downcast::<PyTuple>() {
+    } else if let Ok(tup) = obj.cast::<PyTuple>() {
         tup.iter().collect()
     } else {
         return Err(PyTypeError::new_err(format!(
@@ -1468,7 +1468,7 @@ fn py_items_to_info_value(
 fn info_value_to_py(
     py: Python<'_>,
     value: &noodles::vcf::variant::record_buf::info::field::Value,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     use noodles::vcf::variant::record_buf::info::field::value::Array;
     use noodles::vcf::variant::record_buf::info::field::Value as InfoValue;
     match value {
@@ -1479,9 +1479,9 @@ fn info_value_to_py(
         InfoValue::String(s) => Ok(s.as_str().into_pyobject(py)?.into_any().unbind()),
         InfoValue::Array(arr) => match arr {
             Array::Integer(xs) => {
-                let items: Vec<PyObject> = xs
+                let items: Vec<Py<PyAny>> = xs
                     .iter()
-                    .map(|opt| -> PyResult<PyObject> {
+                    .map(|opt| -> PyResult<Py<PyAny>> {
                         Ok(match opt {
                             Some(n) => n.into_pyobject(py)?.into_any().unbind(),
                             None => py.None(),
@@ -1491,9 +1491,9 @@ fn info_value_to_py(
                 Ok(PyTuple::new(py, items)?.into_any().unbind())
             }
             Array::Float(xs) => {
-                let items: Vec<PyObject> = xs
+                let items: Vec<Py<PyAny>> = xs
                     .iter()
-                    .map(|opt| -> PyResult<PyObject> {
+                    .map(|opt| -> PyResult<Py<PyAny>> {
                         Ok(match opt {
                             Some(f) => f.into_pyobject(py)?.into_any().unbind(),
                             None => py.None(),
@@ -1503,9 +1503,9 @@ fn info_value_to_py(
                 Ok(PyTuple::new(py, items)?.into_any().unbind())
             }
             Array::Character(xs) => {
-                let items: Vec<PyObject> = xs
+                let items: Vec<Py<PyAny>> = xs
                     .iter()
-                    .map(|opt| -> PyResult<PyObject> {
+                    .map(|opt| -> PyResult<Py<PyAny>> {
                         Ok(match opt {
                             Some(c) => c.to_string().into_pyobject(py)?.into_any().unbind(),
                             None => py.None(),
@@ -1515,9 +1515,9 @@ fn info_value_to_py(
                 Ok(PyTuple::new(py, items)?.into_any().unbind())
             }
             Array::String(xs) => {
-                let items: Vec<PyObject> = xs
+                let items: Vec<Py<PyAny>> = xs
                     .iter()
-                    .map(|opt| -> PyResult<PyObject> {
+                    .map(|opt| -> PyResult<Py<PyAny>> {
                         Ok(match opt {
                             Some(s) => s.as_str().into_pyobject(py)?.into_any().unbind(),
                             None => py.None(),
@@ -1531,7 +1531,7 @@ fn info_value_to_py(
 }
 
 /// Convert a noodles `Value<'_>` into an owned Python object.
-fn value_to_py(py: Python<'_>, value: Value<'_>) -> PyResult<PyObject> {
+fn value_to_py(py: Python<'_>, value: Value<'_>) -> PyResult<Py<PyAny>> {
     match value {
         Value::Integer(n) => Ok(n.into_pyobject(py)?.into_any().unbind()),
         Value::Float(f) => Ok(f.into_pyobject(py)?.into_any().unbind()),
@@ -1546,7 +1546,7 @@ fn value_to_py(py: Python<'_>, value: Value<'_>) -> PyResult<PyObject> {
                         .map_err(|e| PyIOError::new_err(format!("genotype: {e}")))
                 })
                 .collect::<PyResult<_>>()?;
-            let items: Vec<PyObject> = alleles
+            let items: Vec<Py<PyAny>> = alleles
                 .iter()
                 .map(|opt| match opt {
                     Some(n) => n.into_pyobject(py).map(|b| b.into_any().unbind()),
@@ -1559,9 +1559,9 @@ fn value_to_py(py: Python<'_>, value: Value<'_>) -> PyResult<PyObject> {
             use noodles::vcf::variant::record::samples::series::value::Array;
             match arr {
                 Array::Integer(vals) => {
-                    let items: Vec<PyObject> = vals
+                    let items: Vec<Py<PyAny>> = vals
                         .iter()
-                        .map(|r| -> PyResult<PyObject> {
+                        .map(|r| -> PyResult<Py<PyAny>> {
                             match r.map_err(|e| PyIOError::new_err(format!("int array: {e}")))? {
                                 Some(n) => Ok(n.into_pyobject(py)?.into_any().unbind()),
                                 None => Ok(py.None()),
@@ -1571,9 +1571,9 @@ fn value_to_py(py: Python<'_>, value: Value<'_>) -> PyResult<PyObject> {
                     Ok(PyTuple::new(py, items)?.into_any().unbind())
                 }
                 Array::Float(vals) => {
-                    let items: Vec<PyObject> = vals
+                    let items: Vec<Py<PyAny>> = vals
                         .iter()
-                        .map(|r| -> PyResult<PyObject> {
+                        .map(|r| -> PyResult<Py<PyAny>> {
                             match r.map_err(|e| PyIOError::new_err(format!("float array: {e}")))? {
                                 Some(f) => Ok(f.into_pyobject(py)?.into_any().unbind()),
                                 None => Ok(py.None()),
@@ -1583,9 +1583,9 @@ fn value_to_py(py: Python<'_>, value: Value<'_>) -> PyResult<PyObject> {
                     Ok(PyTuple::new(py, items)?.into_any().unbind())
                 }
                 Array::Character(vals) => {
-                    let items: Vec<PyObject> = vals
+                    let items: Vec<Py<PyAny>> = vals
                         .iter()
-                        .map(|r| -> PyResult<PyObject> {
+                        .map(|r| -> PyResult<Py<PyAny>> {
                             match r.map_err(|e| PyIOError::new_err(format!("char array: {e}")))? {
                                 Some(c) => Ok(c.to_string().into_pyobject(py)?.into_any().unbind()),
                                 None => Ok(py.None()),
@@ -1595,9 +1595,9 @@ fn value_to_py(py: Python<'_>, value: Value<'_>) -> PyResult<PyObject> {
                     Ok(PyTuple::new(py, items)?.into_any().unbind())
                 }
                 Array::String(vals) => {
-                    let items: Vec<PyObject> = vals
+                    let items: Vec<Py<PyAny>> = vals
                         .iter()
-                        .map(|r| -> PyResult<PyObject> {
+                        .map(|r| -> PyResult<Py<PyAny>> {
                             match r.map_err(|e| PyIOError::new_err(format!("str array: {e}")))? {
                                 Some(s) => Ok(s.as_ref().into_pyobject(py)?.into_any().unbind()),
                                 None => Ok(py.None()),
@@ -1703,16 +1703,22 @@ impl VariantFile {
         })
     }
 
-    /// pysam `subset_samples(samples)` — no-op stub. Full sample-mask
-    /// filtering on the iteration path lands in v0.4. Accepts the kwarg
-    /// to match the pysam constructor and method API.
-    fn subset_samples(&self, _samples: Vec<String>) -> PyResult<()> {
-        Ok(())
+    /// An unsupported filter must never appear to succeed with all samples retained.
+    #[pyo3(signature = (samples))]
+    fn subset_samples(&self, samples: Vec<String>) -> PyResult<()> {
+        let _ = samples;
+        Err(pyo3::exceptions::PyNotImplementedError::new_err(
+            "subset_samples is unsupported. No samples have been filtered.",
+        ))
     }
-    /// pysam `drop_samples` — kwarg+method form. No-op stub for v0.3.5.
+
+    /// Reject requests to strip genotypes until both the header and records support it.
     fn drop_samples(&self) -> PyResult<()> {
-        Ok(())
+        Err(pyo3::exceptions::PyNotImplementedError::new_err(
+            "drop_samples is unsupported. No samples have been removed.",
+        ))
     }
+
     /// pysam `header_written` — True after the first write (writer mode).
     /// Conservatively returns True whenever the file is open in write mode
     /// because rubam writes the header at constructor time.

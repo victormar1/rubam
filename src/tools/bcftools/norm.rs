@@ -601,7 +601,7 @@ pub fn bcftools_norm(
     output_type: &str,
     multiallelic: &str,
     reference: Option<&str>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let format = OutputFormat::from_str(output_type)
         .ok_or_else(|| PyValueError::new_err(format!("unknown output_type {output_type:?}")))?;
     let split = match multiallelic {
@@ -617,7 +617,7 @@ pub fn bcftools_norm(
     let ref_path = reference.map(Path::new);
     let (in_n, out_n, la_n) = norm_native(input, Path::new(output), format, split, ref_path)
         .map_err(|e| PyIOError::new_err(format!("bcftools norm: {e}")))?;
-    Python::with_gil(|py| {
+    Python::attach(|py| {
         let dict = pyo3::types::PyDict::new(py);
         dict.set_item("records_in", in_n)?;
         dict.set_item("records_out", out_n)?;

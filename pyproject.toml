@@ -6,7 +6,7 @@ build-backend = "maturin"
 name = "rubam"
 version = "0.3.13"
 authors = [
-    { name = "Victor Marin", email = "civi64@gmail.com" }
+    { name = "Victor Marin" }
 ]
 description = "Pure-Rust BAM/CRAM depth, pileup and stats — fast, multi-threaded, Windows-native. Originally forked from rustbam."
 readme = "README.md"
@@ -44,6 +44,8 @@ rubam = "rubam.cli:main"
 [tool.maturin]
 bindings = "pyo3"
 module-name = "rubam._rubam"
+# Avoid embedding absolute build paths from local bytecode caches.
+exclude = ["**/__pycache__/**", "**/*.pyc", "**/*.pyo", "**/*.pdb", "**/.env*"]
 features = ["python", "pyo3/extension-module", "pyo3/abi3-py38"]
 include = [
     { path = "tests/fixtures/smoke.bam",     format = "wheel" },
