@@ -20,6 +20,7 @@ versioning follows [SemVer](https://semver.org/) starting at v0.3.0.
   modification codes. Validate count and coverage query boundaries.
 - Detect compressed FASTX by signature, handle wrapped FASTQ and reject
   truncated records and mismatched quality lengths.
+- Resolve VCF contig names from TBI or CSI when the header omits them.
 - Use four workers by default in the Python depth CLI.
 
 

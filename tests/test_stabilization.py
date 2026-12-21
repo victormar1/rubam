@@ -385,3 +385,29 @@ def test_invalid_fastq_cannot_succeed(tmp_path, data):
     with pytest.raises(OSError):
         with rubam.FastxFile(path) as f:
             list(f)
+
+
+@pytest.mark.parametrize("csi", [False, True])
+def test_variant_fetch_contig_declared_only_in_index(tmp_path, csi):
+    from rubam.tools import bcftools
+
+    src = str(tmp_path / "input.vcf")
+    dest = str(tmp_path / "input.vcf.gz")
+    Path(src).write_bytes(b"""##fileformat=VCFv4.3
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO
+c\t1\t.\tA\tG\t.\tPASS\t.
+d\t9\t.\tT\tC\t.\tPASS\t.
+""")
+    with rubam.VariantFile(src) as f, rubam.VariantFile(dest, "wz", header=f.header) as w:
+        for record in f:
+            w.write(record)
+    bcftools.index(dest, csi=csi)
+    with rubam.VariantFile(dest) as f:
+        assert not f.header.contigs
+        assert [r.position for r in f.fetch("c", 0, 1)] == [1]
+        assert [r.position for r in f.fetch_1based("d", 9, 9)] == [9]
+        assert not list(f.fetch("d", 8, 8))
+        with pytest.raises(ValueError):
+            f.fetch("absent", 0, 1)
+        with pytest.raises(ValueError):
+            f.fetch("absent", 0, 0)

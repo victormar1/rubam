@@ -11,7 +11,9 @@ end-exclusive. Use `fetch_1based` for inclusive VCF positions. Sequential
 iteration uses a cursor. Save positions with `tell()` and restore them with
 `seek(offset)` on the same input, or use `reset()`. Offsets are BGZF virtual
 positions for BAM, BCF and BGZF VCF, and byte offsets for plain VCF.
-Indexed queries use separate streams. Close writers explicitly or use `with`.
+Indexed queries use separate streams. For VCF, an index can supply contig
+names absent from the source header. The original header stays unchanged.
+BCF still requires its header dictionary. Close writers explicitly or use `with`.
 
 ## Selecting and checking variants
 

@@ -218,11 +218,26 @@ impl VariantFile {
 
         self.started.set(true);
         let header = self.header()?.inner;
-        let length = header
-            .contigs()
-            .get(contig)
-            .ok_or_else(|| PyValueError::new_err("contig not in header"))?
-            .length();
+        // VCF contig declarations are optional. A Tabix index can supply
+        // a missing name, but cannot supply a sequence length. BCF record
+        // IDs always require the actual header dictionary.
+        let mut index_only = None;
+        let length = if let Some(entry) = header.contigs().get(contig) {
+            entry.length()
+        } else if self.is_bcf() {
+            return Err(PyValueError::new_err("contig not in BCF header"));
+        } else {
+            let reader = vcf::io::indexed_reader::Builder::default().build_from_path(&self.path)?;
+            if !reader
+                .index()
+                .header()
+                .is_some_and(|h| h.reference_sequence_names().contains(contig.as_bytes()))
+            {
+                return Err(PyValueError::new_err("contig not in VCF header or index"));
+            }
+            index_only = Some(reader);
+            None
+        };
         let mut records = Vec::new();
         if let Some((a, b)) = crate::common::interval(start, end, length)? {
             let region = Region::new(
@@ -230,9 +245,8 @@ impl VariantFile {
                 Position::new(a).unwrap()..=Position::new(b).unwrap(),
             );
             macro_rules! collect_records {
-                ($fmt:ident) => {{
-                    let mut reader =
-                        $fmt::io::indexed_reader::Builder::default().build_from_path(&self.path)?;
+                ($fmt:ident, $reader:expr) => {{
+                    let mut reader = $reader;
                     let source = reader.read_header()?;
                     if let Some(p) = &self.projection {
                         p.check(&source)?;
@@ -250,9 +264,19 @@ impl VariantFile {
                 }};
             }
             if self.is_bcf() {
-                collect_records!(bcf);
+                collect_records!(
+                    bcf,
+                    bcf::io::indexed_reader::Builder::default().build_from_path(&self.path)?
+                );
             } else {
-                collect_records!(vcf);
+                collect_records!(
+                    vcf,
+                    match index_only {
+                        Some(reader) => reader,
+                        None => vcf::io::indexed_reader::Builder::default()
+                            .build_from_path(&self.path)?,
+                    }
+                );
             }
         }
         Ok(VariantFileFetchIter {
