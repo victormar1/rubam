@@ -1,7 +1,6 @@
 //! samtools faidx — build the .fai index and optionally extract a subsequence.
 
-use std::fs::File;
-use std::io::BufWriter;
+use std::path::Path;
 
 use noodles::core::Region;
 use noodles::fasta;
@@ -34,14 +33,13 @@ pub fn faidx(input: &str, region: Option<&str>) -> PyResult<Option<String>> {
 /// Build the .fai if it doesn't exist; no-op otherwise.
 pub fn faidx_index_only(input: &str) -> std::io::Result<()> {
     let fai_path = format!("{}.fai", input);
-    if std::path::Path::new(&fai_path).exists() {
+    if super::index_output::check(Path::new(input), Path::new(&fai_path))? {
         return Ok(());
     }
     let index = fasta::fs::index(input)?;
-    let f = File::create(&fai_path)?;
-    let mut writer = fasta::fai::io::Writer::new(BufWriter::new(f));
-    writer.write_index(&index)?;
-    Ok(())
+    super::index_output::write(Path::new(input), Path::new(&fai_path), false, |file| {
+        fasta::fai::io::Writer::new(file).write_index(&index)
+    })
 }
 
 /// Extract a subsequence given a `chr:start-end` 1-based-inclusive region.

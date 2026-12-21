@@ -11,6 +11,7 @@ pub mod faidx;
 pub mod flagstat;
 pub mod idxstats;
 pub mod index;
+mod index_output;
 pub mod merge;
 pub mod sort;
 pub mod view;

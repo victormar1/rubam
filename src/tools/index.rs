@@ -1,6 +1,6 @@
 //! samtools index — write a .bai (BAI) for a coordinate-sorted BAM.
 
-use std::fs::File;
+use std::path::Path;
 
 use noodles::bam;
 #[cfg(feature = "python")]
@@ -26,10 +26,9 @@ pub fn index_native(input: &str) -> std::io::Result<()> {
         return Err(std::io::Error::other("reference too long for BAI, use CSI"));
     };
     let bai_path = format!("{}.bai", input);
-    let bai_file = File::create(&bai_path)?;
-    let mut writer = bam::bai::io::Writer::new(bai_file);
-    writer.write_index(&index)?;
-    Ok(())
+    super::index_output::write(Path::new(input), Path::new(&bai_path), true, |file| {
+        bam::bai::io::Writer::new(file).write_index(&index)
+    })
 }
 
 pub fn index_csi(input: &str) -> std::io::Result<()> {
@@ -57,11 +56,18 @@ pub fn index_csi(input: &str) -> std::io::Result<()> {
             .map_err(std::io::Error::other)?;
         start = end;
     }
-    csi::fs::write(
-        format!("{input}.csi"),
-        &match idx.build(h.reference_sequences().len()) {
-            bam::Index::Csi(i) => i,
-            _ => return Err(std::io::Error::other("expected CSI")),
+    let bam::Index::Csi(index) = idx.build(h.reference_sequences().len()) else {
+        return Err(std::io::Error::other("expected CSI"));
+    };
+    super::index_output::write(
+        Path::new(input),
+        Path::new(&format!("{input}.csi")),
+        true,
+        |file| {
+            let mut writer = csi::io::Writer::new(file);
+            writer.write_index(&index)?;
+            writer.into_inner().finish()?;
+            Ok(())
         },
     )
 }

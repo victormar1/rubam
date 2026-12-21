@@ -212,3 +212,91 @@ def test_variant_cursor(tmp_path, ext, mode):
         assert next(iter(f)).position == first.position
         f.reset()
         assert len(list(f)) == 2
+
+
+@pytest.mark.parametrize("relative", ["fixtures/smoke.bam", "fixtures/pysam_parity.bam",
+                                      "data/harmos_compat.bam", "example.bam"])
+def test_bundled_indexes_agree_with_sequential_reads(relative):
+    with rubam.AlignmentFile(ROOT / relative, "rb") as f:
+        reads = list(f)
+        for chrom in f.references:
+            expected = [(r.query_name, r.reference_start) for r in reads if r.reference_name == chrom]
+            assert [(r.query_name, r.reference_start) for r in f.fetch(chrom)] == expected
+
+
+@pytest.mark.parametrize("ext", [".bai", ".csi"])
+def test_index_never_overwrites_data_alias(tmp_path, ext):
+    src = tmp_path / "input.bam"
+    shutil.copyfile(BAM, src)
+    os.link(src, str(src) + ext)
+    with pytest.raises(OSError):
+        rubam.tools.index(str(src), csi=ext == ".csi")
+    assert src.read_bytes() == Path(BAM).read_bytes()
+
+
+@pytest.mark.parametrize("ext", [".tbi", ".csi"])
+def test_variant_index_never_overwrites_data_alias(tmp_path, ext):
+    from rubam.tools import bcftools
+
+    src = tmp_path / "input.vcf.gz"
+    shutil.copyfile(VCF, src)
+    os.link(src, str(src) + ext)
+    with pytest.raises((OSError, ValueError), match="alias"):
+        bcftools.index(str(src), csi=ext == ".csi", force=True)
+    assert src.read_bytes() == Path(VCF).read_bytes()
+
+
+def test_faidx_rejects_data_alias(tmp_path):
+    src = tmp_path / "ref.fa"
+    src.write_bytes(b">chr1\nACGT\n")
+    os.link(src, str(src) + ".fai")
+    with pytest.raises(OSError, match="alias"):
+        rubam.tools.faidx(str(src))
+
+
+def test_mate_lookup_does_not_consume_sequential_cursor():
+    with rubam.AlignmentFile(ROOT / "example.bam") as f:
+        seen = set()
+        for row in f:
+            if row.query_name in seen and row.is_paired:
+                offset = f.tell()
+                mate = f.mate(row)
+                assert mate.query_name == row.query_name
+                assert mate.is_read1 != row.is_read1
+                assert mate.reference_start == row.mate_reference_start
+                assert f.tell() == offset
+                break
+            seen.add(row.query_name)
+        else:
+            pytest.fail("fixture needs a mapped pair")
+
+
+def test_synthetic_cram_parity(tmp_path):
+    pysam = pytest.importorskip("pysam")
+    ref = str(tmp_path / "ref.fa")
+    cram = str(tmp_path / "in.cram")
+    Path(ref).write_bytes(b">chr1\n" + b"ACGT" * 250 + b"\n")
+    pysam.faidx(ref)
+    with pysam.AlignmentFile(BAM, "rb") as src:
+        with pysam.AlignmentFile(cram, "wc", template=src, reference_filename=ref) as writer:
+            for r in src:
+                writer.write(r)
+    pysam.index(cram)
+    with rubam.AlignmentFile(cram, reference_filename=ref) as f:
+        with pysam.AlignmentFile(cram, "rc", reference_filename=ref) as oracle:
+            ours = list(f.fetch("chr1", 0, 1000))
+            expected = list(oracle.fetch("chr1", 0, 1000))
+        assert len(ours) == len(expected) == 50
+        for a, b in zip(ours, expected):
+            assert (a.query_name, a.query_sequence, a.cigarstring, list(a.query_qualities)) == (
+                b.query_name, b.query_sequence, b.cigarstring, list(b.query_qualities))
+            assert (a.get_tag("MD"), a.get_tag("NM")) == (b.get_tag("MD"), b.get_tag("NM"))
+        with pytest.raises(ValueError):
+            f.fetch("missing")
+    with pytest.raises(OSError):
+        rubam.AlignmentFile(cram, reference_filename=str(tmp_path / "missing.fa"))
+    wrong = str(tmp_path / "wrong.fa")
+    Path(wrong).write_bytes(b">chr1\n" + b"T" * 1000 + b"\n")
+    pysam.faidx(wrong)
+    with rubam.AlignmentFile(cram, reference_filename=wrong) as f, pytest.raises(OSError):
+        list(f.fetch("chr1", 0, 1000))
