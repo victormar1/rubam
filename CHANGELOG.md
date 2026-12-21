@@ -6,6 +6,8 @@ versioning follows [SemVer](https://semver.org/) starting at v0.3.0.
 
 ## [Unreleased]
 
+- Complete BGZFile reads and writes across block boundaries. Propagate
+  final block and EOF errors on close, including context manager exit.
 - Reject missing BGZF EOF blocks when opening, processing or indexing
   compressed VCF. Report automatic VCF header changes on readers and
   in native tools. Sync recovered output before publishing it.
