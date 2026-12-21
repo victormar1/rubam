@@ -4,11 +4,11 @@ use noodles::{bgzf, vcf};
 use std::{
     collections::{BTreeMap, HashSet},
     fs::File,
-    io::{self, BufRead, BufReader, BufWriter, Read, Write},
+    io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write},
     path::Path,
 };
 
-type Counts = BTreeMap<&'static str, u64>;
+pub(crate) type Counts = BTreeMap<&'static str, u64>;
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -62,19 +62,86 @@ fn parse(raw: &str) -> io::Result<vcf::Header> {
 }
 
 /// Legacy text headers only. Never change the numeric dictionary of a BCF.
-pub(crate) fn read_header(mut reader: impl Read) -> io::Result<vcf::Header> {
+pub(crate) fn header_with_report(mut reader: impl Read) -> io::Result<(vcf::Header, Counts)> {
     let mut raw = String::new();
     reader.read_to_string(&mut raw)?;
-    parse(&raw).or_else(|_| parse(&prepare_header(&raw, &mut Counts::new(), false)))
+    let mut counts = Counts::new();
+    let header = match parse(&raw) {
+        Ok(header) => header,
+        Err(original) => {
+            let text = prepare_header(&raw, &mut counts, false);
+            parse(&text).map_err(|_| original)?
+        }
+    };
+    Ok((header, counts))
+}
+
+pub(crate) fn read_header(reader: impl Read) -> io::Result<vcf::Header> {
+    let (header, counts) = header_with_report(reader)?;
+    if !counts.is_empty() {
+        // Native tools also run without Python. Never print paths or header data.
+        let _ = writeln!(io::stderr(), "rubam: VCF header adjusted {counts:?}");
+    }
+    Ok(header)
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum Compression {
+    Plain,
+    Gzip,
+    Bgzf,
+}
+
+// Check the same descriptor we will decode. Gzip extra fields may precede BC.
+// A missing final BGZF block is otherwise indistinguishable from a clean EOF.
+pub(crate) fn compression(file: &mut File) -> io::Result<Compression> {
+    let mut magic = [0; 2];
+    let mut kind = Compression::Plain;
+    if file.metadata()?.len() >= 2 {
+        file.read_exact(&mut magic)?;
+        if magic == [0x1f, 0x8b] {
+            kind = Compression::Gzip;
+            let mut fixed = [0; 8];
+            file.read_exact(&mut fixed)?;
+            if fixed[0] == 8 && fixed[1] & 4 != 0 {
+                let mut len = [0; 2];
+                file.read_exact(&mut len)?;
+                let mut extra = vec![0; u16::from_le_bytes(len) as usize];
+                file.read_exact(&mut extra)?;
+                let mut rest = &extra[..];
+                while let [a, b, lo, hi, data @ ..] = rest {
+                    let size = u16::from_le_bytes([*lo, *hi]) as usize;
+                    rest = data
+                        .get(size..)
+                        .ok_or_else(|| invalid("invalid gzip extra field"))?;
+                    if [*a, *b] == *b"BC" && size == 2 {
+                        super::super::merge::check_eof_file(file)?;
+                        kind = Compression::Bgzf;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    file.rewind()?;
+    Ok(kind)
 }
 
 pub(super) fn open(path: &Path) -> io::Result<Box<dyn BufRead>> {
-    let mut input = BufReader::new(File::open(path)?);
-    if input.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
-        Ok(Box::new(BufReader::new(MultiGzDecoder::new(input))))
-    } else {
+    let mut file = File::open(path)?;
+    let kind = compression(&mut file)?;
+    let input = BufReader::new(file);
+    if kind == Compression::Plain {
         Ok(Box::new(input))
+    } else {
+        Ok(Box::new(BufReader::new(MultiGzDecoder::new(input))))
     }
+}
+
+fn read_row(src: &mut dyn BufRead, line: &mut String, number: u64) -> io::Result<usize> {
+    line.clear();
+    src.read_line(line)
+        .map_err(|e| io::Error::new(e.kind(), format!("VCF row {number}: {e}")))
 }
 
 fn has_af_list(line: &str) -> bool {
@@ -209,13 +276,6 @@ pub fn repair_native(input: &Path, output: &Path, latin1_metadata: bool) -> io::
         }
     }
     let mut counts = Counts::new();
-    let mut magic = [0; 16];
-    if File::open(input)?.read_exact(&mut magic).is_ok()
-        && magic.starts_with(&[0x1f, 0x8b, 8, 4])
-        && &magic[12..] == b"BC\x02\x00"
-    {
-        super::super::merge::check_eof(input)?;
-    }
     let mut src = open(input)?;
     let raw = read_metadata(&mut src, latin1_metadata, &mut counts)?;
     let mut line = String::new();
@@ -224,12 +284,13 @@ pub fn repair_native(input: &Path, output: &Path, latin1_metadata: bool) -> io::
         .lines()
         .any(|l| l.starts_with("##FORMAT=<ID=AF,Number=1,Type=Float,"))
     {
-        while src.read_line(&mut line)? != 0 {
+        let mut number = 1;
+        while read_row(&mut src, &mut line, number)? != 0 {
             if has_af_list(&line) {
                 widen = true;
                 break;
             }
-            line.clear();
+            number += 1;
         }
         src = open(input)?;
         if read_metadata(&mut src, latin1_metadata, &mut Counts::new())? != raw {
@@ -244,8 +305,7 @@ pub fn repair_native(input: &Path, output: &Path, latin1_metadata: bool) -> io::
     let mut n = 0;
     let mut row = Vec::new();
     loop {
-        line.clear();
-        if src.read_line(&mut line)? == 0 {
+        if read_row(&mut src, &mut line, n + 1)? == 0 {
             break;
         }
         n += 1;
@@ -275,6 +335,7 @@ pub fn repair_native(input: &Path, output: &Path, latin1_metadata: bool) -> io::
         return Err(invalid("VCF record count changed"));
     }
     drop(check);
+    tmp.as_file().sync_all()?;
     tmp.persist_noclobber(output)?;
     counts.insert("records", n);
     Ok(counts)

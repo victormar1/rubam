@@ -116,7 +116,7 @@ impl Text {
                     .get_mut()
                     .read_until(b'\n', &mut bytes)
                     .map(|n| (n, u64::from(r.get_ref().virtual_position()))),
-                Source::Gzip(r, _) => r
+                Source::Gzip(r) => r
                     .get_mut()
                     .read_until(b'\n', &mut bytes)
                     .map(|n| (n, self.offset + n as u64)),

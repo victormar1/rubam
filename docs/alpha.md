@@ -114,7 +114,17 @@ For VCF input the reader keeps the first matching INFO or FORMAT definition
 when only the final plain description differs. Conflicting types, counts
 or other attributes still fail. Legacy VCF 4.3 integer SVLEN declared with
 `Number=1` is exposed as `Number=.` and yields a list. BCF dictionaries
-are unchanged. Ordinary gzip and concatenated members support iteration.
+are unchanged. On an open reader, `f.header_repairs` returns the number of
+changes by category (`duplicate_definitions` and `info_svlen`). An unchanged
+header returns an empty dictionary. Native bcftools commands report these
+counts on standard error and use the adjusted header for their outputs.
+
+Use a compressed suffix (`.gz`, `.bgz`, `.bgzf`) for compressed input to
+`VariantFile`. Ordinary gzip and concatenated members support iteration.
+Opening a BGZF VCF, building its index and recovering it require the final
+BGZF EOF block. A missing complete gzip member or a plain text truncation
+at a row boundary may be undetectable. A terminal marker alone cannot prove
+that all data blocks are present.
 
 For malformed data fields, create a separate BGZF file explicitly.
 
@@ -126,21 +136,25 @@ print(report)
 rubam.tools.bcftools.index("recovered.vcf.gz")
 ```
 
-The report includes `records` and counts for changes made. The output
-preserves sample order, nonempty field text and missing array positions.
+The report includes `records` and counts for changes made to the header
+and rows. Data rows preserve sample order, nonempty field text and missing
+array positions.
 Line endings become LF. Empty elements in variable-length String INFO
 fields become `.`. A missing leading GT before a colon becomes `.`
 with no inferred ploidy. A scalar Float FORMAT/AF declaration becomes
 variable-length only if a list occurs. This check can require a second pass.
 Only use `latin1_metadata=True` for known legacy metadata. It decodes
 invalid UTF-8 lines starting with `##` as Latin-1. It never recodes
-sample labels or data rows.
+sample labels or data rows. Windows-1252 is not detected. Bytes 0x80 through
+0x9f have their Latin-1 control character meanings.
 
-The function reparses every output row and checks its count before making
-the file visible. Empty input, malformed numeric values, incompatible
+The function reparses the output, checks the row count and syncs the
+temporary file before publishing it. It does not compare fields against
+the input or guarantee directory durability after a power failure. Empty input, malformed numeric values, incompatible
 declarations, missing BGZF EOF markers and existing destinations or
 sidecars cause an error. Rebuild the index separately on sorted output.
 Recovery retains identifying metadata. Keep recovered files private.
+The temporary file uses owner-only permissions on Unix.
 It cannot reconstruct missing sequence, calls or sections of a file.
 
 ## Multi-threaded variants
@@ -156,6 +170,16 @@ or unreadable index does not prevent sequential decoding. Region queries
 still require a valid index. Rebuild stale indexes before use.
 The stream tracks the last delivered offset for `tell`. Seeking, resetting
 or closing cancels read-ahead. Indexed fetch uses a separate reader.
+An error terminates parallel iteration. Its cursor remains at the end of
+the last delivered record. Single-threaded text parsing consumes a malformed
+row and can continue on the next row. After any error, use `reset()` or
+`seek()` to a known record boundary before resuming. Seeking in ordinary
+gzip replays the input from the beginning. Keep the input unchanged.
+
+Open a fresh reader in each process. Iteration and cursor operations on an
+inherited reader raise `OSError` after `fork`. Prefer `spawn` or `forkserver`.
+Closing an inherited reader avoids joining vanished workers. Any copied
+worker state in the child is then reclaimed when the child exits.
 Throughput depends on contig balance, storage and record complexity.
 
 ## Native tools and limits
@@ -183,8 +207,13 @@ Throughput depends on contig balance, storage and record complexity.
   single reader per query. The test matrix covers CRAM 3.0 and 3.1,
   embedded and external references, reference-free data, multiple slices
   per container and mixed-reference slices. Indexed queries select each
-  matching physical container once. Index offsets beyond EOF raise an
-  error. Codec support outside these fixtures remains experimental.
+  matching physical container once. A missing start or zero span on the
+  requested reference, or a selected offset outside the file, raises an error.
+  Rebuild the CRAI whenever the data changes. Stored tags are returned as
+  decoded. Supply the matching FASTA to derive missing MD and NM tags,
+  including for files with an embedded reference. Without a FASTA these
+  two derived tags may differ from htslib defaults.
+  Codec support outside these fixtures remains experimental.
   CRAM writing and virtual-offset seek/tell remain
   unsupported. Keep indexed CRAM and variant fetch windows small. They buffer
   returned records. Retained BAM and CRAM reads share an immutable header

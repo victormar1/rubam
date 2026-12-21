@@ -4,7 +4,7 @@
 //! `noodles-vcf` and (later) `noodles-bcf`, with a streaming iterator and an
 //! indexed query path. Phase A of `paper/PLAN_v0.3.md`.
 
-use crate::tools::bcftools::repair::read_header as text_header;
+use crate::tools::bcftools::repair::{self, header_with_report as text_header};
 mod parallel;
 mod text;
 use std::cell::{Cell, RefCell};
@@ -20,6 +20,42 @@ use noodles::vcf::variant::record::samples::series::Value;
 use pyo3::exceptions::{PyIOError, PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
+
+// Do not issue a getpid syscall for every decoded and recycled row.
+// Python invokes the child callback before returning from os.fork.
+// Control operations and worker teardown always check the real PID.
+#[cfg(unix)]
+static PYTHON_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(unix)]
+#[pyfunction]
+fn refresh_process_id() {
+    PYTHON_PID.store(std::process::id(), std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(unix)]
+pub(crate) fn register_fork_hook(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let os = m.py().import("os")?;
+    if os.hasattr("register_at_fork")? {
+        let kwargs = PyDict::new(m.py());
+        kwargs.set_item("after_in_child", wrap_pyfunction!(refresh_process_id, m)?)?;
+        os.call_method("register_at_fork", (), Some(&kwargs))?;
+        refresh_process_id();
+    }
+    Ok(())
+}
+
+#[inline]
+fn process_changed(owner: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let current = PYTHON_PID.load(std::sync::atomic::Ordering::Relaxed);
+        if current != 0 {
+            return current != owner;
+        }
+    }
+    cfg!(unix) && owner != std::process::id()
+}
 
 type Stream = Rc<RefCell<VariantStream>>;
 type VcfWriterPlain = vcf::io::Writer<Box<dyn Write>>;
@@ -116,6 +152,12 @@ impl VariantFile {
         Ok(VariantHeader { inner: h.clone() })
     }
 
+    /// Counts of compatibility changes applied to the input VCF header.
+    #[getter]
+    fn header_repairs(&self) -> PyResult<repair::Counts> {
+        Ok(self.stream()?.borrow().repairs.clone())
+    }
+
     #[getter]
     fn is_open(&self) -> bool {
         !self.closed.get()
@@ -127,7 +169,7 @@ impl VariantFile {
             Some(VariantIo::Reader(r)) => {
                 let mut stream = r.borrow_mut();
                 stream.closed = true;
-                stream.parallel = None;
+                stream.cancel_parallel();
             }
             Some(VariantIo::WriterPlain(mut w)) => w.get_mut().flush()?,
             Some(VariantIo::WriterBgzf(w)) => w.into_inner().finish()?.flush()?,
@@ -282,7 +324,7 @@ impl VariantFile {
                     $r.read_header()?
                 };
                 (vcf, $r:ident) => {
-                    crate::tools::bcftools::vcf_read_header(text_header($r.header_reader())?)
+                    crate::tools::bcftools::vcf_read_header(text_header($r.header_reader())?.0)
                 };
             }
             macro_rules! collect_records {
@@ -332,14 +374,19 @@ impl VariantFile {
     fn stream(&self) -> PyResult<Stream> {
         self.ensure_reader()?;
         match self.inner.borrow().as_ref() {
-            Some(VariantIo::Reader(r)) => Ok(r.clone()),
+            Some(VariantIo::Reader(r)) => {
+                r.borrow().check_process()?;
+                Ok(r.clone())
+            }
             _ => Err(PyIOError::new_err("file is closed")),
         }
     }
     fn open_read(path: &str) -> PyResult<Self> {
-        let (mut reader, header) = Source::open(path)?;
+        let (mut reader, header, repairs) = Source::open(path)?;
         let start = reader.tell()?;
         let stream = VariantStream {
+            owner: std::process::id(),
+            repairs,
             closed: false,
             parallel: None,
             source: if matches!(&reader, Source::Bcf(_)) {
@@ -514,7 +561,7 @@ impl VariantFile {
             "UNKNOWN"
         }
     }
-    /// Compression detected when opening the stream.
+    /// Format by suffix, distinguishing ordinary gzip in compressed VCF input.
     #[getter]
     fn compression(&self) -> &'static str {
         let p = self.path.to_ascii_lowercase();
@@ -581,8 +628,7 @@ impl VariantFile {
     fn reset(&self) -> PyResult<()> {
         let stream = self.stream()?;
         let start = stream.borrow().start;
-        stream.borrow_mut().parallel = None;
-        stream.borrow_mut().reader.seek(start)?;
+        self.seek(start)?;
         Ok(())
     }
     /// pysam `add_hts_options(opts)` — no-op for pysam-compat.
@@ -596,20 +642,46 @@ fn gzip_reader(file: File) -> GzipReader {
 }
 
 enum Source {
-    Gzip(Box<vcf::io::Reader<GzipReader>>, String),
+    Gzip(Box<vcf::io::Reader<GzipReader>>),
     Plain(vcf::io::Reader<BufReader<File>>),
     Bgzf(vcf::io::Reader<bgzf::io::Reader<File>>),
     Bcf(bcf::io::Reader<bgzf::io::Reader<File>>),
 }
 struct VariantStream {
+    owner: u32,
+    repairs: repair::Counts,
     closed: bool,
     reader: Source,
     parallel: Option<parallel::Parallel>,
     source: vcf::Header,
     start: u64,
 }
+impl VariantStream {
+    fn check_process(&self) -> std::io::Result<()> {
+        if cfg!(unix) && self.owner != std::process::id() {
+            return Err(std::io::Error::other("reopen VariantFile after fork"));
+        }
+        Ok(())
+    }
+
+    fn cancel_parallel(&mut self) {
+        let engine = self.parallel.take();
+        if cfg!(unix) && self.owner != std::process::id() {
+            // Only the calling thread survives fork. Touching a copied
+            // channel or joining a vanished thread can deadlock the child.
+            std::mem::forget(engine);
+        }
+    }
+}
+
+impl Drop for VariantStream {
+    fn drop(&mut self) {
+        self.cancel_parallel();
+    }
+}
+
 impl Source {
-    fn open(path: &str) -> std::io::Result<(Self, vcf::Header)> {
+    fn open(path: &str) -> std::io::Result<(Self, vcf::Header, repair::Counts)> {
         let mut file = File::open(path)?;
         let mut reader = if path.to_ascii_lowercase().ends_with(".bcf") {
             Source::Bcf(bcf::io::Reader::new(file))
@@ -617,30 +689,21 @@ impl Source {
             .iter()
             .any(|suffix| path.to_ascii_lowercase().ends_with(suffix))
         {
-            let mut magic = [0; 16];
-            let n = file.read(&mut magic)?;
-            file.rewind()?;
-            if n >= 4
-                && magic.starts_with(&[0x1f, 0x8b, 8])
-                && (magic[3] & 4 == 0 || &magic[12..16] != b"BC\x02\x00")
-            {
-                Source::Gzip(
-                    Box::new(vcf::io::Reader::new(gzip_reader(file))),
-                    path.into(),
-                )
+            if repair::compression(&mut file)? == repair::Compression::Gzip {
+                Source::Gzip(Box::new(vcf::io::Reader::new(gzip_reader(file))))
             } else {
                 Source::Bgzf(vcf::io::Reader::new(bgzf::io::Reader::new(file)))
             }
         } else {
             Source::Plain(vcf::io::Reader::new(BufReader::new(file)))
         };
-        let header = match &mut reader {
-            Source::Bcf(r) => r.read_header()?,
+        let (header, repairs) = match &mut reader {
+            Source::Bcf(r) => (r.read_header()?, repair::Counts::new()),
             Source::Bgzf(r) => text_header(r.header_reader())?,
-            Source::Gzip(r, _) => text_header(r.header_reader())?,
+            Source::Gzip(r) => text_header(r.header_reader())?,
             Source::Plain(r) => text_header(r.header_reader())?,
         };
-        Ok((reader, header))
+        Ok((reader, header, repairs))
     }
     fn read(
         &mut self,
@@ -648,7 +711,7 @@ impl Source {
         record: &mut vcf::variant::RecordBuf,
     ) -> std::io::Result<usize> {
         match self {
-            Source::Gzip(r, _) => r.read_record_buf(source, record),
+            Source::Gzip(r) => r.read_record_buf(source, record),
             Source::Plain(r) => r.read_record_buf(source, record),
             Source::Bgzf(r) => r.read_record_buf(source, record),
             Source::Bcf(r) => r.read_record_buf(source, record),
@@ -656,7 +719,7 @@ impl Source {
     }
     fn tell(&mut self) -> std::io::Result<u64> {
         Ok(match self {
-            Source::Gzip(r, _) => {
+            Source::Gzip(r) => {
                 let buf = r.get_ref();
                 u64::MAX - buf.get_ref().limit() - buf.buffer().len() as u64
             }
@@ -667,13 +730,24 @@ impl Source {
     }
     fn seek(&mut self, offset: u64) -> std::io::Result<u64> {
         Ok(match self {
-            Source::Gzip(r, path) => {
-                // Gzip has no virtual offsets. Replay to a decoded byte offset.
-                let mut next = gzip_reader(File::open(path)?);
-                if std::io::copy(&mut next.by_ref().take(offset), &mut std::io::sink())? != offset {
-                    return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+            Source::Gzip(r) => {
+                // Rewind the original file, even if its path was replaced.
+                // Cloned descriptors share a cursor. Restore it on failure
+                // so the current decoder can still use its buffered input.
+                let decoder = r.get_mut().get_mut().get_mut();
+                let file = decoder.get_mut();
+                let saved = file.stream_position()?;
+                let mut copy = file.try_clone()?;
+                copy.rewind()?;
+                let mut next = gzip_reader(copy);
+                match std::io::copy(&mut next.by_ref().take(offset), &mut std::io::sink()) {
+                    Ok(n) if n == offset => *r.get_mut() = next,
+                    result => {
+                        file.seek(SeekFrom::Start(saved))?;
+                        result?;
+                        return Err(std::io::ErrorKind::UnexpectedEof.into());
+                    }
                 }
-                *r.get_mut() = next;
                 offset
             }
             Source::Plain(r) => r.get_mut().seek(SeekFrom::Start(offset))?,
@@ -703,8 +777,19 @@ impl VariantFileIter {
         if state.closed {
             return Err(PyValueError::new_err("file is closed"));
         }
+        if process_changed(state.owner)
+            || state
+                .parallel
+                .as_ref()
+                .is_some_and(parallel::Parallel::needs_batch)
+        {
+            state.check_process()?;
+        }
         let VariantStream {
-            reader, parallel, ..
+            reader,
+            parallel,
+            owner,
+            ..
         } = &mut *state;
         let mut record = if let Some(parallel) = parallel {
             let Some(r) = parallel.next(reader, &self.source)? else {
@@ -722,7 +807,10 @@ impl VariantFileIter {
             p.apply(&mut record)?;
         }
         Ok(Some(VariantRecord {
-            recycle: parallel.as_ref().and_then(parallel::Parallel::recycler),
+            recycle: parallel
+                .as_ref()
+                .and_then(parallel::Parallel::recycler)
+                .map(|tx| (*owner, tx)),
             inner: record,
             header: self.header.clone(),
         }))
@@ -757,14 +845,18 @@ impl VariantFileFetchIter {
 /// Python-side handle to a VCF/BCF record (a single variant line).
 #[pyclass]
 pub struct VariantRecord {
-    recycle: Option<parallel::Recycle>,
+    recycle: Option<(u32, parallel::Recycle)>,
     pub(crate) inner: vcf::variant::RecordBuf,
     pub(crate) header: Arc<vcf::Header>,
 }
 
 impl Drop for VariantRecord {
     fn drop(&mut self) {
-        if let Some(recycle) = self.recycle.take() {
+        if let Some((owner, recycle)) = self.recycle.take() {
+            if process_changed(owner) {
+                std::mem::forget(recycle);
+                return;
+            }
             // The producer may be blocked on read-ahead or already closed.
             let _ = recycle.try_send(std::mem::take(&mut self.inner));
         }
@@ -1989,8 +2081,16 @@ impl VariantFile {
         if offset < stream.borrow().start {
             return Err(PyValueError::new_err("offset is inside the header"));
         }
-        stream.borrow_mut().parallel = None;
-        let position = stream.borrow_mut().reader.seek(offset)?;
+        let mut state = stream.borrow_mut();
+        let restart = state.parallel.take().is_some();
+        let position = state.reader.seek(offset)?;
+        if restart {
+            state.parallel = Some(parallel::Parallel::new(
+                &self.path,
+                &mut state,
+                self.threads,
+            )?);
+        }
         Ok(position)
     }
     fn tell(&self) -> PyResult<u64> {

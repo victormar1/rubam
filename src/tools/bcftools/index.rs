@@ -58,8 +58,14 @@ fn index_path(input: &Path, kind: IndexKind) -> PathBuf {
 /// Index both formats with the same span semantics as the VCF reader.
 fn build_vcf_index(input: &Path, format: vcf::index::Format) -> io::Result<vcf::Index> {
     use csi::binning_index::index::reference_sequence::bin::Chunk;
-    let mut reader =
-        vcf::io::Reader::new(bgzf::io::Reader::new(BufReader::new(File::open(input)?)));
+    let mut file = File::open(input)?;
+    if super::repair::compression(&mut file)? != super::repair::Compression::Bgzf {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "VCF index requires BGZF",
+        ));
+    }
+    let mut reader = vcf::io::Reader::new(bgzf::io::Reader::new(BufReader::new(file)));
     let header = super::vcf_read_header(super::repair::read_header(reader.header_reader())?);
     let mut builder = vcf::index::Indexer::builder().set_format(format);
     if let Some(len) = header.contigs().values().filter_map(|c| c.length()).max() {

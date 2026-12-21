@@ -1,5 +1,7 @@
 """Parallel decoding must preserve file order, cursor position and projections."""
 from pathlib import Path
+import subprocess
+import sys
 import pytest
 import rubam
 
@@ -124,3 +126,57 @@ def test_repeated_typed_records_remain_independent(tmp_path):
             assert list(r.samples) == ["second"]
             assert r.samples["second"]["GT"] == (1, 1)
             assert not r.info
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux fork regression")
+@pytest.mark.parametrize("mode,index", [("w", False), ("wb", False), ("wb", True)])
+def test_fork_rejects_inherited_stream_and_preserves_parent(tmp_path, mode, index):
+    path = str(tmp_path / ("fork.bcf" if mode == "wb" else "fork.vcf"))
+    with rubam.VariantFile(VCF) as f, rubam.VariantFile(path, mode, header=f.header) as out:
+        for record in f:
+            for _ in range(50):
+                out.write(record)
+    if index:
+        rubam.tools.bcftools.index(path, csi=True)
+    # Isolate fork from pytest and time out both sides even on a native stall.
+    subprocess.run([sys.executable, "-c", """
+import os, signal, sys
+import rubam
+with rubam.VariantFile(sys.argv[1], threads=4) as f:
+    it = iter(f)
+    kept = next(it)
+    pid = os.fork()
+    if pid == 0:
+        signal.alarm(5)
+        for op in (lambda: next(it), lambda: iter(f), f.reset, lambda: f.seek(0), f.tell):
+            try:
+                op()
+            except OSError as exc:
+                if "fork" not in str(exc):
+                    os._exit(2)
+            else:
+                os._exit(3)
+        del kept
+        f.close()
+        os._exit(0)
+    assert os.waitpid(pid, 0)[1] == 0
+    assert sum(1 for _ in it) == 4999
+""", path], check=True, timeout=20)
+
+
+def test_wide_samples_and_records_retained_on_early_close(tmp_path):
+    p = tmp_path / "wide.vcf"
+    names = ["S%d" % i for i in range(2100)]
+    p.write_text('##fileformat=VCFv4.3\n##contig=<ID=c,length=100>\n'
+                 '##FORMAT=<ID=GT,Number=1,Type=String,Description="genotype">\n'
+                 '#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t'
+                 + "\t".join(names) + "\n"
+                 + "".join("c\t%d\t.\tA\tG\t.\tPASS\t.\tGT" % i + "\t0/1" * len(names)
+                           + "\n" for i in range(1, 13)))
+    for threads in (1, 4):
+        with rubam.VariantFile(str(p), threads=threads) as f:
+            assert [r.pos for r in f] == list(range(1, 13))
+            f.reset()
+            it = iter(f)
+            kept = [next(it) for _ in range(3)]
+        assert [r.samples[names[-1]]["GT"] for r in kept] == [(0, 1)] * 3

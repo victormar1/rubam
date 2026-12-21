@@ -6,6 +6,15 @@ versioning follows [SemVer](https://semver.org/) starting at v0.3.0.
 
 ## [Unreleased]
 
+- Reject missing BGZF EOF blocks when opening, processing or indexing
+  compressed VCF. Report automatic VCF header changes on readers and
+  in native tools. Sync recovered output before publishing it.
+- Guard inherited variant streams after fork and restart parallel decoding
+  when seeking an active iterator.
+- Reject missing CRAI intervals on the requested reference. Share immutable
+  alignment headers with Python header objects. Test paired reads, placed
+  unmapped mates, late slices and retained headers in a fresh process.
+
 ## [0.4.0-rc.1] - pre-release
 
 - Read gzip VCF sequentially. Accept repeated compatible INFO and FORMAT

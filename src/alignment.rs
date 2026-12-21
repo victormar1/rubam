@@ -322,7 +322,7 @@ pub struct AlignmentFile {
     /// `check_truncation` flag — pysam-compat no-op storage.
     check_truncation_flag: std::cell::Cell<bool>,
     inner: RefCell<Option<AnyIo>>,
-    header: Option<noodles::sam::Header>,
+    header: Option<std::sync::Arc<noodles::sam::Header>>,
     closed: std::cell::Cell<bool>,
     cursor: std::rc::Rc<std::cell::Cell<Option<u64>>>,
 }
@@ -352,8 +352,7 @@ impl AlignmentFile {
                     .header
                     .as_ref()
                     .ok_or_else(|| PyValueError::new_err("missing CRAM header"))?
-                    .clone()
-                    .into(),
+                    .clone(),
                 cursor: self.cursor.clone(),
             });
         }
@@ -461,7 +460,7 @@ impl AlignmentFile {
                 hts_options: RefCell::new(Vec::new()),
                 check_truncation_flag: std::cell::Cell::new(true),
                 inner: RefCell::new(Some(AnyIo::Cram(std::rc::Rc::new(RefCell::new(reader))))),
-                header: Some(header),
+                header: Some(header.into()),
                 closed: std::cell::Cell::new(false),
                 cursor: Default::default(),
             })
@@ -483,7 +482,7 @@ impl AlignmentFile {
                     hts_options: RefCell::new(Vec::new()),
                     check_truncation_flag: std::cell::Cell::new(true),
                     inner: RefCell::new(Some(AnyIo::Bam(reader))),
-                    header: Some(header),
+                    header: Some(header.into()),
                     closed: std::cell::Cell::new(false),
                     cursor: Default::default(),
                 })
@@ -498,7 +497,7 @@ impl AlignmentFile {
                     hts_options: RefCell::new(Vec::new()),
                     check_truncation_flag: std::cell::Cell::new(true),
                     inner: RefCell::new(None),
-                    header: Some(header),
+                    header: Some(header.into()),
                     closed: std::cell::Cell::new(false),
                     cursor: Default::default(),
                 })
@@ -695,6 +694,9 @@ impl AlignmentFile {
                     first as u64,
                     last as u64,
                     |h, mut rec| {
+                        if buf.is_empty() && h != header.as_ref() {
+                            return Err(std::io::Error::other("CRAM header changed"));
+                        }
                         crate::cram::normalize(h, &mut rec, &mut window)?;
                         buf.push(AnyRecord::Cram(rec));
                         Ok(())
@@ -703,7 +705,7 @@ impl AlignmentFile {
             }
             let cram_iter = AlignmentFileFetchIter {
                 records: RefCell::new(buf.into_iter()),
-                header: header.into(),
+                header,
             };
             Ok(Py::new(py, cram_iter)?.into_any().into())
         } else {
@@ -1244,7 +1246,7 @@ impl AlignmentFile {
         if let Some(AnyIo::Cram(cursor)) = self.inner.borrow().as_ref() {
             let (header, reader) =
                 crate::cram::Stream::open(&self.path, self.reference_filename.as_deref())?;
-            if self.header.as_ref() != Some(&header) {
+            if self.header.as_deref() != Some(&header) {
                 return Err(PyIOError::new_err("CRAM header changed"));
             }
             *cursor.borrow_mut() = reader;
@@ -1389,7 +1391,7 @@ impl AlignedSegment {
         let hdr = header.map(|h| h.inner.clone()).unwrap_or_default();
         Ok(Self {
             record: AnyRecord::Cram(RecordBuf::default()),
-            header: hdr.into(),
+            header: hdr,
         })
     }
 
@@ -1656,7 +1658,7 @@ impl AlignedSegment {
         // Construct an empty buffer bound to the header.
         let mut seg = Self {
             record: AnyRecord::Cram(RecordBuf::default()),
-            header: header.inner.clone().into(),
+            header: header.inner.clone(),
         };
 
         // Resolve a reference name to its 0-based index in the header.
@@ -2782,7 +2784,7 @@ impl AlignmentFileFetchIter {
 
 #[pyclass]
 pub struct Header {
-    pub(crate) inner: noodles::sam::Header,
+    pub(crate) inner: std::sync::Arc<noodles::sam::Header>,
 }
 
 #[pymethods]
@@ -3503,7 +3505,7 @@ impl AlignedSegment {
     #[pyo3(name = "header")]
     fn header_alias(&self) -> Header {
         Header {
-            inner: noodles::sam::Header::clone(&self.header),
+            inner: self.header.clone(),
         }
     }
     /// pysam `get_tags(with_value_type=False)` — method form of `tags`.

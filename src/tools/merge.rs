@@ -38,11 +38,17 @@ pub(crate) fn check_input(input: &str, output: &Path) -> io::Result<()> {
 }
 
 pub(super) fn check_eof(input: impl AsRef<Path>) -> io::Result<()> {
+    check_eof_file(&mut File::open(input)?)
+}
+
+pub(crate) fn check_eof_file(f: &mut File) -> io::Result<()> {
     // A block-aligned truncation can otherwise look like a normal end of stream.
     const EOF: [u8; 28] = [
         31, 139, 8, 4, 0, 0, 0, 0, 0, 255, 6, 0, 66, 67, 2, 0, 27, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ];
-    let mut f = File::open(input)?;
+    if f.metadata()?.len() < EOF.len() as u64 {
+        return Err(invalid("missing BGZF EOF marker"));
+    }
     f.seek(SeekFrom::End(-28))?;
     let mut end = [0; 28];
     f.read_exact(&mut end)?;

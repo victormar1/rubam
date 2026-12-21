@@ -52,6 +52,8 @@ pub mod variant;
 #[cfg(feature = "python")]
 #[pymodule(gil_used = true)]
 fn _rubam(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    #[cfg(unix)]
+    variant::register_fork_hook(m)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(depth::get_depths, m)?)?;
     m.add_function(wrap_pyfunction!(depth::get_depths_numpy, m)?)?;

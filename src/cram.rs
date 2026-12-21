@@ -67,12 +67,15 @@ pub(crate) fn visit(
         if entry.reference_sequence_id() != Some(rid) {
             continue;
         }
-        let Some(first) = entry.alignment_start() else {
-            continue;
-        };
-        let Some(delta) = entry.alignment_span().checked_sub(1) else {
-            continue;
-        };
+        // The reference ID was matched above. An unplaced record (-1)
+        // is not queried, but a missing interval here can hide real reads.
+        let first = entry.alignment_start().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "missing CRAI alignment start")
+        })?;
+        let delta = entry
+            .alignment_span()
+            .checked_sub(1)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid CRAI span"))?;
         let last = first
             .checked_add(delta)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid CRAI span"))?;

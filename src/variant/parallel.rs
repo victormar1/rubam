@@ -64,7 +64,7 @@ impl Shards {
         let (tx, rx) = sync_channel(2);
         let (recycle, returned) = sync_channel::<RecordBuf>(2 * BATCH);
         let handle = std::thread::Builder::new().spawn(move || {
-            let (mut reader, source) = Source::open(&path)?;
+            let (mut reader, source, _) = Source::open(&path)?;
             if source != *header {
                 return Err(io::Error::other(
                     "variant header changed during parallel read",
@@ -201,6 +201,11 @@ impl Parallel {
             cursor,
             done: false,
         })
+    }
+
+    // Also guard the blocking worker boundary for forks outside Python.
+    pub(super) fn needs_batch(&self) -> bool {
+        self.rows.len() == 0
     }
 
     pub(super) fn recycler(&self) -> Option<Recycle> {

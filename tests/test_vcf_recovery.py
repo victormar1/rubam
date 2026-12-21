@@ -1,5 +1,7 @@
 """Only synthetic VCF. Compare ordered rows, including missing values."""
 import gzip
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -47,6 +49,7 @@ def test_matching_definitions_and_legacy_cardinality(tmp_path):
         w.write(text.encode())
     rubam.tools.bcftools.index(str(p))
     with rubam.VariantFile(str(p), threads=3) as f:
+        assert f.header_repairs == {"duplicate_definitions": 2, "info_svlen": 1}
         assert f.header.info["X"].description == "labels"
         assert f.header.info["SVLEN"].number == "."
         r = next(iter(f))
@@ -125,6 +128,14 @@ def test_missing_terminal_block_and_stale_index_are_rejected(tmp_path):
     raw = src.read_bytes()
     src.write_bytes(raw[:-28])
     with pytest.raises(OSError, match="EOF"):
+        rubam.VariantFile(str(src))
+    for csi in (False, True):
+        with pytest.raises(OSError, match="EOF"):
+            rubam.tools.bcftools.index(str(src), csi=csi)
+    with pytest.raises(OSError, match="EOF"):
+        rubam.tools.bcftools.view(str(src), output=str(dst))
+    assert list(tmp_path.iterdir()) == [src]
+    with pytest.raises(OSError, match="EOF"):
         rubam.repair_vcf(src, dst)
     src.write_bytes(raw)
     Path(str(dst) + ".csi").write_bytes(b"old index")
@@ -147,3 +158,86 @@ def test_ordered_parallel_error_and_long_line(tmp_path):
         assert list(it) == []
         f.reset()
         assert next(iter(f)).pos == 1
+
+
+def test_svlen_alone_and_tool_header_notice(tmp_path):
+    # The native warning contains counts only, never paths or metadata.
+    p, dest = tmp_path / "input.vcf", tmp_path / "view.vcf"
+    extra = '##INFO=<ID=SVLEN,Number=1,Type=Integer,Description="private label">\n'
+    p.write_text(BASE + extra + COLUMNS + "\n" + ROW + "\n")
+    with rubam.VariantFile(str(p)) as f:
+        assert f.header_repairs == {"info_svlen": 1}
+        assert f.header.info["SVLEN"].number == "."
+    notice = subprocess.run([
+        sys.executable, "-c",
+        "import rubam, sys; rubam.tools.bcftools.view(sys.argv[1], output=sys.argv[2])",
+        str(p), str(dest),
+    ], check=True, capture_output=True, text=True, timeout=30).stderr
+    assert "info_svlen" in notice and "private label" not in notice and str(p) not in notice
+    assert "ID=SVLEN,Number=." in dest.read_text()
+    with rubam.VariantFile(str(dest)) as f:
+        assert f.header_repairs == {}
+
+
+def test_scalar_af_and_invalid_utf8_row(tmp_path):
+    p, dest = tmp_path / "input.vcf", tmp_path / "output.vcf.gz"
+    text = (BASE.replace("4.3", "4.2") + GT + AF + COLUMNS + "\tFORMAT\ts\n"
+            + ROW + "\tGT:AF\t0/1:0.25\n")
+    p.write_bytes(text.encode())
+    assert rubam.repair_vcf(p, dest) == {"records": 1}
+    assert AF in gzip.decompress(dest.read_bytes()).decode()
+    for data in (text, BASE + COLUMNS + "\n" + ROW + "\n"):
+        p.write_bytes(data.encode() + b"\xff\n")
+        with pytest.raises(OSError, match="VCF row 2"):
+            rubam.repair_vcf(p, tmp_path / "bad.vcf.gz", latin1_metadata=True)
+        assert not (tmp_path / "bad.vcf.gz").exists()
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_read_error_and_cursor_contract(tmp_path, threads):
+    p = tmp_path / "fail.vcf"
+    good = BASE + COLUMNS + "\n" + ROW + "\n"
+    bad = ROW.replace("\t1\t", "\tbad\t") + "\n"
+    p.write_bytes((good + bad + ROW).encode())
+    with rubam.VariantFile(str(p), threads=threads) as f:
+        it = iter(f)
+        assert next(it).pos == 1
+        with pytest.raises(OSError):
+            next(it)
+        assert f.tell() == (len(good + bad) if threads == 1 else len(good))
+        assert len(list(it)) == (1 if threads == 1 else 0)
+        f.reset()
+        assert next(it).pos == 1
+        with pytest.raises(OSError):
+            next(it)
+        assert len(list(it)) == (1 if threads == 1 else 0)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires rename of an open file")
+@pytest.mark.parametrize("threads", [1, 4])
+def test_gzip_seek_keeps_original_file(tmp_path, threads):
+    p = tmp_path / "input.vcf.gz"
+    text = BASE + COLUMNS + "\n" + ROW + "\n"
+    p.write_bytes(gzip.compress(text.encode()))
+    with rubam.VariantFile(str(p), threads=threads) as f:
+        assert next(iter(f)).pos == 1
+        p.rename(tmp_path / "old.vcf.gz")
+        p.write_bytes(gzip.compress(text.replace("\t1\t", "\t2\t").encode()))
+        f.reset()
+        assert next(iter(f)).pos == 1
+    with rubam.VariantFile(str(p)) as f:
+        assert next(iter(f)).pos == 2
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_truncated_gzip_member_keeps_valid_prefix(tmp_path, threads):
+    p = tmp_path / "truncated.vcf.gz"
+    prefix = (BASE + COLUMNS + "\n" + (ROW + "\n") * 513).encode()
+    p.write_bytes(gzip.compress(prefix) + gzip.compress((ROW + "\n").encode())[:8])
+    with rubam.VariantFile(str(p), threads=threads) as f:
+        it = iter(f)
+        assert all(next(it).pos == 1 for _ in range(513))
+        assert f.tell() == len(prefix)
+        with pytest.raises(OSError):
+            next(it)
+        assert f.tell() == len(prefix)
