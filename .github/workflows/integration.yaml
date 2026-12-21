@@ -18,7 +18,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # setup-python has no CPython 3.8/3.9 builds on Ubuntu 26.04.
+        os: [ubuntu-24.04, windows-latest, macos-latest]
         python-version: ["3.8", "3.9", "3.10", "3.11", "3.12", "3.13"]
         exclude:
           # Python 3.8 is not in setup-python's hosted-tool cache for arm64 macOS.
