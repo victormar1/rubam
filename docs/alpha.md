@@ -75,6 +75,9 @@ threshold, in BED coordinates. Empty intervals have null summary statistics.
   `fetch_with_index`. CRAM reads require a CRAI and, for externally referenced
   data, the matching indexed FASTA. CRAM writing and linear traversal remain
   unsupported. Keep indexed CRAM and variant windows small. They are buffered.
+- `FastxFile` detects gzip and BGZF by content. FASTQ sequences and
+  qualities may wrap onto multiple lines. Short or extra qualities raise
+  an error. Memory use scales with the largest record.
 - `TabixFile` reads UTF-8 BED, GFF and VCF lines using native TBI or CSI.
   It accepts custom index paths with the corresponding suffix. SAM Tabix
   indexes are unsupported.

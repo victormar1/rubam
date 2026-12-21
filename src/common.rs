@@ -392,3 +392,91 @@ mod tests {
         assert_eq!(coerce_version(""), "1.6");
     }
 }
+
+/// Streaming FASTQ reader supporting wrapped sequences and qualities.
+/// Each record is returned only after checking the number of quality scores.
+pub struct FastqReader<R> {
+    inner: R,
+    line: Vec<u8>,
+}
+
+impl<R: io::BufRead> FastqReader<R> {
+    pub fn new(inner: R) -> Self {
+        Self {
+            inner,
+            line: Vec::new(),
+        }
+    }
+
+    fn next_line(&mut self) -> io::Result<bool> {
+        self.line.clear();
+        let n = self.inner.read_until(b'\n', &mut self.line)?;
+        if self.line.last() == Some(&b'\n') {
+            self.line.pop();
+            if self.line.last() == Some(&b'\r') {
+                self.line.pop();
+            }
+        }
+        Ok(n != 0)
+    }
+
+    /// Returns false only at a clean record boundary.
+    pub fn read_record(&mut self, rec: &mut noodles::fastq::Record) -> io::Result<bool> {
+        use io::ErrorKind::{InvalidData, UnexpectedEof};
+        if !self.next_line()? {
+            return Ok(false);
+        }
+        let header = self
+            .line
+            .strip_prefix(b"@")
+            .ok_or_else(|| io::Error::new(InvalidData, "expected FASTQ header"))?;
+        let mut parts = header.splitn(2, |b| matches!(b, b' ' | b'\t'));
+        let name = parts.next().unwrap_or_default();
+        if name.is_empty() {
+            return Err(io::Error::new(InvalidData, "empty FASTQ name"));
+        }
+        rec.name_mut().clear();
+        rec.name_mut().extend_from_slice(name);
+        rec.description_mut().clear();
+        rec.description_mut()
+            .extend_from_slice(parts.next().unwrap_or_default());
+        rec.sequence_mut().clear();
+        rec.quality_scores_mut().clear();
+
+        let mut have_sequence_line = false;
+        loop {
+            if !self.next_line()? {
+                return Err(io::Error::new(UnexpectedEof, "missing FASTQ separator"));
+            }
+            if self.line.starts_with(b"+") && have_sequence_line {
+                break;
+            }
+            if self.line.starts_with(b"@") || self.line.starts_with(b"+") {
+                return Err(io::Error::new(
+                    InvalidData,
+                    "invalid FASTQ sequence or separator",
+                ));
+            }
+            rec.sequence_mut().extend_from_slice(&self.line);
+            have_sequence_line = true;
+        }
+
+        // A quality line may start with '@' or '+'. Length determines the boundary.
+        loop {
+            if !self.next_line()? {
+                return Err(io::Error::new(UnexpectedEof, "incomplete FASTQ qualities"));
+            }
+            if self.line.iter().any(|b| !(33..=126).contains(b)) {
+                return Err(io::Error::new(InvalidData, "invalid FASTQ quality score"));
+            }
+            rec.quality_scores_mut().extend_from_slice(&self.line);
+            match rec.quality_scores().len().cmp(&rec.sequence().len()) {
+                std::cmp::Ordering::Less => continue,
+                std::cmp::Ordering::Equal => return Ok(true),
+                std::cmp::Ordering::Greater => {
+                    return Err(io::Error::new(InvalidData, "excess FASTQ qualities"))
+                }
+            }
+        }
+    }
+}

@@ -1,9 +1,7 @@
 //! `rubam.FastxFile` — pysam-compatible streaming FASTA/FASTQ reader.
 //!
-//! Auto-detects:
-//!   - `.fa` / `.fasta` / `.fna`  → pure FASTA (no quality)
-//!   - `.fq` / `.fastq`           → FASTQ
-//!   - `.fa.gz` / `.fastq.gz`     → BGZF or gzip wrapped
+//! Detects gzip and BGZF by signature and the record type by its first byte.
+//! FASTQ sequences and quality strings can wrap across lines.
 //!
 //! ```python
 //! import rubam
@@ -17,6 +15,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 
+use crate::common::FastqReader;
 use noodles::fastq;
 
 use pyo3::exceptions::{PyIOError, PyStopIteration};
@@ -66,7 +65,7 @@ enum FastxReader {
         reader: BufReader<Box<dyn Read + Send>>,
         next_header: Option<String>,
     },
-    Fastq(fastq::io::Reader<BufReader<Box<dyn Read + Send>>>),
+    Fastq(FastqReader<BufReader<Box<dyn Read + Send>>>),
 }
 
 #[pyclass(unsendable)]
@@ -75,23 +74,24 @@ pub struct FastxFile {
     inner: RefCell<Option<FastxReader>>,
 }
 
-fn open_reader(path: &PathBuf) -> PyResult<FastxReader> {
-    let lc = path.to_string_lossy().to_ascii_lowercase();
-    let f = File::open(path)
-        .map_err(|e| PyIOError::new_err(format!("failed to open {}: {e}", path.display())))?;
-    let inner: Box<dyn Read + Send> = if lc.ends_with(".gz") {
-        Box::new(flate2::read::MultiGzDecoder::new(f))
+fn open_reader(path: &std::path::Path) -> PyResult<FastxReader> {
+    let mut file = BufReader::new(File::open(path)?);
+    let source: Box<dyn Read + Send> = if file.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
+        Box::new(flate2::bufread::MultiGzDecoder::new(file))
     } else {
-        Box::new(f)
+        Box::new(file)
     };
-    let buf = BufReader::new(inner);
-    if lc.contains(".fastq") || lc.contains(".fq") {
-        Ok(FastxReader::Fastq(fastq::io::Reader::new(buf)))
-    } else {
-        Ok(FastxReader::Fasta {
-            reader: buf,
+    let mut reader = BufReader::new(source);
+    while matches!(reader.fill_buf()?.first(), Some(b'\r' | b'\n')) {
+        reader.consume(1);
+    }
+    match reader.fill_buf()?.first() {
+        Some(b'@') => Ok(FastxReader::Fastq(FastqReader::new(reader))),
+        Some(b'>') | None => Ok(FastxReader::Fasta {
+            reader,
             next_header: None,
-        })
+        }),
+        _ => Err(PyIOError::new_err("expected FASTA or FASTQ header")),
     }
 }
 
@@ -176,10 +176,10 @@ impl FastxFile {
             }
             FastxReader::Fastq(rdr) => {
                 let mut rec = fastq::Record::default();
-                let n = rdr
+                let present = rdr
                     .read_record(&mut rec)
                     .map_err(|e| PyIOError::new_err(format!("fastq read: {e}")))?;
-                if n == 0 {
+                if !present {
                     return Err(PyStopIteration::new_err(""));
                 }
                 let name = String::from_utf8_lossy(rec.name()).into_owned();

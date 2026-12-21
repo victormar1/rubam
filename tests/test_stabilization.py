@@ -364,3 +364,24 @@ def test_count_boundaries():
         for start, end in [(0, 0), (5, 5), (7, 5)]:
             with pytest.raises(ValueError):
                 f.count_coverage("chr1", start, end)
+
+
+@pytest.mark.parametrize("filename", ["reads.fq", "reads.fastq.gz", "reads.fq.bgz", "reads"])
+def test_wrapped_fastq_and_quality_prefixes(tmp_path, filename):
+    import gzip
+    path = tmp_path / filename
+    data = b"@read info\r\nAC\r\nGT\r\n+read\r\n@+\r\n!!\r\n@two\nAC\n+\n##"
+    path.write_bytes(data if filename.endswith(".fq") else gzip.compress(data))
+    with rubam.FastxFile(path) as f:
+        assert [(r.name, r.comment, r.sequence, r.quality) for r in f] == [
+            ("read", "info", "ACGT", "@+!!"), ("two", None, "AC", "##")]
+
+
+@pytest.mark.parametrize("data", [b"@r\nAC\n", b"@r\nAC\n+\n", b"@r\nAC\n+\n!",
+                                  b"@r\nAC\n+\n!!!", b"@r\nAC\n@two\nAC\n+\n!!!!"])
+def test_invalid_fastq_cannot_succeed(tmp_path, data):
+    path = tmp_path / "reads.fastq"
+    path.write_bytes(data)
+    with pytest.raises(OSError):
+        with rubam.FastxFile(path) as f:
+            list(f)

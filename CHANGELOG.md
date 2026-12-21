@@ -18,6 +18,8 @@ versioning follows [SemVer](https://semver.org/) starting at v0.3.0.
 - Add `rubam doctor`, `rubam panel` and `rubam verify-export`.
 - Fix MM/ML orientation and probability ordering, including multiple
   modification codes. Validate count and coverage query boundaries.
+- Detect compressed FASTX by signature, handle wrapped FASTQ and reject
+  truncated records and mismatched quality lengths.
 - Use four workers by default in the Python depth CLI.
 
 
