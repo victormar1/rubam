@@ -81,6 +81,9 @@ threshold, in BED coordinates. Empty intervals have null summary statistics.
 - `get_cigar_stats()` returns bases then operation counts, including NM in
   the final base slot. Reference reconstruction requires MD. Array tags
   round-trip through `array.array`. Rust `Aux::Array*` now owns a `Vec`.
+  MM positions use the original sequencing orientation. Both views keep
+  BAM traversal order. Missing ML yields -1. Invalid deltas, incorrect ML
+  lengths and an inconsistent MN raise errors.
 - `pileup(truncate=False)` extends to the bases of overlapping reads only.
   Both modes count qualifying bases, excluding deletions and introns.
   This differs from pysam's raw segment counts and mate-overlap adjustments.

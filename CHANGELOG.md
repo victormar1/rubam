@@ -16,6 +16,8 @@ versioning follows [SemVer](https://semver.org/) starting at v0.3.0.
 - Add sequential cursors, BAM mate lookup, CSI creation, streamed BAM fetch,
   external BAM sort and `rubam-samtools depth`.
 - Add `rubam doctor`, `rubam panel` and `rubam verify-export`.
+- Fix MM/ML orientation and probability ordering, including multiple
+  modification codes. Validate count and coverage query boundaries.
 - Use four workers by default in the Python depth CLI.
 
 

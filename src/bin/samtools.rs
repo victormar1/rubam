@@ -14,12 +14,12 @@ fn print_top_help() {
          Subcommands:\n  \
            depth     Per-base depth, optionally filtered by BED or region\n  \
            sort      Coordinate-sort a BAM\n  \
-           index     Write BAI for a sorted BAM\n  \
+           index     Write BAI or CSI (-c) for a sorted BAM\n  \
            view      Region/flag/MAPQ filter and BAM output\n  \
            merge     Merge multiple sorted BAMs into one\n  \
            flagstat  samtools flagstat\n  \
            idxstats  samtools idxstats\n  \
-           calmd     Recompute NM (and MD in v0.2.x)\n  \
+           calmd     Recompute NM and MD\n  \
            faidx     Build FASTA index / extract subsequence\n"
     );
 }

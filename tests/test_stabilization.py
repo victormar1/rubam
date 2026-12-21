@@ -300,3 +300,67 @@ def test_synthetic_cram_parity(tmp_path):
     pysam.faidx(wrong)
     with rubam.AlignmentFile(cram, reference_filename=wrong) as f, pytest.raises(OSError):
         list(f.fetch("chr1", 0, 1000))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_modified_bases_preserve_order_strand_and_likelihoods(reverse):
+    from array import array
+    with rubam.AlignmentFile(BAM, "rb") as f:
+        r = rubam.AlignedSegment(f.header)
+        r.flag = 16 if reverse else 0
+        r.query_sequence = "AACTGCTCGGT" if reverse else "ACCGAGCAGTT"
+        r.set_tag("MM", "C+mh?,0,1;A-h.,0;")
+        r.set_tag("ML", array("B", [200, 45, 190, 17, 77]))
+        expected = {("C", 0, "m"): [(1, 200), (6, 190)],
+                    ("C", 0, "h"): [(1, 45), (6, 17)],
+                    ("A", 1, "h"): [(0, 77)]}
+        assert r.modified_bases_forward == (
+            {k: v[::-1] for k, v in expected.items()} if reverse else expected)
+        assert r.modified_bases == (
+            {("C", 1, "m"): [(4, 190), (9, 200)],
+             ("C", 1, "h"): [(4, 17), (9, 45)],
+             ("A", 0, "h"): [(10, 77)]} if reverse else expected)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_long_read_modified_bases_against_pysam(reverse):
+    from array import array
+    pysam = pytest.importorskip("pysam")
+    with rubam.AlignmentFile(BAM, "rb") as f:
+        r, oracle = rubam.AlignedSegment(f.header), pysam.AlignedSegment()
+        for row in (r, oracle):
+            row.flag = 16 if reverse else 0
+            row.query_sequence = ("AACTGCTCGGT" if reverse else "ACCGAGCAGTT") * 2000
+            row.set_tag("MM", "C+mh?,0,5998;A-h.,0;N+n,21899;")
+            row.set_tag("ML", array("B", [200, 45, 190, 17, 77, 255]))
+        assert r.modified_bases == oracle.modified_bases
+        assert r.modified_bases_forward == oracle.modified_bases_forward
+
+
+def test_modified_bases_missing_likelihood_and_invalid_tags():
+    from array import array
+    with rubam.AlignmentFile(BAM, "rb") as f:
+        r = rubam.AlignedSegment(f.header)
+        r.query_sequence = "ACCGAGCAGTT"
+        r.set_tag("MM", "C+76792,0,1;N+n,1,1;G+m;")
+        assert r.modified_bases == {("C", 0, 76792): [(1, -1), (6, -1)],
+                                    ("N", 0, "n"): [(1, -1), (3, -1)]}
+        r.set_tag("MM", "C+m,100;")
+        with pytest.raises(ValueError):
+            _ = r.modified_bases
+        r.set_tag("MM", "C+m,0,1;")
+        r.set_tag("ML", array("B", [50]))
+        with pytest.raises(ValueError):
+            _ = r.modified_bases
+
+
+def test_count_boundaries():
+    with rubam.AlignmentFile(BAM, "rb") as f:
+        assert f.count("chr1", 5, 5) == 0
+        with pytest.raises(ValueError):
+            f.count("chr1", 7, 5)
+        with pytest.raises(ValueError):
+            f.count("missing", 0, 0)
+        for start, end in [(0, 0), (5, 5), (7, 5)]:
+            with pytest.raises(ValueError):
+                f.count_coverage("chr1", start, end)

@@ -25,7 +25,7 @@ Status legend:
 | `AlignmentFile.write(segment)` | **full (BAM)** | yes | Validated by `tests/test_bam_write_path.py` (samtools-cross-validated record count) + `tests/test_bam_write_field_level.py` (field-level roundtrip on every record) + `tests/test_aligned_segment_setters.py` (synthetic + mutated records) + `tests/test_bam_write_builder.py` (full mutation/builder + `to_dict`/`from_dict` roundtrip, samtools-cross-validated). CRAM write remains roadmap |
 | `AlignmentFile.close()` | **full** | yes | Writes the BGZF EOF block on writers (so `samtools view` accepts the output as well-formed) |
 | `AlignmentFile(path, "rb", reference_filename=...)` | experimental | yes | indexed CRAM queries with a matching FASTA and CRAI, no CRAM write or linear iteration |
-| `fetch(contig=None, start=0, end=0, *, until_eof=False)` | **full** (BAM), **experimental** (CRAM) | yes | `(contig, start, end)` indexed query OR `until_eof=True` for full-BAM streaming; CRAM only on indexed query path |
+| `fetch(contig=None, start=0, end=None, *, until_eof=False)` | **full** (BAM), **experimental** (CRAM) | yes | `(contig, start, end)` indexed query OR `until_eof=True` for full-BAM streaming; CRAM only on indexed query path |
 | `__iter__()` | **full** (BAM) | yes | streaming reader; CRAM raises `PyIOError` (use `fetch()`) |
 | `pileup(contig, start, end)` | **partial** | yes | returns rubam's samtools-depth-conformant counts; differs from `pysam.pileup().nsegments` on indel-rich data (see Sup. S4) |
 | `count_coverage(contig, start, end)` | **full** | yes | matches `pysam.count_coverage` on the tested datasets |
@@ -43,8 +43,9 @@ Status legend:
 | `close()` | **full** | yes | |
 | `__enter__`/`__exit__` | **full** | yes | context manager |
 | `write(segment)` | **full (BAM)** | yes | Live in v0.3.2 for BAM read-pass-through, extended to mutated and synthetic records in v0.3.3. CRAM write still roadmap v1.0 |
-| `mate(segment)` | **none** | n/a | roadmap |
-| `find_introns(reads)` | **none** | n/a | roadmap |
+| `mate(segment)` | partial | yes | indexed BAM, independent of the sequential cursor |
+| `seek` / `tell` / `reset` | partial | yes | sequential BAM, virtual offsets |
+| `find_introns(reads)` | partial | yes | returns contig ID with each interval |
 
 ## `pysam.AlignedSegment`
 
@@ -90,7 +91,10 @@ Status legend:
 | `tags` (bulk setter) | **full** | yes | `seg.tags = [(name, value), ...]` clears existing tags first |
 | `to_dict()` / `from_dict(header, d)` | **full** | yes | round-trip via the pysam-compatible dict surface (name / flag / ref_name / ref_pos / map_quality / cigar / next_ref_name / next_ref_pos / length / seq / qual / tags) |
 | `query_alignment_sequence` | **none** | n/a | roadmap |
-| `query_alignment_qualities` | **none** | n/a | roadmap |
+| `query_alignment_qualities` | partial | yes |
+| `get_aligned_pairs(with_seq=True)` / `get_reference_sequence` | partial, requires MD | yes |
+| `get_cigar_stats` | bases then blocks, including NM | yes |
+| `modified_bases` / `modified_bases_forward` | partial, malformed tags raise | yes |
 
 ## `pysam.VariantFile`
 
@@ -99,6 +103,8 @@ Status legend:
 | `VariantFile(path)` | full | yes | reads `.vcf`, `.vcf.gz`, `.bcf` |
 | `__iter__()` | full | yes | iterates `VariantRecord` |
 | `fetch(contig, start, end)` | **partial** | yes | indexed VCF/BCF (`.tbi`/`.csi`) only |
+| `seek` / `tell` / `reset` | partial | yes | byte offsets for plain VCF, virtual offsets for BGZF and BCF |
+| `index()` | partial | yes | TBI or CSI on disk for BGZF VCF, CSI for BCF |
 | `subset_samples` / `drop_samples` | partial | yes | reader only, before iteration. See the [projection policy](alpha.md) |
 | `header` | partial | yes | basic fields exposed |
 | `close()` | full | yes |
@@ -111,11 +117,11 @@ Status legend:
 | `chrom` / `pos` / `id` / `ref` / `alts` / `qual` / `filter` | full | yes | the 7-tuple validated on 319 349 GIAB records (100 %) |
 | `info` dict | partial | yes | scalar INFO fields parsed; Number=A/R/G see `vcf_conformance_matrix.md` |
 | `samples` dict | partial | yes | GT/DP/AD/GQ scalars; PL arrays subject to Number=G limitation |
-| `samples["X"]["GT"]` | partial | yes | unphased and phased both parse; ploidy >2 untested |
+| `samples["X"]["GT"]` | partial | yes | unphased and phased both parse; includes a phased triploid example |
 | `start` / `stop` / `rlen` | full | yes | |
 | `format` | partial | yes | FORMAT header reads ok; missing values represented as `None` |
 | BND (symbolic alleles `<DEL>`/`<DUP>`/`[contig:pos[` etc.) | **none** | n/a | parsed as opaque strings; no semantic support |
-| Polyploid genotypes | **none** | n/a | untested; do not rely on rubam for plant/cancer-tumor polyploid VCFs |
+| Polyploid genotypes | partial | yes | tested on phased triploid GT, no general validation of ploidy-dependent fields |
 
 ## `pysam.bcftools` and `pysam.samtools` subprocess shims
 
@@ -138,14 +144,14 @@ hosts where the system binaries are installed.
 |---|---|---|---|
 | `TabixFile(path, index=None)` | partial | yes | native TBI/CSI, UTF-8 BED, GFF and VCF lines, no subprocess |
 | `fetch(reference, start, end)` | **full** | yes | 0-based half-open, decoded lines as `str`. |
-| `contigs` (property) | **full** | yes | parsed from `tabix -l`. |
+| `contigs` (property) | **full** | yes | read from the native index header. |
 
 ## Shadow CLIs
 
 | binary | covered subcommands | scope |
 |---|---|---|
-| `rubam-samtools` | `view`, `index`, `flagstat`, `coverage`, `idxstats`, `head`, `sort` | partial — **`depth` is NOT wired here**; use the standalone `rubam-depth` binary below. See `samtools_compatibility.md` for the option-by-option matrix |
-| `rubam-depth` | `samtools depth`-like coverage extraction (standalone binary, not a subcommand of `rubam-samtools`) | partial — byte-exact on `{-a, -aa, -q, -Q, -r, -d}`; `-b`, `-G`, `-H`, `-o` not implemented. See `samtools_compatibility.md` |
+| `rubam-samtools` | `view`, `index`, `flagstat`, `merge`, `idxstats`, `calmd`, `faidx`, `sort`, `depth` | partial, see the [depth options](samtools_compatibility.md) |
+| `rubam-depth` | standalone depth extraction | one region, dense output |
 | `rubam-bcftools` | `view`, `query`, `sort`, `index`, `head` | partial — see `bcftools_compatibility.md` |
 
 These are **not full re-implementations**. They cover the option subsets

@@ -913,28 +913,14 @@ impl AlignmentFile {
             Some(m) => m,
             None => read_callback_mask(read_callback)?,
         };
-        // Resolve contig length from the header for the whole-contig default.
-        let resolved_end = match end {
-            Some(e) => e,
-            None => {
-                let header = self
-                    .header
-                    .as_ref()
-                    .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-                header
-                    .reference_sequences()
-                    .get(contig.as_bytes())
-                    .map(|rs| rs.length().get())
-                    .ok_or_else(|| {
-                        PyValueError::new_err(format!("chromosome {contig} not in BAM header"))
-                    })?
-            }
-        };
-        let start = start.unwrap_or(0);
-        let end = resolved_end;
-        if start >= end {
+        let length = self
+            .get_reference_length(contig)
+            .map_err(|_| PyValueError::new_err("unknown contig"))?;
+        let Some((first, end)) =
+            crate::common::interval(start.unwrap_or(0), end.unwrap_or(length), Some(length))?
+        else {
             return Ok(0);
-        }
+        };
         if is_cram(&self.path) {
             return Err(PyIOError::new_err(
                 "count() is not yet implemented for CRAM files",
@@ -943,7 +929,7 @@ impl AlignmentFile {
         count_reads(
             &self.path,
             contig,
-            (start + 1) as u64,
+            first as u64,
             end as u64,
             min_mapq,
             flag_required,
@@ -1063,11 +1049,16 @@ impl AlignmentFile {
                 "count_coverage() is not yet implemented for CRAM files",
             ));
         }
+        let length = self
+            .get_reference_length(contig)
+            .map_err(|_| PyValueError::new_err("unknown contig"))?;
+        let (first, end) = crate::common::interval(start, end, Some(length))?
+            .ok_or_else(|| PyValueError::new_err("empty coverage interval"))?;
         let flag_filter = read_callback_mask(read_callback)?;
         let (_pos, a, c, g, t, _n, _depth) = pileup_bases(
             &self.path,
             contig,
-            (start + 1) as u64,
+            first as u64,
             end as u64,
             1,
             0,
@@ -3275,8 +3266,8 @@ impl AlignedSegment {
     }
 
     /// pysam `modified_bases` — parse MM/ML tags into
-    /// `dict[(canonical_base, strand_int, modification_str): list[(read_pos, ml_value)]]`.
-    /// Returns empty dict if MM/ML absent. Strand: 0 = forward, 1 = reverse.
+    /// `dict[(canonical_base, strand_int, modification_str_or_int): list[(read_pos, ml_value)]]`.
+    /// Returns an empty dict if MM is absent and -1 for missing ML. Strand: 0 = forward, 1 = reverse.
     ///
     /// MM format: `MM:Z:C+m?,5,12,3;G+h,10,4;` — base, strand (+/-), modification(s),
     /// optional `?` (no-info modifier), then comma-separated SKIP counts (number of
@@ -3305,120 +3296,120 @@ fn modified_bases_impl<'py>(
 ) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
     use pyo3::types::PyDict;
     let out = PyDict::new(py);
-    let mm_obj = match seg.get_tag(py, "MM") {
-        Ok(v) => v,
-        Err(_) => return Ok(out),
-    };
-    let mm: String = match mm_obj.extract() {
-        Ok(s) => s,
-        Err(_) => return Ok(out),
-    };
-    if mm.is_empty() {
+    let mm_tag = if seg.has_tag("MM")? {
+        "MM"
+    } else if seg.has_tag("Mm")? {
+        "Mm"
+    } else {
         return Ok(out);
+    };
+    let mm = seg.get_tag(py, mm_tag)?.extract::<String>()?;
+    let ml_tag = if seg.has_tag("ML")? { "ML" } else { "Ml" };
+    let ml = if seg.has_tag(ml_tag)? {
+        let v = seg.get_tag(py, ml_tag)?;
+        if v.getattr("typecode")
+            .and_then(|code| code.extract::<String>())
+            .ok()
+            .as_deref()
+            != Some("B")
+        {
+            return Err(PyValueError::new_err("ML must be an unsigned byte array"));
+        }
+        Some(v.extract::<Vec<u8>>()?)
+    } else {
+        None
+    };
+    let sequence = seg.get_forward_sequence()?.unwrap_or_default();
+    if seg.has_tag("MN")? && seg.get_tag(py, "MN")?.extract::<usize>()? != sequence.len() {
+        return Err(PyValueError::new_err("MN does not match sequence length"));
     }
-
-    // Optional ML byte-array, same length as the cumulative MM entries.
-    let ml_obj = seg.get_tag(py, "ML").ok();
-    let ml_vec: Vec<u8> = match ml_obj {
-        Some(v) => v.extract::<Vec<u8>>().unwrap_or_default(),
-        None => Vec::new(),
-    };
-
-    // Walk read sequence (forward orientation) to map base-of-canonical
-    // skip counts to read positions.
-    let Some(seq) = seg.query_sequence()? else {
-        return Ok(out);
-    };
-    let seq_bytes = seq.as_bytes();
-    let seq_len = seq_bytes.len();
-    let is_reverse = seg.is_reverse();
-
-    let mut ml_idx = 0usize;
-    for group in mm.split(';') {
-        let group = group.trim();
-        if group.is_empty() {
-            continue;
+    let reverse = seg.is_reverse();
+    let mut ml_index = 0usize;
+    // MM deltas refer to the originally sequenced strand. The likelihoods
+    // are interleaved by modification code within each called base.
+    let mut calls = std::collections::BTreeMap::<(char, u8, &str), Vec<(usize, i16)>>::new();
+    let invalid = || PyValueError::new_err("invalid MM tag");
+    if !mm.is_empty() && !mm.ends_with(';') {
+        return Err(invalid());
+    }
+    for group in mm.split_terminator(';') {
+        let mut fields = group.split(',');
+        let head = fields.next().ok_or_else(invalid)?;
+        if !head.is_ascii() || head.len() < 3 {
+            return Err(invalid());
         }
-        let mut head_iter = group.splitn(2, ',');
-        let head = head_iter.next().unwrap_or("");
-        let counts_str = head_iter.next().unwrap_or("");
-        if head.len() < 2 {
-            continue;
+        let base = head.as_bytes()[0];
+        if !b"ACGTUN".contains(&base) {
+            return Err(invalid());
         }
-        let base = head.chars().next().unwrap();
-        let strand_char = head.chars().nth(1).unwrap_or('+');
-        let strand_int: i32 = if strand_char == '+' { 0 } else { 1 };
-        // Modification code is everything from index 2 up to (and excluding)
-        // a trailing '?' marker.
-        let mut mod_str: String = head.chars().skip(2).collect();
-        if mod_str.ends_with('?') {
-            mod_str.pop();
+        let strand = match head.as_bytes()[1] {
+            b'+' => 0,
+            b'-' => 1,
+            _ => return Err(invalid()),
+        } ^ u8::from(reverse && !forward);
+        let codes = head[2..].strip_suffix(['.', '?']).unwrap_or(&head[2..]);
+        if codes.is_empty() {
+            return Err(invalid());
         }
-
-        let key = pyo3::types::PyTuple::new(
-            py,
-            &[
-                base.to_string().into_pyobject(py)?.into_any(),
-                strand_int.into_pyobject(py)?.into_any(),
-                mod_str.clone().into_pyobject(py)?.into_any(),
-            ],
-        )?;
-
-        // Walk seq, finding the next `base` skipping `count` matching bases
-        // each entry. For reverse-strand reads, MM is encoded against the
-        // forward strand of the sequence as written in the BAM; pysam's
-        // modified_bases returns positions in BAM-order, `modified_bases_forward`
-        // returns them in forward-strand orientation.
-        let mut positions: Vec<(i64, u8)> = Vec::new();
-        // Decide which view of the seq to walk
-        // - if read is_reverse and we want BAM-orientation (modified_bases),
-        //   the seq we have is BAM-orientation: MM is encoded vs forward
-        //   strand so we need to scan the COMPLEMENT base of the read's
-        //   stored sequence. To stay correct, we just complement `base`
-        //   when is_reverse.
-        let effective_base = if is_reverse && !forward {
-            match base {
-                'A' => 'T',
-                'T' => 'A',
-                'C' => 'G',
-                'G' => 'C',
-                'N' => 'N',
-                x => x,
-            }
+        let width = if codes.bytes().all(|c| c.is_ascii_digit()) {
+            codes.parse::<u32>().map_err(|_| invalid())?;
+            codes.len()
+        } else if codes.bytes().all(|c| c.is_ascii_alphabetic()) {
+            1
         } else {
-            base
+            return Err(invalid());
         };
-
-        let mut seq_idx: usize = 0;
-        for c in counts_str.split(',') {
-            let c = c.trim();
-            if c.is_empty() {
-                continue;
+        let canonical = if base == b'U' { b'T' } else { base };
+        let mut matches = sequence
+            .bytes()
+            .enumerate()
+            .filter(|(_, b)| canonical == b'N' || b.eq_ignore_ascii_case(&canonical));
+        for delta in fields {
+            let skip: usize = delta.parse().map_err(|_| invalid())?;
+            if skip >= sequence.len() {
+                return Err(invalid());
             }
-            let skip: usize = c.parse().unwrap_or(0);
-            // Skip `skip` occurrences of base, then take the next one.
-            let mut skipped = 0usize;
-            while seq_idx < seq_len {
-                if (seq_bytes[seq_idx] as char).eq_ignore_ascii_case(&effective_base) {
-                    if skipped == skip {
-                        let read_pos: i64 = if forward && is_reverse {
-                            // Forward-strand orientation: reverse the index
-                            (seq_len - 1 - seq_idx) as i64
-                        } else {
-                            seq_idx as i64
-                        };
-                        let ml_val = ml_vec.get(ml_idx).copied().unwrap_or(0);
-                        positions.push((read_pos, ml_val));
-                        ml_idx += 1;
-                        seq_idx += 1;
-                        break;
-                    }
-                    skipped += 1;
-                }
-                seq_idx += 1;
+            let (pos, _) = matches.nth(skip).ok_or_else(invalid)?;
+            let pos = if reverse && !forward {
+                sequence.len() - 1 - pos
+            } else {
+                pos
+            };
+            for i in (0..codes.len()).step_by(width) {
+                let score = if let Some(scores) = &ml {
+                    i16::from(
+                        *scores
+                            .get(ml_index)
+                            .ok_or_else(|| PyValueError::new_err("ML is shorter than MM"))?,
+                    )
+                } else {
+                    -1
+                };
+                ml_index += 1;
+                calls
+                    .entry((base as char, strand, &codes[i..i + width]))
+                    .or_default()
+                    .push((pos, score));
             }
         }
-        out.set_item(key, positions)?;
+    }
+    if ml.is_some_and(|scores| scores.len() != ml_index) {
+        return Err(PyValueError::new_err("ML is longer than MM"));
+    }
+    for ((base, strand, code), mut positions) in calls {
+        // Both views retain BAM traversal order, including for repeated groups.
+        positions.sort_by_key(|&(pos, _)| {
+            if reverse && forward {
+                sequence.len() - 1 - pos
+            } else {
+                pos
+            }
+        });
+        if let Ok(number) = code.parse::<u32>() {
+            out.set_item((base, strand, number), positions)?;
+        } else {
+            out.set_item((base, strand, code), positions)?;
+        }
     }
     Ok(out)
 }
