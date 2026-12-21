@@ -39,14 +39,7 @@ get_depths_numpy = _opt_import("get_depths_numpy")
 FastaFile        = _opt_import("FastaFile")          # v0.3.3
 FastxFile        = _opt_import("FastxFile")          # v0.3.6 — FASTA/FASTQ streaming
 FastxRecord      = _opt_import("FastxRecord")        # v0.3.6
-# Override the placeholder native `TabixFile` (which raises
-# NotImplementedError) with the Python subprocess wrapper from
-# `_tabix.py`, which delegates to the system `tabix` binary — same
-# back-end pysam uses indirectly through htslib.
-try:
-    from ._tabix import TabixFile  # noqa: F401
-except Exception:  # pragma: no cover — guard the import in case of unusual envs
-    TabixFile = _opt_import("TabixFile")
+from ._tabix import TabixFile
 _faidx_native    = _opt_import("faidx")              # v0.3.3 (CLI-shaped wrapper)
 _calmd_native    = _opt_import("calmd")              # v0.3.3
 _view_native     = _opt_import("view")               # v0.3.3 (returns count / writes BAM)
@@ -738,7 +731,7 @@ class TabixIndex(BaseIndex):
     pass
 
 
-# Tabix iteration — real wrapper around TabixFile (subprocess-backed
+# Tabix iteration — real wrapper around TabixFile (native
 # in v0.3.x; native impl rolls in v0.4 once noodles tabix exposes the
 # necessary seek API).
 class TabixIterator:

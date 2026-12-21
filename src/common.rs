@@ -199,6 +199,112 @@ pub fn validate_chrom(header: &noodles::sam::Header, chrom: &str) -> io::Result<
     }
 }
 
+/// Translate zero-based, half-open coordinates to a nonempty one-based interval.
+#[cfg(feature = "python")]
+pub(crate) fn interval(
+    start: usize,
+    end: usize,
+    length: Option<usize>,
+) -> pyo3::PyResult<Option<(usize, usize)>> {
+    if start > end {
+        return Err(pyo3::exceptions::PyValueError::new_err("start exceeds end"));
+    }
+    let stop = length.map_or(end, |len| end.min(len));
+    if start >= stop {
+        Ok(None)
+    } else {
+        Ok(Some((start + 1, stop)))
+    }
+}
+
+/// Own the pending BGZF chunks so a Python iterator can outlive a query call.
+pub(crate) struct Chunks {
+    pending: std::vec::IntoIter<noodles::csi::binning_index::index::reference_sequence::bin::Chunk>,
+    end: bgzf::VirtualPosition,
+}
+impl Chunks {
+    pub(crate) fn new(
+        chunks: Vec<noodles::csi::binning_index::index::reference_sequence::bin::Chunk>,
+    ) -> Self {
+        Self {
+            pending: chunks.into_iter(),
+            end: bgzf::VirtualPosition::default(),
+        }
+    }
+    pub(crate) fn ready(&mut self, reader: &mut bgzf::io::Reader<File>) -> io::Result<bool> {
+        while reader.virtual_position() >= self.end {
+            let Some(chunk) = self.pending.next() else {
+                return Ok(false);
+            };
+            reader.seek(chunk.start())?;
+            self.end = chunk.end();
+        }
+        Ok(true)
+    }
+}
+
+/// An indexed BAM stream owns its BGZF reader, so queries are independent.
+pub(crate) struct BamQuery {
+    reader: StreamingBamReader,
+    chunks: Chunks,
+    id: usize,
+    start: usize,
+    end: usize,
+}
+impl BamQuery {
+    pub(crate) fn new(
+        reader: IndexedBamReader,
+        id: usize,
+        start: usize,
+        end: usize,
+    ) -> io::Result<Self> {
+        use noodles::core::Position;
+        if start > end {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "reversed interval",
+            ));
+        }
+        let chunks = if start == end {
+            Vec::new()
+        } else {
+            reader.index().query(
+                id,
+                (Position::new(start + 1).unwrap()..=Position::new(end).unwrap()).into(),
+            )?
+        };
+        Ok(Self {
+            reader: bam::io::Reader::from(reader.into_inner()),
+            chunks: Chunks::new(chunks),
+            id,
+            start,
+            end,
+        })
+    }
+    pub(crate) fn read(&mut self) -> io::Result<Option<bam::Record>> {
+        use noodles::sam::alignment::Record as _;
+        let mut r = bam::Record::default();
+        while self.chunks.ready(self.reader.get_mut())? {
+            if self.reader.read_record(&mut r)? == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "incomplete BAM index chunk",
+                ));
+            }
+            if r.reference_sequence_id().transpose()? != Some(self.id) {
+                continue;
+            }
+            if let Some(pos) = r.alignment_start().transpose()? {
+                let last = r.alignment_end().transpose()?.unwrap_or(pos);
+                if pos.get() <= self.end && last.get() > self.start {
+                    return Ok(Some(r));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,23 +390,5 @@ mod tests {
         assert_eq!(coerce_version("1"), "1.0");
         assert_eq!(coerce_version("garbage"), "1.6");
         assert_eq!(coerce_version(""), "1.6");
-    }
-}
-
-/// Translate zero-based, half-open coordinates to a nonempty one-based interval.
-#[cfg(feature = "python")]
-pub(crate) fn interval(
-    start: usize,
-    end: usize,
-    length: Option<usize>,
-) -> pyo3::PyResult<Option<(usize, usize)>> {
-    if start > end {
-        return Err(pyo3::exceptions::PyValueError::new_err("start exceeds end"));
-    }
-    let stop = length.map_or(end, |len| end.min(len));
-    if start >= stop {
-        Ok(None)
-    } else {
-        Ok(Some((start + 1, stop)))
     }
 }

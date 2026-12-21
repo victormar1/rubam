@@ -14,3 +14,18 @@ fn types_compile() {
     // Aux carries a lifetime, so use a concrete instantiation for the type id.
     let _ = std::any::TypeId::of::<Aux<'static>>();
 }
+
+#[test]
+fn indexed_query_respects_half_open_windows() {
+    let f = AlignmentFile::open("tests/fixtures/smoke.bam").unwrap();
+    assert_eq!(
+        f.fetch("chr1", 0, usize::MAX)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .len(),
+        50
+    );
+    assert_eq!(f.fetch("chr1", 0, 0).unwrap().count(), 0);
+    assert!(f.fetch("absent", 0, 1).is_err());
+}

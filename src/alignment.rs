@@ -350,6 +350,7 @@ pub struct AlignmentFile {
     inner: RefCell<Option<AnyIo>>,
     header: Option<noodles::sam::Header>,
     closed: std::cell::Cell<bool>,
+    cursor: std::rc::Rc<std::cell::Cell<Option<u64>>>,
 }
 
 fn is_cram(path: &str) -> bool {
@@ -380,6 +381,24 @@ fn read_callback_mask(read_callback: &str) -> PyResult<u16> {
 }
 
 impl AlignmentFile {
+    fn stream(&self) -> PyResult<AlignmentFileStreamIter> {
+        self.ensure_reader()?;
+        if is_cram(&self.path) {
+            return Err(PyIOError::new_err("use fetch for CRAM"));
+        }
+        let mut reader = open_streaming(&self.path)?;
+        let header = read_header_streaming(&mut reader)?;
+        if let Some(pos) = self.cursor.get() {
+            reader.get_mut().seek(pos.into())?;
+        }
+        self.cursor
+            .set(Some(reader.get_ref().virtual_position().into()));
+        Ok(AlignmentFileStreamIter {
+            reader: RefCell::new(reader),
+            header,
+            cursor: self.cursor.clone(),
+        })
+    }
     fn ensure_reader(&self) -> PyResult<()> {
         if self.closed.get() {
             return Err(PyValueError::new_err("file is closed"));
@@ -452,6 +471,7 @@ impl AlignmentFile {
                 inner: RefCell::new(Some(AnyIo::BamWriter(writer))),
                 header: Some(hdr),
                 closed: std::cell::Cell::new(false),
+                cursor: Default::default(),
             });
         }
         // ---------- read mode ----------
@@ -475,6 +495,7 @@ impl AlignmentFile {
                 inner: RefCell::new(Some(AnyIo::Cram(reader))),
                 header: Some(header),
                 closed: std::cell::Cell::new(false),
+                cursor: Default::default(),
             })
         } else {
             // BAM path (existing logic)
@@ -496,6 +517,7 @@ impl AlignmentFile {
                     inner: RefCell::new(Some(AnyIo::Bam(reader))),
                     header: Some(header),
                     closed: std::cell::Cell::new(false),
+                    cursor: Default::default(),
                 })
             } else {
                 let mut streaming = open_streaming(path)?;
@@ -510,6 +532,7 @@ impl AlignmentFile {
                     inner: RefCell::new(None),
                     header: Some(header),
                     closed: std::cell::Cell::new(false),
+                    cursor: Default::default(),
                 })
             }
         }
@@ -576,19 +599,7 @@ impl AlignmentFile {
     }
 
     fn __iter__(slf: PyRef<'_, Self>) -> PyResult<AlignmentFileStreamIter> {
-        slf.ensure_reader()?;
-        let bam_path = slf.path.clone();
-        if is_cram(&bam_path) {
-            return Err(PyIOError::new_err(
-                "linear iteration over CRAM files is not supported; use fetch() instead",
-            ));
-        }
-        let mut reader = open_streaming(&bam_path)?;
-        let header = read_header_streaming(&mut reader)?;
-        Ok(AlignmentFileStreamIter {
-            reader: RefCell::new(reader),
-            header,
-        })
+        slf.stream()
     }
 
     #[getter]
@@ -682,13 +693,7 @@ impl AlignmentFile {
                     "until_eof cannot be combined with a region",
                 ));
             }
-            let mut reader = open_streaming(&path)?;
-            let header = read_header_streaming(&mut reader)?;
-            let stream_iter = AlignmentFileStreamIter {
-                reader: RefCell::new(reader),
-                header,
-            };
-            return Ok(Py::new(py, stream_iter)?.into_any().into());
+            return Ok(Py::new(py, self.stream()?)?.into_any());
         }
 
         let contig = contig.ok_or_else(|| {
@@ -792,25 +797,12 @@ impl AlignmentFile {
                 };
                 return Ok(Py::new(py, empty)?.into_any().into());
             };
-            let region = Region::new(
-                contig.as_bytes().to_vec(),
-                Position::new(first).ok_or_else(|| PyValueError::new_err("start+1 must be >= 1"))?
-                    ..=Position::new(end)
-                        .ok_or_else(|| PyValueError::new_err("end must be >= 1"))?,
-            );
-            let query = reader
-                .query(&header, &region)
-                .map_err(|e| PyIOError::new_err(format!("query: {e}")))?;
-            let mut buf: Vec<AnyRecord> = Vec::new();
-            for r in query.records() {
-                let rec = r.map_err(|e| PyIOError::new_err(format!("record: {e}")))?;
-                buf.push(AnyRecord::Bam(rec));
-            }
-            let bam_iter = AlignmentFileFetchIter {
-                records: RefCell::new(buf.into_iter()),
-                header,
-            };
-            Ok(Py::new(py, bam_iter)?.into_any().into())
+            let id = header
+                .reference_sequences()
+                .get_index_of(contig.as_bytes())
+                .unwrap();
+            let query = crate::common::BamQuery::new(reader, id, first - 1, end)?;
+            Ok(Py::new(py, IndexedBamIter { query, header })?.into_any())
         }
     }
 
@@ -1291,7 +1283,9 @@ impl AlignmentFile {
     }
     /// Iterators use independent readers and start at the first record.
     fn reset(&self) -> PyResult<()> {
-        self.ensure_reader()
+        self.ensure_reader()?;
+        self.cursor.set(None);
+        Ok(())
     }
     /// pysam `duplicate_filehandle` — always False (noodles doesn't dup FDs).
     #[getter]
@@ -2718,9 +2712,28 @@ impl AlignedSegment {
 // Iterators
 // ---------------------------------------------------------------------------
 
+#[pyclass(unsendable)]
+struct IndexedBamIter {
+    query: crate::common::BamQuery,
+    header: noodles::sam::Header,
+}
+#[pymethods]
+impl IndexedBamIter {
+    fn __iter__(slf: PyRef<Self>) -> PyRef<Self> {
+        slf
+    }
+    fn __next__(&mut self) -> PyResult<Option<AlignedSegment>> {
+        Ok(self
+            .query
+            .read()?
+            .map(|r| AlignedSegment::new(AnyRecord::Bam(r), self.header.clone())))
+    }
+}
+
 /// Streaming BAM iterator (no index required) — used when no .bai/.csi exists.
 #[pyclass(unsendable)]
 pub struct AlignmentFileStreamIter {
+    cursor: std::rc::Rc<std::cell::Cell<Option<u64>>>,
     reader: RefCell<crate::common::StreamingBamReader>,
     header: noodles::sam::Header,
 }
@@ -2734,7 +2747,10 @@ impl AlignmentFileStreamIter {
     fn __next__(&self) -> PyResult<Option<AlignedSegment>> {
         let mut record = noodles::bam::Record::default();
         let mut guard = self.reader.borrow_mut();
-        match guard.read_record(&mut record) {
+        let n = guard.read_record(&mut record)?;
+        self.cursor
+            .set(Some(guard.get_ref().virtual_position().into()));
+        match Ok::<usize, std::io::Error>(n) {
             Ok(0) => Ok(None),
             Ok(_) => Ok(Some(AlignedSegment::new(
                 AnyRecord::Bam(record),
@@ -3436,23 +3452,61 @@ impl AlignmentFile {
         self.find_introns(py, reads)
     }
 
-    fn seek(&self, _offset: u64) -> PyResult<u64> {
+    fn seek(&self, offset: u64) -> PyResult<u64> {
         self.ensure_reader()?;
-        Err(pyo3::exceptions::PyNotImplementedError::new_err(
-            "unsupported operation on this format",
-        ))
+        if is_cram(&self.path) {
+            return Err(pyo3::exceptions::PyNotImplementedError::new_err(
+                "CRAM seek",
+            ));
+        }
+        let mut reader = open_streaming(&self.path)?;
+        read_header_streaming(&mut reader)?;
+        if offset < u64::from(reader.get_ref().virtual_position()) {
+            return Err(PyValueError::new_err("offset is inside the BAM header"));
+        }
+        reader.get_mut().seek(offset.into())?;
+        self.cursor.set(Some(offset));
+        Ok(offset)
     }
     fn tell(&self) -> PyResult<u64> {
         self.ensure_reader()?;
-        Err(pyo3::exceptions::PyNotImplementedError::new_err(
-            "unsupported operation on this format",
-        ))
+        if self.cursor.get().is_none() {
+            self.stream()?;
+        }
+        self.cursor
+            .get()
+            .ok_or_else(|| PyIOError::new_err("missing position"))
     }
-    fn mate(&self, _segment: &AlignedSegment) -> PyResult<Option<AlignedSegment>> {
+    fn mate(&self, segment: &AlignedSegment) -> PyResult<AlignedSegment> {
         self.ensure_reader()?;
-        Err(pyo3::exceptions::PyNotImplementedError::new_err(
-            "unsupported operation on this format",
-        ))
+        let absent = || PyValueError::new_err("no mapped mate");
+        if !segment.is_paired() || segment.is_mate_unmapped() {
+            return Err(absent());
+        }
+        let name = segment.next_reference_name()?.ok_or_else(absent)?;
+        let start = segment.mate_reference_start()?.ok_or_else(absent)?;
+        let query_name = segment.query_name()?;
+        let mut reader = open_indexed(&self.path)?;
+        let header = read_header_indexed(&mut reader)?;
+        let id = header
+            .reference_sequences()
+            .get_index_of(name.as_bytes())
+            .ok_or_else(absent)?;
+        let mut query = crate::common::BamQuery::new(reader, id, start, start + 1)?;
+        while let Some(record) = query.read()? {
+            let other = AlignedSegment::new(AnyRecord::Bam(record), header.clone());
+            if other.is_paired()
+                && !other.is_secondary()
+                && !other.is_supplementary()
+                && other.is_read1() != segment.is_read1()
+                && other.is_read2() != segment.is_read2()
+                && other.reference_start()? == Some(start)
+                && other.query_name()? == query_name
+            {
+                return Ok(other);
+            }
+        }
+        Err(absent())
     }
 }
 

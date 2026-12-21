@@ -20,10 +20,6 @@ def test_tabix_file_class_exists():
 
 @pytest.fixture
 def tabix_file():
-    import shutil
-
-    if shutil.which("tabix") is None:
-        pytest.skip("tabix is not on PATH")
     with rubam.TabixFile(FIXTURE) as tf:
         yield tf
 
@@ -45,18 +41,29 @@ def test_tabix_iter_empty_region(tabix_file):
 
 
 def test_tabix_bounds_before_launch(monkeypatch):
-    from rubam import _tabix
-
-    monkeypatch.setattr(_tabix.shutil, "which", lambda name: "tabix")
-    monkeypatch.setattr(_tabix.subprocess, "check_output", lambda *a, **k: "chr1\n")
-
-    def unexpected_launch(*args, **kwargs):
-        pytest.fail("invalid or empty interval reached tabix")
-
-    monkeypatch.setattr(_tabix.subprocess, "Popen", unexpected_launch)
+    import subprocess
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: pytest.fail("launched a subprocess"))
     with rubam.TabixFile(FIXTURE) as tf:
         for start, end in [(None, 0), (0, 0), (15, 15)]:
             assert list(tf.fetch("chr1", start, end)) == []
         for start, end in [(-1, 0), (15, 3)]:
             with pytest.raises(ValueError):
                 list(tf.fetch("chr1", start, end))
+
+
+@pytest.mark.parametrize("kind", ["tbi", "csi"])
+def test_tabix_custom_index(tmp_path, kind):
+    import shutil
+    from rubam.tools import bcftools
+    path = tmp_path / "input.vcf.gz"
+    shutil.copyfile(FIXTURE, path)
+    idx = Path(bcftools.index(str(path), csi=kind == "csi"))
+    custom = idx.rename(tmp_path / ("renamed." + kind))
+    with rubam.TabixFile(path, index=custom) as f:
+        assert len(list(f.fetch(region="chr1:410790-410790"))) == 1
+        assert list(f.fetch("chr1", 410790, 410791)) == []
+        assert next(f.fetch("chr1", 410789, 410790, parser=rubam.asTuple()))[0] == "chr1"
+    with pytest.raises(OSError):
+        list(f.fetch("chr1"))
+    with pytest.raises(FileNotFoundError):
+        rubam.TabixFile(path, index=idx)

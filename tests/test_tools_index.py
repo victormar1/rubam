@@ -13,3 +13,11 @@ def test_index_creates_bai():
             os.remove(bai)
         rubam.tools.index(bam)
         assert os.path.exists(bai) and os.path.getsize(bai) > 0
+
+def test_build_and_query_csi(tmp_path):
+    path = tmp_path / "data.bam"
+    shutil.copyfile(Path(__file__).parent / "fixtures" / "smoke.bam", path)
+    rubam.tools.index(str(path), csi=True)
+    assert (tmp_path / "data.bam.csi").exists()
+    with rubam.AlignmentFile(path, "rb") as f:
+        assert len(list(f.fetch("chr1"))) == 50

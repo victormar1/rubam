@@ -1,8 +1,6 @@
 //! AlignmentFile — opens a BAM and iterates records.
 //!
-//! Linear iteration only in v0.2.1 (HARMOS doesn't use IndexedReader).
-//! The file is opened in streaming mode regardless of whether `.bai` /
-//! `.csi` are present, mirroring `rust_htslib::bam::Reader::from_path`.
+//! Indexed queries open an independent stream and accept BAI and CSI indexes.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -18,20 +16,85 @@ use super::header::Header;
 pub struct AlignmentFile {
     reader: bam::io::Reader<noodles::bgzf::io::Reader<Box<dyn BufRead + Send>>>,
     header: Header,
+    path: std::path::PathBuf,
 }
 
 impl AlignmentFile {
     /// Open a BAM by path. Auto-detects BGZF compression. Does **not** require
     /// a `.bai` / `.csi` index — HARMOS iterates linearly, no random access.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let f: Box<dyn BufRead + Send> = Box::new(BufReader::new(File::open(path)?));
+        let path = path.as_ref().to_owned();
+        let f: Box<dyn BufRead + Send> = Box::new(BufReader::new(File::open(&path)?));
         // bam::io::Reader::new wraps the inner reader in bgzf::io::Reader internally.
         let mut reader = bam::io::Reader::new(f);
         let h = crate::common::read_bam_header_tolerant(reader.get_mut()).map_err(Error::Io)?;
         Ok(Self {
+            path,
             reader,
             header: Header::from_noodles(h),
         })
+    }
+
+    /// Fetch overlaps in a zero-based half-open interval. No effect on records().
+    pub fn fetch(
+        &self,
+        contig: &str,
+        start: usize,
+        end: usize,
+    ) -> Result<impl Iterator<Item = Result<AlignedSegment>>> {
+        self.fetch_with_index(contig, start, end, None)
+    }
+    pub fn fetch_with_index(
+        &self,
+        contig: &str,
+        start: usize,
+        end: usize,
+        index: Option<&Path>,
+    ) -> Result<impl Iterator<Item = Result<AlignedSegment>>> {
+        let mut builder = bam::io::indexed_reader::Builder::default();
+        if let Some(idx) = index {
+            let index = if idx.extension().is_some_and(|s| s == "csi") {
+                bam::Index::Csi(noodles::csi::fs::read(idx)?)
+            } else {
+                bam::Index::Bai(bam::bai::fs::read(idx)?)
+            };
+            builder = builder.set_index(index);
+        }
+        let mut reader = builder.build_from_path(&self.path)?;
+        let h = crate::common::read_header_indexed(&mut reader)?;
+        let (id, _, rs) = h
+            .reference_sequences()
+            .get_full(contig.as_bytes())
+            .ok_or_else(|| Error::UnknownReference(contig.into()))?;
+        if end < start {
+            return Err(
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "reversed interval").into(),
+            );
+        }
+        let mut query = crate::common::BamQuery::new(
+            reader,
+            id,
+            start.min(rs.length().get()),
+            end.min(rs.length().get()),
+        )?;
+        let header = Header::from_noodles(h);
+        let mut done = false;
+        Ok(std::iter::from_fn(move || {
+            if done {
+                return None;
+            }
+            match query.read() {
+                Ok(Some(r)) => Some(Ok(AlignedSegment::new(r, header.clone()))),
+                Ok(None) => {
+                    done = true;
+                    None
+                }
+                Err(e) => {
+                    done = true;
+                    Some(Err(e.into()))
+                }
+            }
+        }))
     }
 
     /// The parsed header. Exposes `tid2name`, `target_count`, etc.

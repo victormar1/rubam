@@ -147,10 +147,15 @@ class TestAlignmentFileParseRegion:
 class TestAlignmentFileNoOpStubs:
     """Methods documented as stubs / no-ops in CHANGELOG v0.3.5-v0.3.8."""
 
-    def test_unsupported_methods_are_explicit(self, af, seg):
-        for call in (lambda: af.mate(seg), lambda: af.seek(0), af.tell):
-            with pytest.raises(NotImplementedError):
-                call()
+    def test_cursor_and_unpaired_mate(self, af, seg):
+        af.reset()
+        pos = af.tell()
+        first = next(iter(af))
+        assert af.tell() > pos
+        af.seek(pos)
+        assert next(iter(af)).query_name == first.query_name
+        with pytest.raises(ValueError):
+            af.mate(seg)
 
     def test_flush_reset_return_none(self, af):
         assert af.flush() is None
