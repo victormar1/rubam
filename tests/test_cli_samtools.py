@@ -92,8 +92,9 @@ def test_samtools_view_with_region(tmp_path):
 def test_samtools_merge_two_inputs(tmp_path):
     a = str(tmp_path / "a.bam")
     b = str(tmp_path / "b.bam")
-    shutil.copy(EXAMPLE_BAM, a)
-    shutil.copy(EXAMPLE_BAM, b)
+    valid = str(Path(__file__).parent / "fixtures" / "smoke.bam")
+    shutil.copy(valid, a)
+    shutil.copy(valid, b)
     out = str(tmp_path / "m.bam")
     r = run("merge", out, a, b)
     assert r.returncode == 0, (r.stdout, r.stderr)
