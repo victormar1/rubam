@@ -891,6 +891,35 @@ class _VersionShim:
 version = _VersionShim()
 
 
+def _install_constructor_signatures():
+    # CPython 3.8/3.9 expose the PyO3 method signatures, but omit the
+    # constructor signatures on heap types built against the limited API.
+    if VariantFile.__text_signature__:
+        return
+    from inspect import signature
+    from . import _rubam
+    constructors = {
+        "AlignmentFile": lambda path, mode="rb", reference_filename=None, template=None,
+                                header=None, threads=1: None,
+        "AlignedSegment": lambda header=None: None,
+        "FastaFile": lambda filename: None,
+        "BGZFile": lambda path, mode="rb": None,
+        "FastxFile": lambda path: None,
+        "TabixFile": lambda path, index: None,
+        "VariantFile": lambda path, mode="r", header=None, *, drop_samples=False, threads=1: None,
+        "VariantRecord": lambda header, reference_name, position, reference, alternates, *,
+                                quality=None, ids=None, filters=None: None,
+    }
+    for name, prototype in constructors.items():
+        cls = getattr(_rubam, name, None)
+        if cls is not None and not cls.__text_signature__:
+            cls.__signature__ = signature(prototype)
+
+
+_install_constructor_signatures()
+del _install_constructor_signatures
+
+
 from .reports import panel_coverage, verify_export
 from . import analytics
 

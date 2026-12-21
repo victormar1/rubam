@@ -21,7 +21,12 @@ def test_python_signatures():
                     assert method.__text_signature__, (name, attr)
                     inspect.signature(method)
     assert "reference_filename" in inspect.signature(rubam.get_depths).parameters
-    assert "threads" in inspect.signature(rubam.VariantFile).parameters
+    for cls in (rubam.AlignmentFile, rubam.AlignedSegment, rubam.FastaFile,
+                rubam.BGZFile, rubam.FastxFile, rubam._rubam.TabixFile,
+                rubam.VariantFile, rubam.VariantRecord):
+        assert inspect.signature(cls).parameters
+    assert inspect.signature(rubam.VariantFile).parameters["threads"].default == 1
+    assert inspect.signature(rubam.AlignmentFile).parameters["mode"].default == "rb"
 
 
 def make_bam(folder, groups=("first", "second")):
