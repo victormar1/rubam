@@ -14,13 +14,13 @@ fn variant_constructors_compile() {
     let _ = Aux::Double(1.5);
     let _ = Aux::String("hello");
     let _ = Aux::HexByteArray("DEADBEEF");
-    let _ = Aux::ArrayI8(&[-1, 0, 1]);
-    let _ = Aux::ArrayU8(&[0, 1, 255]);
-    let _ = Aux::ArrayI16(&[-1, 0, 1]);
-    let _ = Aux::ArrayU16(&[0, 1, 65000]);
-    let _ = Aux::ArrayI32(&[-1, 0, 1]);
-    let _ = Aux::ArrayU32(&[0, 1, 4_000_000_000]);
-    let _ = Aux::ArrayFloat(&[1.0, 2.0]);
+    let _ = Aux::ArrayI8(vec![-1, 0, 1]);
+    let _ = Aux::ArrayU8(vec![0, 1, 255]);
+    let _ = Aux::ArrayI16(vec![-1, 0, 1]);
+    let _ = Aux::ArrayU16(vec![0, 1, 65000]);
+    let _ = Aux::ArrayI32(vec![-1, 0, 1]);
+    let _ = Aux::ArrayU32(vec![0, 1, 4_000_000_000]);
+    let _ = Aux::ArrayFloat(vec![1.0, 2.0]);
 }
 
 #[test]

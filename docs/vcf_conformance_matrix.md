@@ -26,11 +26,8 @@ The full per-record comparison runs in `tests/vcf_conformance/test_conformance.p
 ## Aggregate
 
 - **8 fixtures**, total **850 records** (was 46 before the reviewer ask).
-- **16 test cases pass** (the 3 INFO/phased xfails of v0.3.1 flipped to
-  PASS in v0.3.2 — see Recently closed below).
-- **3 xfail** remain, all `run=False` and all explicit out-of-scope shapes
-  (symbolic ALT, BND, polyploid).
-- **0 failing tests** against pysam on the parsed fields rubam currently exposes.
+- The alpha compares 19 cases with pysam, including three structural and
+  polyploid cases. No case is marked as an expected failure.
 
 ## Recently closed in v0.3.2 (xfail → PASS)
 
@@ -46,17 +43,12 @@ tests now PASS:
    `False` for `0/1`, `None` if the sample carries no `GT`. Backed by
    `test_phased_gt_flag_exposed`.
 
-## Explicitly out of scope for this matrix
+## Structural variants and polyploid genotypes
 
-These shapes are **not** authored as fixtures and are flagged as
-"not yet supported" in the test file (xfail, `run=False`). They are not
-silent skips — re-running the suite will show them clearly.
-
-| Shape              | Reason for deferral                                                  |
-|--------------------|----------------------------------------------------------------------|
-| Symbolic ALT       | `<DEL>`, `<INS>`, `<DUP>` etc. — pending noodles wiring on rubam side. |
-| Breakends (BND)    | Mate-pair semantics + circular references; design TBD.                |
-| Polyploid GT       | >2 alleles per sample; not represented in target benchmarks (HG002). |
+The test `test_structural_and_polyploid` compares the raw alternate allele,
+zero-based start, end, reference span, sample genotype and phasing against
+pysam for `<DEL>` with END, a breakend and a phased triploid genotype.
+These checks do not infer structural events or resolve breakend mates.
 
 ## Reproducing
 
@@ -65,6 +57,5 @@ silent skips — re-running the suite will show them clearly.
 python -m pytest tests/vcf_conformance/ -v
 ```
 
-Expected: **16 passed, 3 xfailed, 0 failed** (in v0.3.2; was 13/6 in
-v0.3.1). On Windows the suite skips entirely (`importorskip("pysam")`)
-— by design.
+The comparison suite requires pysam. The platform-independent tests in
+`tests/test_variant_file.py` run without it.

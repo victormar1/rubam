@@ -971,10 +971,36 @@ impl AlignmentFile {
                 "pileup() is not yet implemented for CRAM files",
             ));
         }
+        let h = self
+            .header
+            .as_ref()
+            .ok_or_else(|| PyValueError::new_err("missing header"))?;
+        let (id, _, rs) = h
+            .reference_sequences()
+            .get_full(contig.as_bytes())
+            .ok_or_else(|| PyValueError::new_err("unknown contig"))?;
+        let Some((first, end)) = crate::common::interval(start, end, Some(rs.length().get()))?
+        else {
+            return Ok(crate::pileup_iter::PileupIter {
+                cols: RefCell::new(Vec::new().into_iter()),
+            });
+        };
+        let max_depth = if max_depth == 0 {
+            usize::MAX
+        } else {
+            max_depth
+        };
         if !truncate {
-            return Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                "unsupported operation on this format",
-            ));
+            return crate::pileup_iter::overlapping_columns(
+                &self.path,
+                contig,
+                id,
+                first - 1,
+                end,
+                min_mapq,
+                min_bq,
+                max_depth,
+            );
         }
         let (positions, a, c, g, t, n_arr, depth) = crate::pileup::pileup_bases(
             &self.path,
@@ -990,6 +1016,9 @@ impl AlignmentFile {
         )?;
         let mut cols: Vec<crate::pileup_iter::PileupColumn> = Vec::with_capacity(positions.len());
         for i in 0..positions.len() {
+            if depth[i] == 0 {
+                continue;
+            }
             cols.push(crate::pileup_iter::PileupColumn {
                 reference_name: contig.to_string(),
                 reference_pos: (positions[i] - 1) as usize,
@@ -1281,7 +1310,7 @@ impl AlignmentFile {
         }
         Ok(())
     }
-    /// Iterators use independent readers and start at the first record.
+    /// Set the sequential reader position back to the first record.
     fn reset(&self) -> PyResult<()> {
         self.ensure_reader()?;
         self.cursor.set(None);
@@ -2750,14 +2779,7 @@ impl AlignmentFileStreamIter {
         let n = guard.read_record(&mut record)?;
         self.cursor
             .set(Some(guard.get_ref().virtual_position().into()));
-        match Ok::<usize, std::io::Error>(n) {
-            Ok(0) => Ok(None),
-            Ok(_) => Ok(Some(AlignedSegment::new(
-                AnyRecord::Bam(record),
-                self.header.clone(),
-            ))),
-            Err(e) => Err(PyIOError::new_err(format!("read_record: {e}"))),
-        }
+        Ok((n != 0).then(|| AlignedSegment::new(AnyRecord::Bam(record), self.header.clone())))
     }
 }
 

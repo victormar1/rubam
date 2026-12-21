@@ -197,7 +197,9 @@ fn write_indexed_bam(reads: &[SynthRead]) -> PathBuf {
     writer.finish(&header).expect("finish bam");
     drop(writer);
 
-    let index = bam::fs::index(&path).expect("index bam");
+    let bam::Index::Bai(index) = bam::fs::index(&path).expect("index bam") else {
+        panic!("expected BAI")
+    };
     let bai_path = path.with_extension("bam.bai");
     let bai_file = File::create(&bai_path).expect("create bai");
     let mut bai_writer = bam::bai::io::Writer::new(bai_file);

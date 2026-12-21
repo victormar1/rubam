@@ -159,3 +159,14 @@ def test_samtools_calmd_emits_bam_to_stdout(tmp_path):
     # Output should be a non-empty BAM (BGZF-magic-prefixed)
     assert len(r.stdout) > 0
     assert r.stdout[:4] == b"\x1f\x8b\x08\x04"  # BGZF / gzip magic
+
+
+def test_native_depth_bed_and_output(tmp_path):
+    source = str(Path(__file__).parent / "fixtures" / "smoke.bam")
+    bed = tmp_path / "regions.bed"
+    bed.write_text("chr1\t0\t5\nchr1\t3\t7\n")
+    out = tmp_path / "depth.tsv"
+    p = run("depth", "-a", "-b", str(bed), "-q", "13", "-o", str(out), source)
+    assert p.returncode == 0, p.stderr
+    assert [int(r.split()[1]) for r in out.read_text().splitlines()] == list(range(1, 8))
+    assert run("depth", "-r", "chr1:1-5", "-Q", "oops", source).returncode != 0

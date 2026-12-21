@@ -100,6 +100,16 @@ pub(crate) fn key(r: &RecordBuf) -> (usize, usize) {
 }
 
 pub fn merge_native(inputs: &[&str], output: &str, force: bool) -> io::Result<()> {
+    merge_sorted(inputs, output, force, true)
+}
+
+/// Sorted runs from a single input already share the same metadata.
+pub(super) fn merge_sorted(
+    inputs: &[&str],
+    output: &str,
+    force: bool,
+    check_tags: bool,
+) -> io::Result<()> {
     let target = Path::new(output);
     if !force && target.try_exists()? {
         return Err(io::Error::new(
@@ -133,7 +143,9 @@ pub fn merge_native(inputs: &[&str], output: &str, force: bool) -> io::Result<()
     }
     while let Some(Reverse((prev, i))) = queue.pop() {
         let r = &mut records[i];
-        validate_record(r, &header)?;
+        if check_tags {
+            validate_record(r, &header)?;
+        }
         writer.write_alignment_record(&header, r)?;
         if readers[i].read_record_buf(&header, r)? != 0 {
             let k = key(r);

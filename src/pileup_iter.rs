@@ -44,3 +44,80 @@ impl PileupIter {
         self.cols.borrow_mut().next()
     }
 }
+
+/// Only reads intersecting the original query contribute. Extending the query
+/// itself would incorrectly include flanking reads. A sparse map skips introns.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn overlapping_columns(
+    path: &str,
+    contig: &str,
+    id: usize,
+    start: usize,
+    end: usize,
+    min_mapq: u8,
+    min_bq: u8,
+    max_depth: usize,
+) -> PyResult<PileupIter> {
+    use crate::common::{open_indexed, read_header_indexed, BamQuery, FLAG_FILTER_DEFAULT};
+    use noodles::sam::alignment::record::cigar::op::Kind;
+    let mut reader = open_indexed(path)?;
+    read_header_indexed(&mut reader)?;
+    let mut query = BamQuery::new(reader, id, start, end)?;
+    let mut cols = std::collections::BTreeMap::new();
+    while let Some(record) = query.read()? {
+        if record.flags().bits() & FLAG_FILTER_DEFAULT != 0
+            || record.mapping_quality().map_or(0, |m| m.get()) < min_mapq
+        {
+            continue;
+        }
+        let Some(pos) = record.alignment_start().transpose()? else {
+            continue;
+        };
+        let mut r = pos.get() - 1;
+        let mut q = 0;
+        let qualities: Vec<_> = record.quality_scores().iter().collect();
+        let sequence = record.sequence();
+        for op in record.cigar().iter() {
+            let op = op?;
+            let n = op.len();
+            match op.kind() {
+                Kind::Match | Kind::SequenceMatch | Kind::SequenceMismatch => {
+                    for i in 0..n {
+                        if qualities.get(q + i).copied().unwrap_or(0) < min_bq {
+                            continue;
+                        }
+                        let c = cols.entry(r + i).or_insert_with(|| PileupColumn {
+                            reference_name: contig.into(),
+                            reference_pos: r + i,
+                            depth: 0,
+                            a: 0,
+                            c: 0,
+                            g: 0,
+                            t: 0,
+                            n: 0,
+                        });
+                        if c.depth as usize >= max_depth {
+                            continue;
+                        }
+                        match sequence.get(q + i).unwrap_or(b'N').to_ascii_uppercase() {
+                            b'A' => c.a += 1,
+                            b'C' => c.c += 1,
+                            b'G' => c.g += 1,
+                            b'T' => c.t += 1,
+                            _ => c.n += 1,
+                        }
+                        c.depth += 1;
+                    }
+                    r += n;
+                    q += n;
+                }
+                Kind::Insertion | Kind::SoftClip => q += n,
+                Kind::Deletion | Kind::Skip => r += n,
+                Kind::HardClip | Kind::Pad => {}
+            }
+        }
+    }
+    Ok(PileupIter {
+        cols: std::cell::RefCell::new(cols.into_values().collect::<Vec<_>>().into_iter()),
+    })
+}

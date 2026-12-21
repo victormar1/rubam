@@ -1,15 +1,9 @@
 # rubam ↔ pysam compatibility matrix
 
-**Last updated: 2026-05-15 (against rubam v0.3.3 / pysam 0.24.0)**
-
-This document is the **authoritative** scope statement for rubam. As of
-v0.3.3, the manuscript may describe rubam as a *drop-in pysam
-replacement for BAM read+write, VCF read+write, indexed FASTA random
-access, tabix-indexed file iteration, and the `pysam.bcftools` /
-`pysam.samtools` subprocess shims (including the variant-caller path
-`bcftools mpileup` / `bcftools call`, which pysam itself shells out
-to)*. The single remaining gap is CRAM record decoding for modern
-codecs (blocked on upstream noodles-cram).
+**0.4.0 alpha 1** · See [verified behavior and limits](alpha.md).
+The matrix describes the subset tested by this repository. Historical rows
+outside that subset are retained for context. Check the exact options before
+substituting rubam for another reader.
 
 Status legend:
 
@@ -30,7 +24,7 @@ Status legend:
 | `AlignmentFile(path, "wb", header=Header)` | **full (BAM)** | yes | Same as `template=` form, but the header is supplied explicitly |
 | `AlignmentFile.write(segment)` | **full (BAM)** | yes | Validated by `tests/test_bam_write_path.py` (samtools-cross-validated record count) + `tests/test_bam_write_field_level.py` (field-level roundtrip on every record) + `tests/test_aligned_segment_setters.py` (synthetic + mutated records) + `tests/test_bam_write_builder.py` (full mutation/builder + `to_dict`/`from_dict` roundtrip, samtools-cross-validated). CRAM write remains roadmap |
 | `AlignmentFile.close()` | **full** | yes | Writes the BGZF EOF block on writers (so `samtools view` accepts the output as well-formed) |
-| `AlignmentFile(path, "rc", reference_filename=...)` | **experimental** (CRAM) | header only | record decode raises `PyIOError` on unsupported codecs (e.g. Huffman byte-series in noodles-cram 0.90+); no panic across FFI |
+| `AlignmentFile(path, "rb", reference_filename=...)` | experimental | yes | indexed CRAM queries with a matching FASTA and CRAI, no CRAM write or linear iteration |
 | `fetch(contig=None, start=0, end=0, *, until_eof=False)` | **full** (BAM), **experimental** (CRAM) | yes | `(contig, start, end)` indexed query OR `until_eof=True` for full-BAM streaming; CRAM only on indexed query path |
 | `__iter__()` | **full** (BAM) | yes | streaming reader; CRAM raises `PyIOError` (use `fetch()`) |
 | `pileup(contig, start, end)` | **partial** | yes | returns rubam's samtools-depth-conformant counts; differs from `pysam.pileup().nsegments` on indel-rich data (see Sup. S4) |
@@ -73,10 +67,10 @@ Status legend:
 | `get_blocks()` | full | yes |
 | `get_reference_positions()` | full | yes |
 | `get_overlap(start, end)` | full | yes |
-| `tags` (list) | partial | yes | scalar tag types covered; array tags (`B` type) currently return `[]` |
+| `tags` (list) | partial | yes | scalar tags and seven BAM array subtypes |
 | `has_tag(name)` | full | yes |
-| `get_tag(name)` | partial | yes | scalar types only; array types raise `PyIOError` |
-| `set_tag(name, value)` | **full** | yes | int / float / str / bytes supported; `B`-array tags still roadmap (same gap as read side) |
+| `get_tag(name)` | partial | yes | arrays are returned as Python `array.array` |
+| `set_tag(name, value)` | partial | yes | scalar tags and typed arrays |
 | `remove_tag(name)` | **full** | yes | no-op when tag absent (matches pysam) |
 | `query_name` (setter) | **full** | yes | property assignment |
 | `flag` (setter) | **full** | yes | property assignment |
@@ -105,7 +99,7 @@ Status legend:
 | `VariantFile(path)` | full | yes | reads `.vcf`, `.vcf.gz`, `.bcf` |
 | `__iter__()` | full | yes | iterates `VariantRecord` |
 | `fetch(contig, start, end)` | **partial** | yes | indexed VCF/BCF (`.tbi`/`.csi`) only |
-| `subset_samples` / `drop_samples` | **unsupported** | yes | Raise `NotImplementedError` on main. In releases through 0.3.13 they silently retain all samples. |
+| `subset_samples` / `drop_samples` | partial | yes | reader only, before iteration. See the [projection policy](alpha.md) |
 | `header` | partial | yes | basic fields exposed |
 | `close()` | full | yes |
 | `write(record)` | **full** | yes | wired in v0.3.0, validated end-to-end in v0.3.3 (220/220 records roundtrip via `tests/test_variant_file.py::test_write_*_round_trip` covering plain VCF, BGZF VCF, BCF, and constructed-record-then-write) |
@@ -142,7 +136,7 @@ hosts where the system binaries are installed.
 
 | pysam member | rubam status | tested | notes |
 |---|---|---|---|
-| `TabixFile(path, index=None)` | **full** (via system `tabix`) | yes | `rubam.TabixFile` (Python wrapper in `rubam/_tabix.py`) delegates to the system `tabix` binary — same back-end pysam's htslib reader uses indirectly. Class shape, `.contigs`, `.fetch(reference, start, end)` and the samtools-style `region=` kwarg match pysam. A noodles-native pure-Rust implementation is tracked for v0.4. |
+| `TabixFile(path, index=None)` | partial | yes | native TBI/CSI, UTF-8 BED, GFF and VCF lines, no subprocess |
 | `fetch(reference, start, end)` | **full** | yes | 0-based half-open, decoded lines as `str`. |
 | `contigs` (property) | **full** | yes | parsed from `tabix -l`. |
 
@@ -168,22 +162,13 @@ that subset will exit non-zero with
 | `Header` | partial | `@SQ` only currently |
 | `Cigar`, `Aux`, `Error` | full | type names match `rust_htslib::bam::record` variants for drop-in pattern matching |
 
-## What rubam does NOT claim
+## Limits
 
-This is the explicit non-goals list. The manuscript's title, abstract and
-introduction must not contradict this:
-
-1. **CRAM write**. BAM write (read pass-through, mutated, and synthetic
-   records) is supported as of v0.3.3. CRAM write is still roadmap.
-2. **CRAM full decode**. Header always works, record decode works on a
-   subset of CRAM codecs (the Huffman byte-series gap is upstream).
-3. **VCF write**. No `VariantFile.write()`.
-4. **Polyploid genotypes**. Diploid + haploid only.
-5. **Symbolic alleles / BND**. Parsed as opaque strings, no SV semantics.
-6. **htslib-compatibility for tags of array type `B`**. Returns `[]`
-   currently; fix lands with the Box::leak resolution in v0.4.
-7. **Pysam pileup `nsegments` semantics**. rubam uses the samtools-depth
-   convention by design; this is a deliberate divergence, not a bug.
+CRAM writing, all-codec coverage, structural variant interpretation, and
+full samtools or bcftools command parity remain outside the tested scope.
+The pileup iterator counts qualifying bases. Both mates contribute to
+overlaps and deletions and introns add no bases. Its depth differs from
+pysam's raw `nsegments`.
 
 ## How this matrix is maintained
 

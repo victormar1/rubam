@@ -142,3 +142,73 @@ def test_bam_array_roundtrip(tmp_path, code):
     with rubam.AlignmentFile(path, "rb") as f:
         saved = next(iter(f)).get_tag("XA")
         assert saved == values and saved.typecode == code
+
+
+def test_external_sort_spills_and_preserves_input(tmp_path):
+    target = tmp_path / "sort.bam"
+    with rubam.AlignmentFile(BAM, "rb") as f:
+        names = [r.query_name for r in f]
+    rubam.tools.sort(BAM, str(target), memory_limit=1024, temp_dir=str(tmp_path))
+    with rubam.AlignmentFile(str(target), "rb") as f:
+        assert [r.query_name for r in f] == names
+    with pytest.raises(OSError):
+        rubam.tools.sort(str(target), str(target))
+    assert list(tmp_path.iterdir()) == [target]
+
+
+def test_untruncated_pileup_uses_only_overlapping_reads():
+    with rubam.AlignmentFile(BAM, "rb") as f:
+        r = next(iter(f))
+        pos = r.reference_start
+        cols = list(f.pileup("chr1", pos, pos + 1, truncate=False, max_depth=1))
+        assert cols[0].reference_pos == pos and cols[-1].reference_pos == r.reference_end - 1
+        assert all(c.depth == 1 for c in cols)
+        assert not list(f.pileup("chr1", 0, 0))
+
+
+def test_doctor_and_panel_are_local_and_redacted(tmp_path, capsys):
+    import json
+    from rubam.cli import main
+    path = tmp_path / "sensitive.bam"
+    shutil.copyfile(BAM, path)
+    assert main(["doctor", str(path)]) == 1
+    text = capsys.readouterr().out
+    assert "sensitive" not in text and str(tmp_path) not in text
+    assert json.loads(text)["files"][0]["index"] == "missing"
+    with rubam.AlignmentFile(BAM, "rb") as f:
+        start = next(iter(f)).reference_start
+    bed = tmp_path / "panel.bed"
+    bed.write_text(f"chr1\t{start}\t{start+2}\tG\nchr1\t{start+1}\t{start+4}\tG\n"
+                   "chr1\t0\t0\tZ\nchr1\t995\t999\tY\n")
+    result = rubam.panel_coverage(BAM, bed, thresholds=(1, 200))
+    assert result["genes"]["G"]["bases"] == 4
+    assert result["genes"]["G"]["percent"]["1"] == 100
+    assert result["genes"]["G"]["percent"]["200"] == 0
+    assert result["genes"]["Z"]["median"] is None
+    assert result["genes"]["Y"]["low"] == [["chr1", 995, 999]]
+
+
+def test_export_report_validates_expected_columns():
+    report = rubam.verify_export(VCF, expected_samples=3)
+    assert report["records"] == 100 and report["samples"] == 3
+    with pytest.raises(ValueError):
+        rubam.verify_export(VCF, expected_samples=0)
+
+
+@pytest.mark.parametrize("ext,mode", [(".vcf", "w"), (".vcf.gz", "wz"), (".bcf", "wb")])
+def test_variant_cursor(tmp_path, ext, mode):
+    path = str(tmp_path / ("records" + ext))
+    with rubam.VariantFile(VCF) as f, rubam.VariantFile(path, mode, header=f.header) as w:
+        stream = iter(f)
+        w.write(next(stream))
+        w.write(next(stream))
+    with rubam.VariantFile(path, drop_samples=True) as f:
+        start = f.tell()
+        first = next(iter(f))
+        second = f.tell()
+        assert second > start and not list(first.samples)
+        assert next(iter(f)).position != first.position
+        f.seek(start)
+        assert next(iter(f)).position == first.position
+        f.reset()
+        assert len(list(f)) == 2

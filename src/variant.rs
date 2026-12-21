@@ -5,7 +5,8 @@
 //! indexed query path. Phase A of `paper/PLAN_v0.3.md`.
 
 use std::cell::{Cell, RefCell};
-use std::io::{BufRead, Write};
+use std::io::{BufReader, Seek, SeekFrom, Write};
+use std::{fs::File, rc::Rc};
 
 use crate::tools::bcftools::view::Projection;
 use noodles::bcf;
@@ -16,7 +17,7 @@ use pyo3::exceptions::{PyIOError, PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 
-type VcfReader = vcf::io::Reader<Box<dyn BufRead>>;
+type Stream = Rc<RefCell<VariantStream>>;
 type VcfWriterPlain = vcf::io::Writer<Box<dyn Write>>;
 type VcfWriterBgzf = vcf::io::Writer<bgzf::io::Writer<Box<dyn Write>>>;
 type BcfWriter = bcf::io::Writer<bgzf::io::Writer<Box<dyn Write>>>;
@@ -25,7 +26,7 @@ type BcfWriter = bcf::io::Writer<bgzf::io::Writer<Box<dyn Write>>>;
 /// (in one of three write formats).
 #[allow(dead_code)]
 enum VariantIo {
-    Reader(VcfReader),
+    Reader(Stream),
     WriterPlain(VcfWriterPlain),
     WriterBgzf(VcfWriterBgzf),
     WriterBcf(BcfWriter),
@@ -63,8 +64,23 @@ impl VariantFile {
 #[pymethods]
 impl VariantFile {
     #[new]
-    #[pyo3(signature = (path, mode = "r", header = None))]
-    fn new(path: &str, mode: &str, header: Option<&VariantHeader>) -> PyResult<Self> {
+    #[pyo3(signature = (path, mode = "r", header = None, *, drop_samples=false))]
+    fn new(
+        path: &str,
+        mode: &str,
+        header: Option<&VariantHeader>,
+        drop_samples: bool,
+    ) -> PyResult<Self> {
+        if drop_samples {
+            if mode != "r" {
+                return Err(PyValueError::new_err(
+                    "select samples on the reader before opening an output",
+                ));
+            }
+            let mut reader = Self::open_read(path)?;
+            reader.drop_samples()?;
+            return Ok(reader);
+        }
         match mode {
             "r" => Self::open_read(path),
             "w" => Self::open_write_plain(path, header),
@@ -117,19 +133,8 @@ impl VariantFile {
 
     fn __iter__(slf: PyRef<'_, Self>) -> PyResult<VariantFileIter> {
         slf.ensure_reader()?;
-        let (source, inner) = if slf.is_bcf() {
-            let mut reader = bcf::io::Reader::new(std::fs::File::open(&slf.path)?);
-            (
-                reader.read_header()?,
-                VariantFileIterInner::Bcf(RefCell::new(reader)),
-            )
-        } else {
-            let mut reader = vcf::io::reader::Builder::default().build_from_path(&slf.path)?;
-            (
-                reader.read_header()?,
-                VariantFileIterInner::Vcf(RefCell::new(reader)),
-            )
-        };
+        let inner = slf.stream()?;
+        let source = inner.borrow().source.clone();
         if let Some(p) = &slf.projection {
             p.check(&source)?;
         }
@@ -259,41 +264,45 @@ impl VariantFile {
 
 // Private constructors used by `new`.
 impl VariantFile {
-    fn open_read(path: &str) -> PyResult<Self> {
-        if path.ends_with(".bcf") {
-            // BCF: read header only via BCF reader; __iter__ re-opens for records.
-            let f = std::fs::File::open(path)
-                .map_err(|e| PyIOError::new_err(format!("failed to open BCF at {path}: {e}")))?;
-            let mut reader = bcf::io::Reader::new(f);
-            let header = reader
-                .read_header()
-                .map_err(|e| PyIOError::new_err(format!("failed to read BCF header: {e}")))?;
-            Ok(Self {
-                path: path.to_string(),
-                mode: "r".to_string(),
-                inner: RefCell::new(None), // BCF has no streaming reader stored
-                header: Some(header),
-                closed: Cell::new(false),
-                projection: None,
-                started: Cell::new(false),
-            })
-        } else {
-            let mut reader = vcf::io::reader::Builder::default()
-                .build_from_path(path)
-                .map_err(|e| PyIOError::new_err(format!("failed to open VCF at {path}: {e}")))?;
-            let header = reader
-                .read_header()
-                .map_err(|e| PyIOError::new_err(format!("failed to read VCF header: {e}")))?;
-            Ok(Self {
-                path: path.to_string(),
-                mode: "r".to_string(),
-                inner: RefCell::new(Some(VariantIo::Reader(reader))),
-                header: Some(header),
-                closed: Cell::new(false),
-                projection: None,
-                started: Cell::new(false),
-            })
+    fn stream(&self) -> PyResult<Stream> {
+        self.ensure_reader()?;
+        match self.inner.borrow().as_ref() {
+            Some(VariantIo::Reader(r)) => Ok(r.clone()),
+            _ => Err(PyIOError::new_err("file is closed")),
         }
+    }
+    fn open_read(path: &str) -> PyResult<Self> {
+        let file = File::open(path)?;
+        let mut reader = if path.to_ascii_lowercase().ends_with(".bcf") {
+            Source::Bcf(bcf::io::Reader::new(file))
+        } else if [".gz", ".bgz", ".bgzf"]
+            .iter()
+            .any(|suffix| path.to_ascii_lowercase().ends_with(suffix))
+        {
+            Source::Bgzf(vcf::io::Reader::new(bgzf::io::Reader::new(file)))
+        } else {
+            Source::Plain(vcf::io::Reader::new(BufReader::new(file)))
+        };
+        let header = match &mut reader {
+            Source::Bcf(r) => r.read_header()?,
+            Source::Bgzf(r) => r.read_header()?,
+            Source::Plain(r) => r.read_header()?,
+        };
+        let start = reader.tell()?;
+        let stream = VariantStream {
+            reader,
+            source: header.clone(),
+            start,
+        };
+        Ok(Self {
+            path: path.to_string(),
+            mode: "r".into(),
+            inner: RefCell::new(Some(VariantIo::Reader(Rc::new(RefCell::new(stream))))),
+            header: Some(header),
+            closed: Cell::new(false),
+            projection: None,
+            started: Cell::new(false),
+        })
     }
 
     fn require_header(header: Option<&VariantHeader>, mode: &str) -> PyResult<vcf::Header> {
@@ -483,6 +492,12 @@ impl VariantFile {
             None
         }
     }
+    /// Count unstructured or custom header entries without returning their contents.
+    #[getter]
+    fn metadata_groups(&self) -> PyResult<usize> {
+        Ok(self.header()?.inner.other_records().len())
+    }
+
     fn flush(&self) -> PyResult<()> {
         if self.closed.get() {
             return Err(PyValueError::new_err("file is closed"));
@@ -495,17 +510,41 @@ impl VariantFile {
         }
         Ok(())
     }
-    /// Iterators use independent readers and start at the first record.
     fn reset(&self) -> PyResult<()> {
-        self.ensure_reader()
+        let stream = self.stream()?;
+        let start = stream.borrow().start;
+        stream.borrow_mut().reader.seek(start)?;
+        Ok(())
     }
     /// pysam `add_hts_options(opts)` — no-op for pysam-compat.
     fn add_hts_options(&self, _opts: Vec<String>) {}
 }
 
-enum VariantFileIterInner {
-    Vcf(RefCell<VcfReader>),
-    Bcf(RefCell<bcf::io::Reader<bgzf::io::Reader<std::fs::File>>>),
+enum Source {
+    Plain(vcf::io::Reader<BufReader<File>>),
+    Bgzf(vcf::io::Reader<bgzf::io::Reader<File>>),
+    Bcf(bcf::io::Reader<bgzf::io::Reader<File>>),
+}
+struct VariantStream {
+    reader: Source,
+    source: vcf::Header,
+    start: u64,
+}
+impl Source {
+    fn tell(&mut self) -> std::io::Result<u64> {
+        Ok(match self {
+            Source::Plain(r) => r.get_mut().stream_position()?,
+            Source::Bgzf(r) => r.get_ref().virtual_position().into(),
+            Source::Bcf(r) => r.get_ref().virtual_position().into(),
+        })
+    }
+    fn seek(&mut self, offset: u64) -> std::io::Result<u64> {
+        Ok(match self {
+            Source::Plain(r) => r.get_mut().seek(SeekFrom::Start(offset))?,
+            Source::Bgzf(r) => r.get_mut().seek(offset.into())?.into(),
+            Source::Bcf(r) => r.get_mut().seek(offset.into())?.into(),
+        })
+    }
 }
 
 /// Streaming iterator over VariantRecord. Constructed by `VariantFile.__iter__`.
@@ -513,7 +552,7 @@ enum VariantFileIterInner {
 pub struct VariantFileIter {
     source: vcf::Header,
     projection: Option<Projection>,
-    inner: VariantFileIterInner,
+    inner: Stream,
     header: vcf::Header,
 }
 
@@ -525,13 +564,10 @@ impl VariantFileIter {
 
     fn __next__(&self) -> PyResult<Option<VariantRecord>> {
         let mut record = vcf::variant::RecordBuf::default();
-        let n = match &self.inner {
-            VariantFileIterInner::Vcf(reader) => reader
-                .borrow_mut()
-                .read_record_buf(&self.source, &mut record)?,
-            VariantFileIterInner::Bcf(reader) => reader
-                .borrow_mut()
-                .read_record_buf(&self.source, &mut record)?,
+        let n = match &mut self.inner.borrow_mut().reader {
+            Source::Plain(r) => r.read_record_buf(&self.source, &mut record)?,
+            Source::Bgzf(r) => r.read_record_buf(&self.source, &mut record)?,
+            Source::Bcf(r) => r.read_record_buf(&self.source, &mut record)?,
         };
         if n == 0 {
             return Ok(None);
@@ -768,6 +804,11 @@ impl VariantRecord {
 
     /// Dict-like container mapping sample names → per-sample field values.
     #[getter]
+    fn sample_columns(&self) -> usize {
+        self.inner.samples().values().count()
+    }
+
+    #[getter]
     fn samples(&self) -> VariantSamples {
         VariantSamples {
             record: self.inner.clone(),
@@ -817,14 +858,27 @@ impl VariantRecord {
     /// pysam `stop` — exclusive 0-based end position.
     #[getter]
     fn stop(&self) -> PyResult<Option<usize>> {
-        let s = self.start()?;
-        let ref_len = self.ref_allele().len();
-        Ok(s.map(|p| p + ref_len))
+        let Some(start) = self.start()? else {
+            return Ok(None);
+        };
+        let end = start + self.ref_allele().len();
+        if let Some(Some(vcf::variant::record_buf::info::field::Value::Integer(last))) =
+            self.inner.info().get("END")
+        {
+            if *last <= 0 || (*last as usize) < end {
+                return Err(PyValueError::new_err("invalid INFO/END"));
+            }
+            return Ok(Some(*last as usize));
+        }
+        Ok(Some(end))
     }
-    /// pysam `rlen` — length of the REF allele.
+    /// Reference span, including symbolic alleles with INFO/END.
     #[getter]
-    fn rlen(&self) -> usize {
-        self.ref_allele().len()
+    fn rlen(&self) -> PyResult<usize> {
+        Ok(self
+            .stop()?
+            .zip(self.start()?)
+            .map_or(self.ref_allele().len(), |(b, a)| b - a))
     }
     /// pysam `ref` — alias of `ref_allele`.
     #[getter]
@@ -1768,17 +1822,16 @@ impl VariantFile {
     fn header_written(&self) -> bool {
         self.is_write()
     }
-    fn seek(&self, _offset: u64) -> PyResult<u64> {
-        self.ensure_reader()?;
-        Err(pyo3::exceptions::PyNotImplementedError::new_err(
-            "unsupported operation on this format",
-        ))
+    fn seek(&self, offset: u64) -> PyResult<u64> {
+        let stream = self.stream()?;
+        if offset < stream.borrow().start {
+            return Err(PyValueError::new_err("offset is inside the header"));
+        }
+        let position = stream.borrow_mut().reader.seek(offset)?;
+        Ok(position)
     }
     fn tell(&self) -> PyResult<u64> {
-        self.ensure_reader()?;
-        Err(pyo3::exceptions::PyNotImplementedError::new_err(
-            "unsupported operation on this format",
-        ))
+        Ok(self.stream()?.borrow_mut().reader.tell()?)
     }
 }
 
@@ -1890,7 +1943,7 @@ impl VariantFile {
         mode: &str,
         header: Option<&VariantHeader>,
     ) -> PyResult<VariantFile> {
-        Self::new(path, mode, header)
+        Self::new(path, mode, header, false)
     }
     /// pysam `parse_region(region=None, contig=None, start=None, end=None)`.
     #[pyo3(signature = (region = None, contig = None, start = None, end = None))]

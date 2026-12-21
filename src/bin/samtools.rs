@@ -12,6 +12,7 @@ fn print_top_help() {
         "rubam-samtools — drop-in samtools subcommand dispatcher\n\n\
          Usage: rubam-samtools <subcommand> [args...]\n\n\
          Subcommands:\n  \
+           depth     Per-base depth, optionally filtered by BED or region\n  \
            sort      Coordinate-sort a BAM\n  \
            index     Write BAI for a sorted BAM\n  \
            view      Region/flag/MAPQ filter and BAM output\n  \
@@ -32,6 +33,13 @@ fn main() {
     let sub = &args[0];
     let rest = &args[1..];
     let rc = match sub.as_str() {
+        "depth" => match sub_depth(rest) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("depth: {e}");
+                2
+            }
+        },
         "sort" => sub_sort(rest),
         "index" => sub_index(rest),
         "view" => sub_view(rest),
@@ -82,7 +90,6 @@ fn sub_sort(args: &[String]) -> i32 {
             }
         }
     }
-    let _ = threads; // accepted for samtools parity, ignored in v0.2
     let Some(input) = input else {
         eprintln!("sort: missing INPUT");
         return 2;
@@ -91,7 +98,8 @@ fn sub_sort(args: &[String]) -> i32 {
         eprintln!("sort: missing -o OUTPUT");
         return 2;
     };
-    if let Err(e) = rubam::tools::sort::sort_native(&input, &output) {
+    if let Err(e) = rubam::tools::sort::sort_with_options(&input, &output, threads, 64 << 20, None)
+    {
         eprintln!("sort: {e}");
         return 1;
     }
@@ -118,15 +126,15 @@ fn sub_index(args: &[String]) -> i32 {
             }
         }
     }
-    if csi {
-        eprintln!("index: CSI lands in v0.2.x; use BAI by omitting -c");
-        return 2;
-    }
     let Some(input) = input else {
         eprintln!("index: missing INPUT");
         return 2;
     };
-    if let Err(e) = rubam::tools::index::index_native(&input) {
+    if let Err(e) = if csi {
+        rubam::tools::index::index_csi(&input)
+    } else {
+        rubam::tools::index::index_native(&input)
+    } {
         eprintln!("index: {e}");
         return 1;
     }
@@ -336,4 +344,142 @@ fn sub_faidx(args: &[String]) -> i32 {
         }
     }
     0
+}
+
+fn sub_depth(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use std::{
+        fs::File,
+        io::{BufRead, BufReader, BufWriter, Write},
+        path::Path,
+    };
+    let (mut region, mut bed, mut output, mut input) = (None, None, None, None);
+    let (mut mapq, mut bq, mut max, mut threads, mut zero) = (0, 13, 8000, 4usize, false);
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let mut value = || it.next().map(String::as_str).ok_or("missing argument");
+        match arg.as_str() {
+            "-r" => region = Some(value()?),
+            "-b" => bed = Some(value()?),
+            "-o" => output = Some(value()?),
+            "-q" => bq = value()?.parse()?,
+            "-Q" => mapq = value()?.parse()?,
+            "-d" => max = value()?.parse()?,
+            "-@" | "-n" => threads = value()?.parse()?,
+            "-a" | "-aa" => zero = true,
+            "-h" | "--help" => {
+                println!("depth [-a] [-q BQ] [-Q MAPQ] [-d MAX] [-@ N] [-r CHR:START-END | -b BED] [-o OUT] BAM");
+                return Ok(());
+            }
+            s if !s.starts_with('-') && input.is_none() => input = Some(s),
+            _ => return Err("unknown option or extra input".into()),
+        }
+    }
+    if threads == 0 || (bed.is_some() && region.is_some()) {
+        return Err("use positive threads and only one of -b and -r".into());
+    }
+    let input = input.ok_or("missing BAM")?;
+    let mut reader = rubam::common::open_indexed(input)?;
+    let h = rubam::common::read_header_indexed(&mut reader)?;
+    let refs = h.reference_sequences();
+    let mut regions: Vec<(usize, u64, u64)> = Vec::new();
+    let tid = |name: &str| {
+        refs.get_index_of(name.as_bytes())
+            .ok_or("unknown reference")
+    };
+    if let Some(b) = bed {
+        for line in BufReader::new(File::open(b)?).lines() {
+            let line = line?;
+            if line.is_empty()
+                || line.starts_with('#')
+                || line.starts_with("track ")
+                || line.starts_with("browser ")
+            {
+                continue;
+            }
+            let mut fields = line.split('\t');
+            let id = tid(fields.next().ok_or("missing BED chromosome")?)?;
+            let start: u64 = fields.next().ok_or("missing BED start")?.parse()?;
+            let end: u64 = fields.next().ok_or("missing BED end")?.parse()?;
+            if start > end {
+                return Err("reversed BED interval".into());
+            }
+            if start < end {
+                regions.push((id, start + 1, end));
+            }
+        }
+    } else if let Some(r) = region {
+        let (name, range) = r.rsplit_once(':').unwrap_or((r, ""));
+        let id = tid(name)?;
+        if range.is_empty() {
+            regions.push((id, 1, refs[id].length().get() as u64));
+        } else {
+            let (start, end) = range.split_once('-').ok_or("expected CHR:START-END")?;
+            regions.push((id, start.parse()?, end.parse()?));
+        }
+    } else {
+        regions.extend(
+            refs.values()
+                .enumerate()
+                .map(|(i, r)| (i, 1, r.length().get() as u64)),
+        );
+    }
+    regions.sort_unstable();
+    let mut merged: Vec<(usize, u64, u64)> = Vec::new();
+    for (id, a, b) in regions {
+        if a == 0 || b < a || b > refs[id].length().get() as u64 {
+            return Err("invalid interval".into());
+        }
+        if let Some(last) = merged.last_mut() {
+            if last.0 == id && a <= last.2 + 1 {
+                last.2 = last.2.max(b);
+                continue;
+            }
+        }
+        merged.push((id, a, b));
+    }
+    let mut temp = None;
+    let sink: Box<dyn Write> = if let Some(path) = output.filter(|p| *p != "-") {
+        let path = Path::new(path);
+        if path.try_exists()? {
+            for p in [Some(input), bed].into_iter().flatten() {
+                if same_file::is_same_file(path, p)? {
+                    return Err("output aliases input".into());
+                }
+            }
+        }
+        let f = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+        let file = f.reopen()?;
+        temp = Some((f, path));
+        Box::new(file)
+    } else {
+        Box::new(std::io::stdout())
+    };
+    let mut out = BufWriter::new(sink);
+    for (id, start, end) in merged {
+        let chrom = std::str::from_utf8(refs.get_index(id).unwrap().0.as_ref())?;
+        for lo in (start..=end).step_by(1000000) {
+            let (pos, depth) = rubam::depth::compute_depths_native(
+                input,
+                chrom,
+                lo,
+                (lo + 999999).min(end),
+                1,
+                mapq,
+                bq,
+                if max == 0 { u32::MAX } else { max },
+                threads,
+            )?;
+            for (p, d) in pos.into_iter().zip(depth) {
+                if zero || d > 0 {
+                    writeln!(out, "{chrom}\t{p}\t{d}")?;
+                }
+            }
+        }
+    }
+    out.flush()?;
+    drop(out);
+    if let Some((f, path)) = temp {
+        f.persist(path)?;
+    }
+    Ok(())
 }

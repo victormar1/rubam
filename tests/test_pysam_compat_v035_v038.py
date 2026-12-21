@@ -49,7 +49,7 @@ def vcf_path(tmp_path_factory) -> Path:
     return p
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def vf(vcf_path: Path) -> rubam.VariantFile:
     return rubam.VariantFile(str(vcf_path))
 
@@ -144,8 +144,8 @@ class TestAlignmentFileParseRegion:
         assert tid == 0 and start is None and end is None
 
 
-class TestAlignmentFileNoOpStubs:
-    """Methods documented as stubs / no-ops in CHANGELOG v0.3.5-v0.3.8."""
+class TestAlignmentFileCursor:
+    """Cursor and file lifecycle behavior."""
 
     def test_cursor_and_unpaired_mate(self, af, seg):
         af.reset()

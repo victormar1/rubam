@@ -2,9 +2,7 @@
 
 For each curated fixture under ``tests/vcf_conformance/fixtures/`` this module
 compares the records returned by rubam against the records returned by
-pysam, field by field. Known divergences (features that rubam does not yet
-expose on the read-side) are marked with ``pytest.xfail`` -- never with a
-silent ``skip`` -- so that the manuscript matrix stays honest.
+pysam, field by field.
 
 Tested dimensions
 -----------------
@@ -15,9 +13,7 @@ Tested dimensions
 * multi-sample FORMAT extraction
 * complex FORMAT layouts (GT:DP:AD:GQ:PL)
 
-NOT tested (see ``docs/vcf_conformance_matrix.md``): symbolic ALT (``<DEL>``),
-breakends (BND), polyploid genotypes. Those are explicitly out of scope for
-the current rubam v0.3 surface.
+* symbolic ALT, breakend strings and phased polyploid calls
 
 The suite is intentionally skipped wholesale when ``pysam`` is not
 importable -- e.g. on Windows where pysam ships no wheel. The CI matrix runs
@@ -260,35 +256,24 @@ def test_info_number_A_round_trip():
 
 
 # ---------------------------------------------------------------------------
-# Out-of-scope per project policy: symbolic alleles, BND, polyploid.
-# We do not author fixtures for them; documenting via xfail keeps the matrix
-# auditable.
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.xfail(
-    reason="Symbolic ALT (<DEL>, <INS>) parsing not yet validated. Will be "
-    "added when rubam wires noodles symbolic-allele support.",
-    strict=True,
-    run=False,
-)
-def test_symbolic_alleles_not_yet_supported():
-    raise NotImplementedError("symbolic alleles deferred")
-
-
-@pytest.mark.xfail(
-    reason="Breakend (BND) records not yet validated.",
-    strict=True,
-    run=False,
-)
-def test_breakends_not_yet_supported():
-    raise NotImplementedError("BND deferred")
-
-
-@pytest.mark.xfail(
-    reason="Polyploid genotypes (>2 alleles per sample) not yet validated.",
-    strict=True,
-    run=False,
-)
-def test_polyploid_not_yet_supported():
-    raise NotImplementedError("polyploid deferred")
+# Structural variants and polyploid calls, compared with the same input.
+@pytest.mark.parametrize("alt,info,gt", [
+    ("<DEL>", "END=21", "0/1"),
+    ("T]chr1:23]", ".", "1/1"),
+    ("C", ".", "0|1|1"),
+])
+def test_structural_and_polyploid(tmp_path, alt, info, gt):
+    path = tmp_path / "structural.vcf"
+    path.write_bytes((
+        "##fileformat=VCFv4.3\n"
+        "##contig=<ID=chr1,length=50>\n"
+        '##INFO=<ID=END,Number=1,Type=Integer,Description="End">\n'
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS\n"
+        f"chr1\t10\t.\tT\t{alt}\t.\tPASS\t{info}\tGT\t{gt}\n"
+    ).encode())
+    with rubam.VariantFile(str(path)) as ours, pysam.VariantFile(str(path)) as oracle:
+        a, b = next(iter(ours)), next(iter(oracle))
+        assert (a.alts, a.start, a.stop, a.rlen) == (b.alts, b.start, b.stop, b.rlen)
+        assert a.samples["S"]["GT"] == b.samples["S"]["GT"]
+        assert a.samples["S"].phased == b.samples["S"].phased

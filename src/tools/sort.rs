@@ -1,68 +1,139 @@
-//! samtools sort — coordinate-sort a BAM by (refid, pos).
-//!
-//! v0.2 uses an in-memory sort (acceptable for files up to a few hundred MB).
-//! External merge-sort with chunked spill files lands in v0.2.x.
-
-use std::fs::File;
-use std::io::BufWriter;
-
-use noodles::bam;
-use noodles::sam::{
-    self, alignment::io::Write as _, alignment::RecordBuf,
-    header::record::value::map::header::sort_order::COORDINATE,
-    header::record::value::map::header::tag::SORT_ORDER, header::record::value::Map,
+//! Stable external coordinate sort. Spill runs by decoded byte budget.
+use super::merge::{check_input, merge_sorted};
+use crate::common::open_streaming;
+use noodles::{
+    bam,
+    sam::{
+        self,
+        header::record::value::map::header::{sort_order::COORDINATE, tag::SORT_ORDER},
+    },
 };
 #[cfg(feature = "python")]
-use pyo3::exceptions::PyIOError;
-#[cfg(feature = "python")]
 use pyo3::prelude::*;
+use std::{
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
 
-use crate::common::{open_streaming, read_header_streaming};
-
-/// Coordinate-sort a BAM. Equivalent to `samtools sort INPUT -o OUTPUT`.
-///
-/// `threads` is accepted for API parity with samtools, but v0.2 sorts
-/// in a single thread; rayon-driven external merge-sort lands in v0.2.x.
 #[cfg(feature = "python")]
 #[pyfunction]
-#[pyo3(signature = (input, output, *, threads = 1))]
-pub fn sort(input: &str, output: &str, threads: usize) -> PyResult<()> {
-    let _ = threads;
-    sort_native(input, output).map_err(|e| PyIOError::new_err(format!("sort: {e}")))
+#[pyo3(signature=(input,output,*,threads=1,memory_limit=67108864,temp_dir=None))]
+pub fn sort(
+    input: &str,
+    output: &str,
+    threads: usize,
+    memory_limit: usize,
+    temp_dir: Option<PathBuf>,
+) -> PyResult<()> {
+    Ok(sort_with_options(
+        input,
+        output,
+        threads,
+        memory_limit,
+        temp_dir.as_deref(),
+    )?)
 }
 
-/// Pure-Rust entry point used by the rubam-samtools shadow CLI in Phase C.
-pub fn sort_native(input: &str, output: &str) -> std::io::Result<()> {
+pub fn sort_native(input: &str, output: &str) -> io::Result<()> {
+    sort_with_options(input, output, 1, 64 << 20, None)
+}
+
+type Row = ((usize, usize), bam::Record);
+
+fn spill(
+    path: &Path,
+    h: &sam::Header,
+    rows: &mut Vec<Row>,
+    pool: &rayon::ThreadPool,
+) -> io::Result<()> {
+    use rayon::prelude::*;
+    pool.install(|| rows.par_sort_by_key(|r| r.0));
+    let mut writer = bam::io::Writer::new(std::fs::File::create(path)?);
+    writer.write_header(h)?;
+    for (_, r) in rows.drain(..) {
+        writer.write_record(h, &r)?;
+    }
+    writer.into_inner().finish()?.flush()
+}
+
+fn run_merge(paths: &[PathBuf], target: &Path) -> io::Result<()> {
+    let paths = paths
+        .iter()
+        .map(|p| {
+            p.to_str()
+                .ok_or_else(|| io::Error::other("invalid run path"))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    merge_sorted(
+        &paths,
+        target
+            .to_str()
+            .ok_or_else(|| io::Error::other("invalid target path"))?,
+        true,
+        false,
+    )
+}
+
+pub fn sort_with_options(
+    input: &str,
+    output: &str,
+    threads: usize,
+    memory_limit: usize,
+    temp_dir: Option<&Path>,
+) -> io::Result<()> {
+    if threads == 0 || memory_limit == 0 {
+        return Err(io::Error::other(
+            "threads and memory limit must be positive",
+        ));
+    }
+    let target = Path::new(output);
+    check_input(input, target)?;
+    let dir = tempfile::tempdir_in(temp_dir.or(target.parent()).unwrap_or(Path::new(".")))?;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .map_err(io::Error::other)?;
     let mut reader = open_streaming(input)?;
-    let header = read_header_streaming(&mut reader)?;
-
-    // Materialize records into RecordBuf so we can sort.
-    let mut records: Vec<RecordBuf> = Vec::new();
-    let mut buf = RecordBuf::default();
-    while reader.read_record_buf(&header, &mut buf)? != 0 {
-        records.push(buf.clone());
+    let mut h = reader.read_header()?;
+    h.header_mut()
+        .get_or_insert_with(Default::default)
+        .other_fields_mut()
+        .insert(SORT_ORDER, COORDINATE.into());
+    let mut runs = Vec::new();
+    let mut rows = Vec::new();
+    let mut bytes = 0;
+    loop {
+        let mut r = bam::Record::default();
+        let size = reader.read_record(&mut r)?;
+        if size != 0 {
+            let id = r.reference_sequence_id().transpose()?.unwrap_or(usize::MAX);
+            let pos = r.alignment_start().transpose()?.map_or(0, usize::from);
+            rows.push(((id, pos), r));
+            bytes += size + std::mem::size_of::<Row>();
+        }
+        if bytes >= memory_limit || (size == 0 && (!rows.is_empty() || runs.is_empty())) {
+            let path = dir.path().join(format!("part-{}.bam", runs.len()));
+            spill(&path, &h, &mut rows, &pool)?;
+            runs.push(path);
+            bytes = 0;
+        }
+        if size == 0 {
+            break;
+        }
     }
-    records.sort_by_key(|r| {
-        let rid = r.reference_sequence_id().unwrap_or(usize::MAX);
-        let pos = r.alignment_start().map(|p| p.get()).unwrap_or(0);
-        (rid, pos)
-    });
-
-    // Mark the header SO:coordinate.
-    let mut new_header = header.clone();
-    *new_header.header_mut() = Some(
-        Map::<sam::header::record::value::map::Header>::builder()
-            .insert(SORT_ORDER, COORDINATE)
-            .build()
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?,
-    );
-
-    let writer_file = BufWriter::new(File::create(output)?);
-    let mut writer = bam::io::Writer::new(writer_file);
-    writer.write_header(&new_header)?;
-    for record in &records {
-        writer.write_alignment_record(&new_header, record)?;
+    let mut round = 0;
+    while runs.len() > 32 {
+        let mut next = Vec::new();
+        for (i, chunk) in runs.chunks(32).enumerate() {
+            let dest = dir.path().join(format!("pass-{round}-{i}.bam"));
+            run_merge(chunk, &dest)?;
+            next.push(dest);
+            for p in chunk {
+                std::fs::remove_file(p)?;
+            }
+        }
+        runs = next;
+        round += 1;
     }
-    writer.finish(&new_header)?;
-    Ok(())
+    run_merge(&runs, target)
 }

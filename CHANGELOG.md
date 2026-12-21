@@ -6,6 +6,19 @@ versioning follows [SemVer](https://semver.org/) starting at v0.3.0.
 
 ## [Unreleased]
 
+## [0.4.0-alpha.1] - candidate
+
+- Read indexed CRAM with noodles 0.122, restore missing MD/NM with the
+  reference, and calculate mismatch-aware `calmd`.
+- Add VCF and BCF projection, indexed BCF queries, sample-count checks,
+  native Tabix queries and typed BAM auxiliary arrays. Rust Aux arrays now
+  own Vec values. See [migration and data retention](docs/alpha.md).
+- Add sequential cursors, BAM mate lookup, CSI creation, streamed BAM fetch,
+  external BAM sort and `rubam-samtools depth`.
+- Add `rubam doctor`, `rubam panel` and `rubam verify-export`.
+- Use four workers by default in the Python depth CLI.
+
+
 ## [0.3.14] - candidate
 
 ### Fixed

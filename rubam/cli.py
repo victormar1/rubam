@@ -34,7 +34,7 @@ def _add_filter_options(p: argparse.ArgumentParser) -> None:
                    help="Minimum base quality (default: %(default)s)")
     p.add_argument("-d", "--max-depth", type=int, default=8000, dest="max_depth",
                    help="Cap on reported depth per position (default: %(default)s)")
-    p.add_argument("-n", "--num-threads", type=int, default=12, dest="num_threads",
+    p.add_argument("-n", "--num-threads", type=int, default=4, dest="num_threads",
                    help="Worker threads (default: %(default)s)")
     p.add_argument("-t", "--step", type=int, default=1,
                    help="Sampling step (default: %(default)s)")
@@ -224,6 +224,20 @@ def main(argv: Iterable[str] | None = None) -> int:
     _add_pileup_subparser(sub)
     _add_count_subparser(sub)
     _add_flagstat_subparser(sub)
+    from .reports import doctor_cli, export_cli, panel_cli
+    p = sub.add_parser("doctor", help="Check versions and local indexes without printing file names")
+    p.add_argument("paths", nargs="*")
+    p.add_argument("--reference")
+    p.set_defaults(func=doctor_cli)
+    p = sub.add_parser("verify-export", help="Check sample counts and report retained fields")
+    p.add_argument("path")
+    p.add_argument("--expected-samples", type=int, required=True)
+    p.set_defaults(func=export_cli)
+    p = sub.add_parser("panel", help="BED coverage per interval and per gene")
+    p.add_argument("bam")
+    p.add_argument("bed")
+    p.add_argument("--thresholds", nargs="+", type=int, default=[10, 20, 30])
+    p.set_defaults(func=panel_cli)
 
     args = parser.parse_args(argv if argv is None else list(argv))
     return args.func(args)

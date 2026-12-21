@@ -118,6 +118,7 @@ impl Projection {
         header.other_records_mut().clear();
         Ok(Self { names, columns })
     }
+    #[cfg(feature = "python")]
     pub(crate) fn check(&self, h: &vcf::Header) -> io::Result<()> {
         if !self.names.iter().eq(h.sample_names().iter()) {
             return Err(io::Error::other("input sample order changed"));

@@ -945,7 +945,11 @@ class _VersionShim:
 version = _VersionShim()
 
 
+from .reports import panel_coverage, verify_export
+
 __all__ = [
+    "panel_coverage",
+    "verify_export",
     "AlignedSegment",
     "AlignmentFile",
     "FastaFile",

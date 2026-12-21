@@ -27,9 +27,9 @@ def flagstat(input):
     return _flag_stats_v01(input)
 
 
-def sort(input: str, output: str, *, threads: int = 1) -> None:
+def sort(input: str, output: str, *, threads: int = 1, memory_limit=64 << 20, temp_dir=None) -> None:
     """Coordinate-sort a BAM. Equivalent to `samtools sort INPUT -o OUTPUT`."""
-    _sort(input, output, threads=threads)
+    _sort(input, output, threads=threads, memory_limit=memory_limit, temp_dir=temp_dir)
 
 
 def index(input: str, *, csi: bool = False) -> None:

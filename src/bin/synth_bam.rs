@@ -292,11 +292,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Build index.
     eprintln!("[synth] indexing -> {bam_path}.bai");
-    let index = bam::fs::index(&bam_path)?;
-    let bai_path = format!("{bam_path}.bai");
-    let bai_file = File::create(&bai_path)?;
-    let mut bai_writer = bam::bai::io::Writer::new(bai_file);
-    bai_writer.write_index(&index)?;
+    rubam::tools::index::index_native(&bam_path)?;
     eprintln!("[synth] done.");
     Ok(())
 }

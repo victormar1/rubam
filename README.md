@@ -12,7 +12,7 @@
 >
 > `AlignmentFile.fetch` and `VariantFile.fetch` use **zero-based, end-exclusive** coordinates starting with 0.3.14. For inclusive VCF positions use `fetch_1based(contig, first, last)`. Depth functions remain one-based inclusive. See [migration notes](docs/regressions.md).
 >
-> Released versions through 0.3.13 silently retain all samples when calling `VariantFile.subset_samples()` or `drop_samples()`. The development version rejects these unsupported operations. Verify the header, sample columns and other identifying metadata independently before sharing any output.
+> Released versions through 0.3.13 silently retain all samples when calling `VariantFile.subset_samples()` or `drop_samples()`. Version 0.3.14 rejects these operations. The 0.4 alpha implements selection before iteration and removes custom header records and INFO values other than END. Verify the header, sample columns and other identifying metadata independently before sharing any output.
 
 > Originally forked from [`rustbam`](https://github.com/shahcompbio/rustbam) (Choi *et al.*). `rubam` is now an independent project: pure-Rust backend ([`noodles`](https://github.com/zaeleus/noodles)), expanded API, cross-platform CI and comparative benchmarks.
 
@@ -189,8 +189,14 @@ rubam depth sample.bam chr1 1000000 1001000 -n 12 -Q 20 -q 20 > depth.tsv
 - `get_depths_numpy(...)` — zero-copy `np.uint64` / `np.uint32` return path
   (~4.5× lower peak RSS than the list path; needs `pip install rubam[numpy]`).
 
+### 0.4 alpha
+
+See the [tested scope and migration notes](docs/alpha.md). Indexed CRAM
+decoding with a matching indexed FASTA is experimental. BAM fetch, Tabix
+queries and sequential BCF reads stream records. CRAM and variant region
+queries still buffer results, so use bounded windows.
+
 ### Roadmap
-- ⚠ CRAM full record decode (v0.4): `rubam.AlignmentFile("sample.cram", reference_filename="ref.fa")` already opens and reads the header; record decode is panic-guarded and raises a Python error on codecs `noodles-cram` does not yet support (e.g. Huffman byte-series on NYGC-style CRAMs). Tracking the upstream codec landing.
 - `to_pandas()` zero-copy helper; Parquet output.
 - `rubam.compat.pysam` drop-in shim (v0.5).
 

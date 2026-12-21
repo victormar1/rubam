@@ -641,6 +641,8 @@ c\t20\t.\tA\tA]c:21]\t.\tPASS\tAC=2\tGT\t0/1\t./.
         f.subset_samples(["B"])
         with rubam.VariantFile(str(tmp_path / "x.vcf"), "w", header=f.header) as w:
             for rec in f:
+                if rec.position == 1:
+                    assert (rec.stop, rec.rlen) == (9, 9)
                 w.write(rec)
     rows = (tmp_path / "x.vcf").read_text().splitlines()[-2:]
     assert rows[0].endswith("END=9\tGT\t0|1|1")
