@@ -53,15 +53,55 @@ pub(crate) fn visit(
     let region = Region::new(chrom.as_bytes().to_vec(), pos(start)?..=pos(end)?);
     let mut reader = open(path, reference)?;
     let header = reader.read_header()?;
-    if !header.reference_sequences().contains_key(chrom.as_bytes()) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "unknown CRAM contig",
-        ));
+    let rid = header
+        .reference_sequences()
+        .get_index_of(chrom.as_bytes())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unknown CRAM contig"))?;
+    // CRAI contains one entry per slice (and possibly per reference).
+    // noodles decodes the whole container for each selected entry. Filter
+    // first so a query hitting only a later slice cannot lose its container.
+    // Deduplicate physical offsets, never read names or alignment positions.
+    let length = reader.get_ref().metadata()?.len();
+    let mut containers = std::collections::BTreeMap::new();
+    for entry in reader.index() {
+        if entry.reference_sequence_id() != Some(rid) {
+            continue;
+        }
+        let Some(first) = entry.alignment_start() else {
+            continue;
+        };
+        let Some(delta) = entry.alignment_span().checked_sub(1) else {
+            continue;
+        };
+        let last = first
+            .checked_add(delta)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid CRAI span"))?;
+        if first.get() as u64 > end || (last.get() as u64) < start {
+            continue;
+        }
+        if entry.offset() >= length
+            || entry
+                .offset()
+                .checked_add(entry.landmark())
+                .and_then(|n| n.checked_add(entry.slice_length()))
+                .is_none_or(|n| n > length)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "CRAI slice outside file",
+            ));
+        }
+        containers
+            .entry(entry.offset())
+            .or_insert_with(|| entry.clone());
     }
+    let entries = containers.into_values().collect();
+    let mut reader = cram::io::reader::Builder::default()
+        .set_reference_sequence_repository(reader.reference_sequence_repository().clone())
+        .build_from_reader(reader.into_inner());
     // Guard the codec boundary. Never return partially decoded coverage.
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        for record in reader.query(&header, &region)?.records() {
+        for record in reader.query(&header, &entries, &region)?.records() {
             on_record(
                 &header,
                 record.map_err(|e| io::Error::new(e.kind(), format!("CRAM record: {e}")))?,

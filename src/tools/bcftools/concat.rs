@@ -80,8 +80,8 @@ impl Writer {
 // ---------------------------------------------------------------------------
 
 fn read_all_records_vcf(path: &str) -> io::Result<(vcf::Header, Vec<vcf::variant::RecordBuf>)> {
-    let mut reader = vcf::io::reader::Builder::default().build_from_path(path)?;
-    let header = reader.read_header()?;
+    let mut reader = vcf::io::Reader::new(super::repair::open(std::path::Path::new(path))?);
+    let header = super::repair::read_header(reader.header_reader())?;
     let mut records: Vec<vcf::variant::RecordBuf> = Vec::new();
     for result in reader.record_bufs(&header) {
         records.push(result?);

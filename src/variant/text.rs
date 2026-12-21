@@ -1,0 +1,175 @@
+//! Frame complete VCF lines once, then decode independent blocks in order.
+//! A contig may span any number of blocks. No index or per-worker file open.
+use super::{
+    parallel::{Batch, Recycle},
+    Source,
+};
+use noodles::vcf;
+use std::{
+    collections::VecDeque,
+    io::{self, BufRead},
+    sync::{
+        mpsc::{sync_channel, Receiver, SyncSender},
+        Arc,
+    },
+    thread,
+};
+use vcf::variant::RecordBuf;
+
+struct Block {
+    bytes: Vec<u8>,
+    ends: Vec<u64>,
+}
+
+struct Worker {
+    input: Option<SyncSender<Block>>,
+    output: Receiver<Batch>,
+    recycle: Recycle,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.input.take();
+        // One outstanding block, and always room for its reply.
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Worker {
+    fn new(header: Arc<vcf::Header>, size: usize) -> io::Result<Self> {
+        let (input, blocks) = sync_channel::<Block>(1);
+        let (results, output) = sync_channel(1);
+        let (recycle, returned) = sync_channel::<RecordBuf>(2 * size);
+        let handle = thread::Builder::new().spawn(move || {
+            while let Ok(block) = blocks.recv() {
+                let mut parser = vcf::io::Reader::new(&block.bytes[..]);
+                let mut batch = Vec::with_capacity(block.ends.len());
+                for end in block.ends {
+                    let mut record = returned.try_recv().unwrap_or_default();
+                    match parser.read_record_buf(&header, &mut record) {
+                        Ok(0) => {
+                            batch.push(Err(io::Error::from(io::ErrorKind::UnexpectedEof)));
+                            break;
+                        }
+                        Ok(_) => batch.push(Ok((end, record))),
+                        Err(e) => {
+                            batch.push(Err(e));
+                            break;
+                        }
+                    }
+                }
+                if results.send(batch).is_err() {
+                    break;
+                }
+            }
+        })?;
+        Ok(Self {
+            input: Some(input),
+            output,
+            recycle,
+            handle: Some(handle),
+        })
+    }
+}
+
+pub(super) struct Text {
+    idle: Vec<Worker>,
+    pending: VecDeque<Worker>,
+    current: Option<Worker>,
+    size: usize,
+    offset: u64,
+    eof: bool,
+    error: Option<io::Error>,
+}
+
+impl Text {
+    pub(super) fn new(header: vcf::Header, threads: usize, offset: u64) -> io::Result<Self> {
+        let header = Arc::new(header);
+        let size = (2048 / header.sample_names().len().max(1)).clamp(1, 256);
+        let idle = (0..threads)
+            .map(|_| Worker::new(header.clone(), size))
+            .collect::<io::Result<Vec<_>>>()?;
+        Ok(Self {
+            idle,
+            pending: VecDeque::new(),
+            current: None,
+            size,
+            offset,
+            eof: false,
+            error: None,
+        })
+    }
+
+    pub(super) fn recycler(&self) -> Option<Recycle> {
+        self.current.as_ref().map(|w| w.recycle.clone())
+    }
+
+    fn frame(&mut self, source: &mut Source) -> Block {
+        let mut bytes = Vec::new();
+        let mut ends = Vec::with_capacity(self.size);
+        while ends.len() < self.size && bytes.len() < 1024 * 1024 {
+            let result = match source {
+                Source::Bgzf(r) => r
+                    .get_mut()
+                    .read_until(b'\n', &mut bytes)
+                    .map(|n| (n, u64::from(r.get_ref().virtual_position()))),
+                Source::Gzip(r, _) => r
+                    .get_mut()
+                    .read_until(b'\n', &mut bytes)
+                    .map(|n| (n, self.offset + n as u64)),
+                Source::Plain(r) => r
+                    .get_mut()
+                    .read_until(b'\n', &mut bytes)
+                    .map(|n| (n, self.offset + n as u64)),
+                Source::Bcf(_) => Err(io::Error::other("expected a text VCF stream")),
+            };
+            match result {
+                Ok((0, _)) => {
+                    self.eof = true;
+                    break;
+                }
+                Ok((_, end)) => {
+                    ends.push(end);
+                    self.offset = end;
+                }
+                Err(e) => {
+                    self.error = Some(e);
+                    self.eof = true;
+                    break;
+                }
+            }
+        }
+        Block { bytes, ends }
+    }
+
+    pub(super) fn batch(&mut self, source: &mut Source) -> io::Result<Batch> {
+        if let Some(w) = self.current.take() {
+            self.idle.push(w);
+        }
+        let failed = || io::Error::other("VCF worker stopped unexpectedly");
+        while !self.eof {
+            let Some(w) = self.idle.pop() else {
+                break;
+            };
+            let block = self.frame(source);
+            if block.ends.is_empty() {
+                break;
+            }
+            w.input
+                .as_ref()
+                .ok_or_else(failed)?
+                .send(block)
+                .map_err(|_| failed())?;
+            self.pending.push_back(w);
+        }
+        let Some(w) = self.pending.pop_front() else {
+            return self.error.take().map_or_else(|| Ok(Vec::new()), Err);
+        };
+        let batch = w.output.recv().map_err(|_| failed())?;
+        self.current = Some(w);
+        Ok(batch)
+    }
+}

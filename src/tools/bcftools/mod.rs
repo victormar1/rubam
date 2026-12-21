@@ -9,6 +9,7 @@ pub mod concat;
 pub mod index;
 pub mod norm;
 pub mod query;
+pub mod repair;
 pub mod sort;
 pub mod stats;
 pub mod view;

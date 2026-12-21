@@ -224,9 +224,9 @@ pub fn view_native(
             Box::new(move |h, r| reader.read_record_buf(h, r)),
         )
     } else {
-        let mut reader = vcf::io::reader::Builder::default().build_from_path(input)?;
+        let mut reader = vcf::io::Reader::new(super::repair::open(std::path::Path::new(input))?);
         (
-            reader.read_header()?,
+            super::repair::read_header(reader.header_reader())?,
             Box::new(move |h, r| reader.read_record_buf(h, r)),
         )
     };

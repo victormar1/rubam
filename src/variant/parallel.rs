@@ -1,10 +1,10 @@
-//! Ordered variant decoding with bounded read-ahead. Indexed streams are
+//! Ordered variant decoding with bounded read-ahead. Indexed BCF streams are
 //! partitioned at contig offsets, never at POS (which would repeat long SVs).
 use super::{Source, VariantStream};
 use noodles::{
     bcf,
-    csi::{self, BinningIndex},
-    tabix, vcf,
+    csi::{self, binning_index::ReferenceSequence},
+    vcf,
 };
 use rayon::prelude::*;
 use std::{
@@ -19,7 +19,7 @@ use std::{
 use vcf::variant::RecordBuf;
 
 type Row = io::Result<(u64, RecordBuf)>;
-type Batch = Vec<Row>;
+pub(super) type Batch = Vec<Row>;
 const BATCH: usize = 64;
 // Hand finished records back to the decoding thread. Cross-thread frees
 // of thousands of FORMAT/INFO allocations otherwise dominate iteration.
@@ -65,11 +65,6 @@ impl Shards {
         let (recycle, returned) = sync_channel::<RecordBuf>(2 * BATCH);
         let handle = std::thread::Builder::new().spawn(move || {
             let (mut reader, source) = Source::open(&path)?;
-            let source = if matches!(reader, Source::Bcf(_)) {
-                source
-            } else {
-                crate::tools::bcftools::vcf_read_header(source)
-            };
             if source != *header {
                 return Err(io::Error::other(
                     "variant header changed during parallel read",
@@ -129,6 +124,7 @@ impl Shards {
 }
 
 enum Engine {
+    Text(super::text::Text),
     Contigs(Shards),
     Records(rayon::ThreadPool),
 }
@@ -142,13 +138,10 @@ pub(super) struct Parallel {
 
 fn boundaries(path: &str, start: u64) -> io::Result<Vec<u64>> {
     let mut offsets = vec![start];
-    let index: Box<dyn BinningIndex> = if Path::new(&format!("{path}.csi")).try_exists()? {
-        Box::new(csi::fs::read(format!("{path}.csi"))?)
-    } else if Path::new(&format!("{path}.tbi")).try_exists()? {
-        Box::new(tabix::fs::read(format!("{path}.tbi"))?)
-    } else {
+    if !Path::new(&format!("{path}.csi")).try_exists()? {
         return Ok(offsets);
-    };
+    }
+    let index = csi::fs::read(format!("{path}.csi"))?;
     for entry in index.reference_sequences() {
         if let Some(m) = entry.metadata() {
             let offset = u64::from(m.start_position());
@@ -165,14 +158,20 @@ fn boundaries(path: &str, start: u64) -> io::Result<Vec<u64>> {
 impl Parallel {
     pub(super) fn new(path: &str, stream: &mut VariantStream, threads: usize) -> io::Result<Self> {
         let cursor = stream.reader.tell()?;
-        let starts = if matches!(stream.reader, Source::Plain(_)) {
-            vec![cursor]
-        } else {
-            // The index is only an optimization for a sequential scan.
-            // A damaged or unreadable sidecar must not block reading the
-            // stream. Indexed fetch() still requires a valid sidecar.
-            boundaries(path, cursor).unwrap_or_else(|_| vec![cursor])
-        };
+        if !matches!(stream.reader, Source::Bcf(_)) {
+            return Ok(Self {
+                engine: Engine::Text(super::text::Text::new(
+                    stream.source.clone(),
+                    threads,
+                    cursor,
+                )?),
+                rows: Vec::new().into_iter(),
+                cursor,
+                done: false,
+            });
+        }
+        // A damaged index cannot block a sequential read.
+        let starts = boundaries(path, cursor).unwrap_or_else(|_| vec![cursor]);
         let engine = if starts.len() > 1 {
             let mut shards = Shards {
                 path: path.into(),
@@ -208,6 +207,7 @@ impl Parallel {
         match &self.engine {
             Engine::Contigs(shards) => shards.active.front().map(|shard| shard.recycle.clone()),
             Engine::Records(_) => None,
+            Engine::Text(t) => t.recycler(),
         }
     }
 
@@ -223,6 +223,7 @@ impl Parallel {
         if self.rows.len() == 0 {
             self.rows = match &mut self.engine {
                 Engine::Contigs(s) => s.batch()?,
+                Engine::Text(t) => t.batch(reader)?,
                 Engine::Records(pool) => decode_batch(pool, reader, source)?,
             }
             .into_iter();
@@ -236,39 +237,28 @@ impl Parallel {
     }
 }
 
-// Plain VCF, unindexed streams and single-contig files: frame the raw
-// records serially, parse their typed fields concurrently, retain file order.
+// Single-contig and unindexed BCF. Frame binary records before parsing.
 fn decode_batch(
     pool: &rayon::ThreadPool,
     reader: &mut Source,
     header: &vcf::Header,
 ) -> io::Result<Batch> {
-    macro_rules! read {
-        ($r:expr,$fmt:ident,$offset:expr) => {{
-            let mut raw = Vec::with_capacity(BATCH);
-            for _ in 0..BATCH {
-                let mut record = $fmt::Record::default();
-                if $r.read_record(&mut record)? == 0 {
-                    break;
-                }
-                let offset: u64 = $offset;
-                raw.push((offset, record));
-            }
-            pool.install(|| {
-                raw.into_par_iter()
-                    .map(|(offset, record)| {
-                        RecordBuf::try_from_variant_record(header, &record).map(|r| (offset, r))
-                    })
-                    .collect()
-            })
-        }};
-    }
-    Ok(match reader {
-        Source::Plain(r) => {
-            use std::io::Seek;
-            read!(r, vcf, r.get_mut().stream_position()?)
+    let Source::Bcf(r) = reader else {
+        return Err(io::Error::other("expected a BCF stream"));
+    };
+    let mut raw = Vec::with_capacity(BATCH);
+    for _ in 0..BATCH {
+        let mut record = bcf::Record::default();
+        if r.read_record(&mut record)? == 0 {
+            break;
         }
-        Source::Bgzf(r) => read!(r, vcf, r.get_ref().virtual_position().into()),
-        Source::Bcf(r) => read!(r, bcf, r.get_ref().virtual_position().into()),
-    })
+        raw.push((u64::from(r.get_ref().virtual_position()), record));
+    }
+    Ok(pool.install(|| {
+        raw.into_par_iter()
+            .map(|(offset, record)| {
+                RecordBuf::try_from_variant_record(header, &record).map(|r| (offset, r))
+            })
+            .collect()
+    }))
 }

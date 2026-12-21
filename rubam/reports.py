@@ -13,7 +13,7 @@ from ._rubam import AlignmentFile, VariantFile, __version__, get_depths
 
 
 def _version_key(version):
-    return version.replace("-alpha.", "a").replace("-beta.", "b")
+    return version.replace("-alpha.", "a").replace("-beta.", "b").replace("-rc.", "rc")
 
 
 def doctor_cli(args):

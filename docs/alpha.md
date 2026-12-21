@@ -1,7 +1,7 @@
-# rubam 0.4 alpha 2
+# rubam 0.4 RC 1
 
-This development build is intended for validation. Python package metadata
-uses `0.4.0a2` and Rust uses the equivalent `0.4.0-alpha.2`. The extension
+This release candidate is intended for validation. Python package metadata
+uses `0.4.0rc1` and Rust uses the equivalent `0.4.0-rc.1`. The extension
 provides `rubam.__version__`. Use a separate environment for each build.
 
 ## Coordinates and file lifetime
@@ -10,7 +10,9 @@ See [0.3.14 migration](regressions.md). Numeric fetches are zero-based and
 end-exclusive. Use `fetch_1based` for inclusive VCF positions. Sequential
 iteration uses a cursor. Save positions with `tell()` and restore them with
 `seek(offset)` on the same input, or use `reset()`. Offsets are BGZF virtual
-positions for BAM, BCF and BGZF VCF, and byte offsets for plain VCF.
+positions for BAM, BCF and BGZF VCF. Plain and ordinary gzip VCF use
+uncompressed byte offsets. Gzip seeks replay the stream from its start.
+Only BGZF supports indexed VCF queries. Check `f.compression` before use.
 Indexed queries use separate streams. For VCF, an index can supply contig
 names absent from the source header. The original header stays unchanged.
 The VCF parser uses the reserved integer type for undeclared INFO/END
@@ -106,13 +108,50 @@ order. `coverage_summary` returns one row per BED interval. `callable_regions`
 returns zero-based half-open intervals with both depth bounds inclusive.
 It scans the reference dictionary and merges runs across batch boundaries.
 
+## Recovering text VCF
+
+For VCF input the reader keeps the first matching INFO or FORMAT definition
+when only the final plain description differs. Conflicting types, counts
+or other attributes still fail. Legacy VCF 4.3 integer SVLEN declared with
+`Number=1` is exposed as `Number=.` and yields a list. BCF dictionaries
+are unchanged. Ordinary gzip and concatenated members support iteration.
+
+For malformed data fields, create a separate BGZF file explicitly.
+
+```python
+import rubam
+
+report = rubam.repair_vcf("input.vcf.gz", "recovered.vcf.gz")
+print(report)
+rubam.tools.bcftools.index("recovered.vcf.gz")
+```
+
+The report includes `records` and counts for changes made. The output
+preserves sample order, nonempty field text and missing array positions.
+Line endings become LF. Empty elements in variable-length String INFO
+fields become `.`. A missing leading GT before a colon becomes `.`
+with no inferred ploidy. A scalar Float FORMAT/AF declaration becomes
+variable-length only if a list occurs. This check can require a second pass.
+Only use `latin1_metadata=True` for known legacy metadata. It decodes
+invalid UTF-8 lines starting with `##` as Latin-1. It never recodes
+sample labels or data rows.
+
+The function reparses every output row and checks its count before making
+the file visible. Empty input, malformed numeric values, incompatible
+declarations, missing BGZF EOF markers and existing destinations or
+sidecars cause an error. Rebuild the index separately on sorted output.
+Recovery retains identifying metadata. Keep recovered files private.
+It cannot reconstruct missing sequence, calls or sections of a file.
+
 ## Multi-threaded variants
 
 `VariantFile(path, threads=4)` enables parallel sequential decoding.
-The default is one worker. Valid counts are 1 through 64. With a usable
-TBI or CSI, work is partitioned at physical contig boundaries and emitted
-in file order, including repeated positions. Without multiple boundaries,
-typed fields are decoded in ordered batches of up to 64 records. A missing
+The default is one worker. Valid counts are 1 through 64. Text VCF workers
+decode complete lines in file order, including repeated positions. Each
+worker accepts one block at a time, up to 256 rows with fewer rows for
+wide sample sets. The reader starts a new block after 1 MiB of text,
+allowing an individual line to exceed that target. Indexed BCF uses
+physical contig boundaries from CSI, falling back to batches of 64. A missing
 or unreadable index does not prevent sequential decoding. Region queries
 still require a valid index. Rebuild stale indexes before use.
 The stream tracks the last delivered offset for `tell`. Seeking, resetting
@@ -141,9 +180,15 @@ Throughput depends on contig balance, storage and record complexity.
   Indexed CRAM queries, count, count_coverage, pileup and depth require CRAI.
   Provide `reference_filename` for externally referenced CRAM. Free depth,
   pileup and count functions also accept that keyword. CRAM decoding uses a
-  single reader per query. CRAM writing and virtual-offset seek/tell remain
+  single reader per query. The test matrix covers CRAM 3.0 and 3.1,
+  embedded and external references, reference-free data, multiple slices
+  per container and mixed-reference slices. Indexed queries select each
+  matching physical container once. Index offsets beyond EOF raise an
+  error. Codec support outside these fixtures remains experimental.
+  CRAM writing and virtual-offset seek/tell remain
   unsupported. Keep indexed CRAM and variant fetch windows small. They buffer
-  returned records. Count and coverage consume records as they are decoded.
+  returned records. Retained BAM and CRAM reads share an immutable header
+  within each iterator. Count and coverage consume records as they are decoded.
 - `FastxFile` detects gzip and BGZF by content. FASTQ sequences and
   qualities may wrap onto multiple lines. Short or extra qualities raise
   an error. Memory use scales with the largest record.

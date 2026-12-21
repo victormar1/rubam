@@ -60,7 +60,7 @@ fn build_vcf_index(input: &Path, format: vcf::index::Format) -> io::Result<vcf::
     use csi::binning_index::index::reference_sequence::bin::Chunk;
     let mut reader =
         vcf::io::Reader::new(bgzf::io::Reader::new(BufReader::new(File::open(input)?)));
-    let header = super::vcf_read_header(reader.read_header()?);
+    let header = super::vcf_read_header(super::repair::read_header(reader.header_reader())?);
     let mut builder = vcf::index::Indexer::builder().set_format(format);
     if let Some(len) = header.contigs().values().filter_map(|c| c.length()).max() {
         let max = noodles::core::Position::new(len)

@@ -97,6 +97,7 @@ fn _rubam(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<tabix_file::TabixFileIter>()?;
     m.add_class::<pileup_iter::PileupColumn>()?;
     m.add_class::<pileup_iter::PileupIter>()?;
+    m.add_function(wrap_pyfunction!(tools::bcftools::repair::repair_vcf, m)?)?;
     m.add_class::<variant::VariantFile>()?;
     m.add_class::<variant::VariantFileIter>()?;
     m.add_class::<variant::VariantFileFetchIter>()?;

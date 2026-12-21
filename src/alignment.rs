@@ -352,7 +352,8 @@ impl AlignmentFile {
                     .header
                     .as_ref()
                     .ok_or_else(|| PyValueError::new_err("missing CRAM header"))?
-                    .clone(),
+                    .clone()
+                    .into(),
                 cursor: self.cursor.clone(),
             });
         }
@@ -365,7 +366,7 @@ impl AlignmentFile {
             .set(Some(reader.get_ref().virtual_position().into()));
         Ok(AlignmentFileStreamIter {
             reader: StreamReader::Bam(RefCell::new(reader)),
-            header,
+            header: header.into(),
             cursor: self.cursor.clone(),
         })
     }
@@ -702,7 +703,7 @@ impl AlignmentFile {
             }
             let cram_iter = AlignmentFileFetchIter {
                 records: RefCell::new(buf.into_iter()),
-                header,
+                header: header.into(),
             };
             Ok(Py::new(py, cram_iter)?.into_any().into())
         } else {
@@ -723,7 +724,7 @@ impl AlignmentFile {
             else {
                 let empty = AlignmentFileFetchIter {
                     records: RefCell::new(Vec::<AnyRecord>::new().into_iter()),
-                    header,
+                    header: header.into(),
                 };
                 return Ok(Py::new(py, empty)?.into_any().into());
             };
@@ -732,7 +733,14 @@ impl AlignmentFile {
                 .get_index_of(contig.as_bytes())
                 .ok_or_else(|| PyValueError::new_err("unknown contig"))?;
             let query = crate::common::BamQuery::new(reader, id, first - 1, end)?;
-            Ok(Py::new(py, IndexedBamIter { query, header })?.into_any())
+            Ok(Py::new(
+                py,
+                IndexedBamIter {
+                    query,
+                    header: header.into(),
+                },
+            )?
+            .into_any())
         }
     }
 
@@ -791,6 +799,7 @@ impl AlignmentFile {
             let (header, mut reader) =
                 crate::cram::Stream::open(&self.path, self.reference_filename.as_deref())?;
             let mut out = Vec::new();
+            let header = std::sync::Arc::new(header);
             for _ in 0..n {
                 let Some(rec) = reader.next(&header)? else {
                     break;
@@ -800,7 +809,7 @@ impl AlignmentFile {
             return Ok(out);
         }
         let mut reader = open_streaming(&self.path)?;
-        let header = read_header_streaming(&mut reader)?;
+        let header = std::sync::Arc::new(read_header_streaming(&mut reader)?);
         let mut out = Vec::with_capacity(n);
         let mut record = noodles::bam::Record::default();
         for _ in 0..n {
@@ -1306,11 +1315,13 @@ impl AlignmentFile {
 #[pyclass]
 pub struct AlignedSegment {
     pub(crate) record: AnyRecord,
-    pub(crate) header: noodles::sam::Header,
+    // One immutable reference dictionary per iterator, even if Python
+    // retains every read in a dense window after closing the file.
+    pub(crate) header: std::sync::Arc<noodles::sam::Header>,
 }
 
 impl AlignedSegment {
-    pub(crate) fn new(record: AnyRecord, header: noodles::sam::Header) -> Self {
+    pub(crate) fn new(record: AnyRecord, header: std::sync::Arc<noodles::sam::Header>) -> Self {
         Self { record, header }
     }
 
@@ -1378,7 +1389,7 @@ impl AlignedSegment {
         let hdr = header.map(|h| h.inner.clone()).unwrap_or_default();
         Ok(Self {
             record: AnyRecord::Cram(RecordBuf::default()),
-            header: hdr,
+            header: hdr.into(),
         })
     }
 
@@ -1645,7 +1656,7 @@ impl AlignedSegment {
         // Construct an empty buffer bound to the header.
         let mut seg = Self {
             record: AnyRecord::Cram(RecordBuf::default()),
-            header: header.inner.clone(),
+            header: header.inner.clone().into(),
         };
 
         // Resolve a reference name to its 0-based index in the header.
@@ -2671,7 +2682,7 @@ impl AlignedSegment {
 #[pyclass(unsendable)]
 struct IndexedBamIter {
     query: crate::common::BamQuery,
-    header: noodles::sam::Header,
+    header: std::sync::Arc<noodles::sam::Header>,
 }
 #[pymethods]
 impl IndexedBamIter {
@@ -2696,7 +2707,7 @@ enum StreamReader {
 pub struct AlignmentFileStreamIter {
     cursor: std::rc::Rc<std::cell::Cell<Option<u64>>>,
     reader: StreamReader,
-    header: noodles::sam::Header,
+    header: std::sync::Arc<noodles::sam::Header>,
 }
 
 #[pymethods]
@@ -2726,7 +2737,7 @@ impl AlignmentFileStreamIter {
 #[pyclass(unsendable)]
 pub struct AlignmentFileIter {
     reader: RefCell<crate::common::IndexedBamReader>,
-    header: noodles::sam::Header,
+    header: std::sync::Arc<noodles::sam::Header>,
 }
 
 #[pymethods]
@@ -2752,7 +2763,7 @@ impl AlignmentFileIter {
 #[pyclass(unsendable)]
 pub struct AlignmentFileFetchIter {
     records: RefCell<std::vec::IntoIter<AnyRecord>>,
-    header: noodles::sam::Header,
+    header: std::sync::Arc<noodles::sam::Header>,
 }
 
 #[pymethods]
@@ -3448,7 +3459,7 @@ impl AlignmentFile {
         let start = segment.mate_reference_start()?.ok_or_else(absent)?;
         let query_name = segment.query_name()?;
         let mut reader = open_indexed(&self.path)?;
-        let header = read_header_indexed(&mut reader)?;
+        let header = std::sync::Arc::new(read_header_indexed(&mut reader)?);
         let id = header
             .reference_sequences()
             .get_index_of(name.as_bytes())

@@ -189,7 +189,7 @@ rubam depth sample.bam chr1 1000000 1001000 -n 12 -Q 20 -q 20 > depth.tsv
 - `get_depths_numpy(...)` — zero-copy `np.uint64` / `np.uint32` return path
   (~4.5× lower peak RSS than the list path; needs `pip install rubam[numpy]`).
 
-### 0.4 alpha 2
+### 0.4 RC 1
 
 See [tested behavior and limits](docs/alpha.md) and [native commands](docs/samtools_compatibility.md).
 Install the optional analytics dependencies with `pip install ".[analytics]"`
@@ -210,6 +210,9 @@ with rubam.VariantFile("in.vcf.gz", threads=4) as variants:
 - Typed depth and pileup columns for NumPy, pandas, Arrow and Polars.
   Export Arrow IPC or Parquet in batches without Python integer lists.
 - Parallel VCF/BCF decoding preserves file order and sample selection.
+  VCF workers split at line boundaries within contigs. Read ordinary gzip
+  sequentially or use [`rubam.repair_vcf`](docs/alpha.md#recovering-text-vcf)
+  to stage and check a new BGZF copy before indexing.
 - Indexed CRAM depth, counts and pileup, plus sequential CRAM iteration.
   Supply the matching indexed FASTA for externally referenced files.
 - Native `fastq`, `fasta`, `reheader`, `split` and `quickcheck` join `faidx`.

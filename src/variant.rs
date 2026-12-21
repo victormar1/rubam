@@ -4,9 +4,11 @@
 //! `noodles-vcf` and (later) `noodles-bcf`, with a streaming iterator and an
 //! indexed query path. Phase A of `paper/PLAN_v0.3.md`.
 
+use crate::tools::bcftools::repair::read_header as text_header;
 mod parallel;
+mod text;
 use std::cell::{Cell, RefCell};
-use std::io::{BufReader, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
 use std::{fs::File, rc::Rc};
 
@@ -53,6 +55,10 @@ pub struct VariantFile {
 }
 
 impl VariantFile {
+    fn ordinary_gzip(&self) -> bool {
+        matches!(self.inner.borrow().as_ref(), Some(VariantIo::Reader(r))
+            if matches!(r.borrow().reader, Source::Gzip(..)))
+    }
     fn ensure_reader(&self) -> PyResult<()> {
         if self.closed.get() {
             return Err(PyValueError::new_err("file is closed"));
@@ -238,6 +244,11 @@ impl VariantFile {
     ) -> PyResult<VariantFileFetchIter> {
         use noodles::core::Region;
 
+        if self.ordinary_gzip() {
+            return Err(PyIOError::new_err(
+                "indexed fetch requires BGZF, use repair_vcf and build an index",
+            ));
+        }
         self.started.set(true);
         let header = self.header()?.inner;
         // VCF contig declarations are optional. A Tabix index can supply
@@ -266,15 +277,18 @@ impl VariantFile {
                 contig.as_bytes().to_vec(),
                 crate::common::position(a)?..=crate::common::position(b)?,
             );
+            macro_rules! query_header {
+                (bcf, $r:ident) => {
+                    $r.read_header()?
+                };
+                (vcf, $r:ident) => {
+                    crate::tools::bcftools::vcf_read_header(text_header($r.header_reader())?)
+                };
+            }
             macro_rules! collect_records {
                 ($fmt:ident, $reader:expr) => {{
                     let mut reader = $reader;
-                    let source = reader.read_header()?;
-                    let source = if self.is_bcf() {
-                        source
-                    } else {
-                        crate::tools::bcftools::vcf_read_header(source)
-                    };
+                    let source = query_header!($fmt, reader);
                     if let Some(p) = &self.projection {
                         p.check(&source)?;
                     }
@@ -500,11 +514,16 @@ impl VariantFile {
             "UNKNOWN"
         }
     }
-    /// pysam `compression` — "BGZF" for .gz/.bcf, "NONE" for plain .vcf.
+    /// Compression detected when opening the stream.
     #[getter]
     fn compression(&self) -> &'static str {
         let p = self.path.to_ascii_lowercase();
-        if p.ends_with(".gz") || p.ends_with(".bcf") {
+        if self.ordinary_gzip() {
+            "GZIP"
+        } else if [".gz", ".bgz", ".bgzf", ".bcf"]
+            .iter()
+            .any(|e| p.ends_with(e))
+        {
             "BGZF"
         } else {
             "NONE"
@@ -528,6 +547,9 @@ impl VariantFile {
     /// pysam `index_filename` — `.tbi`/`.csi` if present.
     #[getter]
     fn index_filename(&self) -> Option<String> {
+        if self.ordinary_gzip() {
+            return None;
+        }
         let tbi = format!("{}.tbi", self.path);
         let csi = format!("{}.csi", self.path);
         if std::path::Path::new(&tbi).exists() {
@@ -567,7 +589,14 @@ impl VariantFile {
     fn add_hts_options(&self, _opts: Vec<String>) {}
 }
 
+type GzipReader = BufReader<std::io::Take<flate2::read::MultiGzDecoder<File>>>;
+
+fn gzip_reader(file: File) -> GzipReader {
+    BufReader::new(flate2::read::MultiGzDecoder::new(file).take(u64::MAX))
+}
+
 enum Source {
+    Gzip(Box<vcf::io::Reader<GzipReader>>, String),
     Plain(vcf::io::Reader<BufReader<File>>),
     Bgzf(vcf::io::Reader<bgzf::io::Reader<File>>),
     Bcf(bcf::io::Reader<bgzf::io::Reader<File>>),
@@ -581,21 +610,35 @@ struct VariantStream {
 }
 impl Source {
     fn open(path: &str) -> std::io::Result<(Self, vcf::Header)> {
-        let file = File::open(path)?;
+        let mut file = File::open(path)?;
         let mut reader = if path.to_ascii_lowercase().ends_with(".bcf") {
             Source::Bcf(bcf::io::Reader::new(file))
         } else if [".gz", ".bgz", ".bgzf"]
             .iter()
             .any(|suffix| path.to_ascii_lowercase().ends_with(suffix))
         {
-            Source::Bgzf(vcf::io::Reader::new(bgzf::io::Reader::new(file)))
+            let mut magic = [0; 16];
+            let n = file.read(&mut magic)?;
+            file.rewind()?;
+            if n >= 4
+                && magic.starts_with(&[0x1f, 0x8b, 8])
+                && (magic[3] & 4 == 0 || &magic[12..16] != b"BC\x02\x00")
+            {
+                Source::Gzip(
+                    Box::new(vcf::io::Reader::new(gzip_reader(file))),
+                    path.into(),
+                )
+            } else {
+                Source::Bgzf(vcf::io::Reader::new(bgzf::io::Reader::new(file)))
+            }
         } else {
             Source::Plain(vcf::io::Reader::new(BufReader::new(file)))
         };
         let header = match &mut reader {
             Source::Bcf(r) => r.read_header()?,
-            Source::Bgzf(r) => r.read_header()?,
-            Source::Plain(r) => r.read_header()?,
+            Source::Bgzf(r) => text_header(r.header_reader())?,
+            Source::Gzip(r, _) => text_header(r.header_reader())?,
+            Source::Plain(r) => text_header(r.header_reader())?,
         };
         Ok((reader, header))
     }
@@ -605,6 +648,7 @@ impl Source {
         record: &mut vcf::variant::RecordBuf,
     ) -> std::io::Result<usize> {
         match self {
+            Source::Gzip(r, _) => r.read_record_buf(source, record),
             Source::Plain(r) => r.read_record_buf(source, record),
             Source::Bgzf(r) => r.read_record_buf(source, record),
             Source::Bcf(r) => r.read_record_buf(source, record),
@@ -612,6 +656,10 @@ impl Source {
     }
     fn tell(&mut self) -> std::io::Result<u64> {
         Ok(match self {
+            Source::Gzip(r, _) => {
+                let buf = r.get_ref();
+                u64::MAX - buf.get_ref().limit() - buf.buffer().len() as u64
+            }
             Source::Plain(r) => r.get_mut().stream_position()?,
             Source::Bgzf(r) => r.get_ref().virtual_position().into(),
             Source::Bcf(r) => r.get_ref().virtual_position().into(),
@@ -619,6 +667,15 @@ impl Source {
     }
     fn seek(&mut self, offset: u64) -> std::io::Result<u64> {
         Ok(match self {
+            Source::Gzip(r, path) => {
+                // Gzip has no virtual offsets. Replay to a decoded byte offset.
+                let mut next = gzip_reader(File::open(path)?);
+                if std::io::copy(&mut next.by_ref().take(offset), &mut std::io::sink())? != offset {
+                    return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+                }
+                *r.get_mut() = next;
+                offset
+            }
             Source::Plain(r) => r.get_mut().seek(SeekFrom::Start(offset))?,
             Source::Bgzf(r) => r.get_mut().seek(offset.into())?.into(),
             Source::Bcf(r) => r.get_mut().seek(offset.into())?.into(),

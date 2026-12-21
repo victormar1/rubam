@@ -1,6 +1,6 @@
 # rubam ↔ pysam compatibility matrix
 
-**0.4.0 alpha 2** · See [verified behavior and limits](alpha.md).
+**0.4.0 RC 1** · See [verified behavior and limits](alpha.md).
 The matrix describes the subset tested by this repository. Historical rows
 outside that subset are retained for context. Check the exact options before
 substituting rubam for another reader.
@@ -24,7 +24,7 @@ Status legend:
 | `AlignmentFile(path, "wb", header=Header)` | **full (BAM)** | yes | Same as `template=` form, but the header is supplied explicitly |
 | `AlignmentFile.write(segment)` | **full (BAM)** | yes | Validated by `tests/test_bam_write_path.py` (samtools-cross-validated record count) + `tests/test_bam_write_field_level.py` (field-level roundtrip on every record) + `tests/test_aligned_segment_setters.py` (synthetic + mutated records) + `tests/test_bam_write_builder.py` (full mutation/builder + `to_dict`/`from_dict` roundtrip, samtools-cross-validated). CRAM write remains roadmap |
 | `AlignmentFile.close()` | **full** | yes | Writes the BGZF EOF block on writers (so `samtools view` accepts the output as well-formed) |
-| `AlignmentFile(path, "rb", reference_filename=...)` | experimental | yes | CRAM iteration without CRAI, indexed queries with CRAI, matching external FASTA where required |
+| `AlignmentFile(path, "rb", reference_filename=...)` | experimental | yes | CRAM iteration without CRAI, indexed queries with CRAI, matching external FASTA where required. CRAM 3.0/3.1 fixture matrix includes multi-slice containers |
 | `fetch(contig=None, start=0, end=None, *, until_eof=False)` | **full** (BAM), **experimental** (CRAM) | yes | `(contig, start, end)` indexed query OR `until_eof=True` for sequential BAM or CRAM iteration |
 | `__iter__()` | **full** (BAM), **experimental** (CRAM) | yes | streaming reader for BAM or CRAM |
 | `pileup(contig, start, end)` | **partial** | yes | returns rubam's samtools-depth-conformant counts; differs from `pysam.pileup().nsegments` on indel-rich data (see Sup. S4) |
@@ -100,10 +100,10 @@ Status legend:
 
 | pysam member | rubam status | tested | notes |
 |---|---|---|---|
-| `VariantFile(path)` | full | yes | reads `.vcf`, `.vcf.gz`, `.bcf` |
+| `VariantFile(path)` | full | yes | ordinary gzip supports sequential access. Reads `.vcf`, `.vcf.gz`, `.bcf` |
 | `__iter__()` | full | yes | iterates `VariantRecord` |
 | `fetch(contig, start, end)` | **partial** | yes | indexed VCF/BCF (`.tbi`/`.csi`) only |
-| `seek` / `tell` / `reset` | partial | yes | byte offsets for plain VCF, virtual offsets for BGZF and BCF |
+| `seek` / `tell` / `reset` | partial | yes | uncompressed offsets for plain and gzip VCF, virtual offsets for BGZF and BCF |
 | `index()` | partial | yes | TBI or CSI on disk for BGZF VCF, CSI for BCF |
 | `subset_samples` / `drop_samples` | partial | yes | reader only, before iteration. See the [projection policy](alpha.md) |
 | `header` | partial | yes | basic fields exposed |

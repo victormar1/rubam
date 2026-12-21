@@ -6,6 +6,20 @@ versioning follows [SemVer](https://semver.org/) starting at v0.3.0.
 
 ## [Unreleased]
 
+## [0.4.0-rc.1] - pre-release
+
+- Read gzip VCF sequentially. Accept repeated compatible INFO and FORMAT
+  declarations and legacy scalar SVLEN in VCF 4.3. Add `repair_vcf` for
+  [explicit recovery into a new BGZF file](docs/alpha.md#recovering-text-vcf).
+- Decode ordered VCF blocks across workers without a sidecar, including
+  single-contig files. Keep cursor offsets and errors in delivery order.
+- Share immutable reference dictionaries across retained BAM and CRAM
+  alignments to bound memory use with large reference headers.
+- Prevent repeated CRAM alignments and inflated depth when multiple
+  overlapping CRAI entries reference the same container. Reject offsets
+  beyond the end of the CRAM. Add interoperability tests for CRAM 3.0
+  and 3.1, reference modes, slicing, clipping and interval boundaries.
+
 ## [0.4.0-alpha.2] - candidate
 
 - Add typed coverage, zero-copy NumPy, pandas and Arrow views, a Polars

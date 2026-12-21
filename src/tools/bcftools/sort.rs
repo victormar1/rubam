@@ -73,8 +73,8 @@ fn read_all_records(input: &str) -> io::Result<(vcf::Header, Vec<vcf::variant::R
     } else {
         // VCF or VCF.gz — Builder auto-detects compression.
         let mut reader: vcf::io::Reader<Box<dyn BufRead>> =
-            vcf::io::reader::Builder::default().build_from_path(input)?;
-        let header = reader.read_header()?;
+            vcf::io::Reader::new(super::repair::open(std::path::Path::new(input))?);
+        let header = super::repair::read_header(reader.header_reader())?;
         let mut buf = vcf::variant::RecordBuf::default();
         let mut records: Vec<vcf::variant::RecordBuf> = Vec::new();
         loop {
