@@ -286,3 +286,21 @@ mod tests {
         assert_eq!(coerce_version(""), "1.6");
     }
 }
+
+/// Translate zero-based, half-open coordinates to a nonempty one-based interval.
+#[cfg(feature = "python")]
+pub(crate) fn interval(
+    start: usize,
+    end: usize,
+    length: Option<usize>,
+) -> pyo3::PyResult<Option<(usize, usize)>> {
+    if start > end {
+        return Err(pyo3::exceptions::PyValueError::new_err("start exceeds end"));
+    }
+    let stop = length.map_or(end, |len| end.min(len));
+    if start >= stop {
+        Ok(None)
+    } else {
+        Ok(Some((start + 1, stop)))
+    }
+}

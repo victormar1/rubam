@@ -262,10 +262,8 @@ pub(crate) type IndexedCramReader = noodles::cram::io::IndexedReader<File>;
 
 /// Type alias for the BAM writer that backs `AlignmentFile(path, "wb", ...)`.
 /// `bam::io::Writer::new` wraps its inner writer in a BGZF compressor, so the
-/// outer type is `Writer<bgzf::Writer<BufWriter<File>>>`. We buffer the raw
-/// file to amortise the BGZF block writes.
-pub(crate) type BamFileWriter =
-    noodles::bam::io::Writer<noodles::bgzf::io::Writer<std::io::BufWriter<std::fs::File>>>;
+/// BGZF buffers blocks. Use File directly so flush also drains the last buffer.
+pub(crate) type BamFileWriter = noodles::bam::io::Writer<noodles::bgzf::io::Writer<std::fs::File>>;
 
 #[allow(dead_code)]
 pub(crate) enum AnyIo {
@@ -351,6 +349,18 @@ fn read_callback_mask(read_callback: &str) -> PyResult<u16> {
     }
 }
 
+impl AlignmentFile {
+    fn ensure_reader(&self) -> PyResult<()> {
+        if self.closed.get() {
+            return Err(PyValueError::new_err("file is closed"));
+        }
+        if !self.is_read() {
+            return Err(PyValueError::new_err("not open for reading"));
+        }
+        Ok(())
+    }
+}
+
 #[pymethods]
 impl AlignmentFile {
     #[new]
@@ -398,8 +408,7 @@ impl AlignmentFile {
             };
             let file = std::fs::File::create(path)
                 .map_err(|e| PyIOError::new_err(format!("create {path}: {e}")))?;
-            let mut writer: BamFileWriter =
-                noodles::bam::io::Writer::new(std::io::BufWriter::new(file));
+            let mut writer: BamFileWriter = noodles::bam::io::Writer::new(file);
             writer
                 .write_header(&hdr)
                 .map_err(|e| PyIOError::new_err(format!("write BAM header: {e}")))?;
@@ -482,15 +491,11 @@ impl AlignmentFile {
     }
 
     fn close(&self) -> PyResult<()> {
-        // When closing a writer, the underlying bgzf::Writer's Drop impl
-        // writes the BGZF EOF block automatically, so a simple drop is
-        // enough to produce a well-formed BAM. We still take ownership and
-        // drop explicitly so any I/O error surfaces as a Python exception
-        // path the caller can catch (rather than a silent panic-in-Drop).
-        if let Some(io) = self.inner.borrow_mut().take() {
-            drop(io);
-        }
         self.closed.set(true);
+        use std::io::Write;
+        if let Some(AnyIo::BamWriter(w)) = self.inner.borrow_mut().take() {
+            w.into_inner().finish()?.flush()?;
+        }
         Ok(())
     }
 
@@ -541,6 +546,7 @@ impl AlignmentFile {
     }
 
     fn __iter__(slf: PyRef<'_, Self>) -> PyResult<AlignmentFileStreamIter> {
+        slf.ensure_reader()?;
         let bam_path = slf.path.clone();
         if is_cram(&bam_path) {
             return Err(PyIOError::new_err(
@@ -617,29 +623,35 @@ impl AlignmentFile {
         Ok(Header { inner: h.clone() })
     }
 
-    /// `fetch(contig=None, start=0, end=0, *, until_eof=False)`.
+    /// `fetch(contig=None, start=0, end=None, *, until_eof=False)`.
     ///
     /// pysam-compatible: when `until_eof=True`, iterates **every** record in
     /// the file (mapped + unmapped) in BGZF order, bypassing the index. When
     /// `until_eof=False`, the usual `(contig, start, end)` indexed query
     /// applies and `contig` is required. The two paths return iterator types
     /// with identical Python protocols (`__iter__`, `__next__`).
-    #[pyo3(signature = (contig = None, start = 0, end = 0, *, until_eof = false))]
+    #[pyo3(signature = (contig = None, start = 0, end = None, *, until_eof = false))]
     fn fetch(
         &self,
         py: Python<'_>,
         contig: Option<&str>,
         start: usize,
-        end: usize,
+        end: Option<usize>,
         until_eof: bool,
     ) -> PyResult<Py<PyAny>> {
         use noodles::core::{Position, Region};
 
+        self.ensure_reader()?;
         let path = self.path.clone();
 
         // pysam-compat: until_eof=True iterates every record without index.
         // We route to the existing streaming iterator.
         if until_eof {
+            if contig.is_some() || start != 0 || end.is_some() {
+                return Err(PyValueError::new_err(
+                    "until_eof cannot be combined with a region",
+                ));
+            }
             let mut reader = open_streaming(&path)?;
             let header = read_header_streaming(&mut reader)?;
             let stream_iter = AlignmentFileStreamIter {
@@ -671,18 +683,18 @@ impl AlignmentFile {
                     )));
                 }
             };
-            if end <= start || start >= ref_len {
+            let Some((first, end)) =
+                crate::common::interval(start, end.unwrap_or(ref_len), Some(ref_len))?
+            else {
                 let empty = AlignmentFileFetchIter {
                     records: RefCell::new(Vec::<AnyRecord>::new().into_iter()),
                     header,
                 };
                 return Ok(Py::new(py, empty)?.into_any().into());
-            }
-            let end = end.min(ref_len);
+            };
             let region = Region::new(
                 contig.as_bytes().to_vec(),
-                Position::new(start + 1)
-                    .ok_or_else(|| PyValueError::new_err("start+1 must be >= 1"))?
+                Position::new(first).ok_or_else(|| PyValueError::new_err("start+1 must be >= 1"))?
                     ..=Position::new(end)
                         .ok_or_else(|| PyValueError::new_err("end must be >= 1"))?,
             );
@@ -732,18 +744,18 @@ impl AlignmentFile {
                     )));
                 }
             };
-            if end <= start || start >= ref_len {
+            let Some((first, end)) =
+                crate::common::interval(start, end.unwrap_or(ref_len), Some(ref_len))?
+            else {
                 let empty = AlignmentFileFetchIter {
                     records: RefCell::new(Vec::<AnyRecord>::new().into_iter()),
                     header,
                 };
                 return Ok(Py::new(py, empty)?.into_any().into());
-            }
-            let end = end.min(ref_len);
+            };
             let region = Region::new(
                 contig.as_bytes().to_vec(),
-                Position::new(start + 1)
-                    .ok_or_else(|| PyValueError::new_err("start+1 must be >= 1"))?
+                Position::new(first).ok_or_else(|| PyValueError::new_err("start+1 must be >= 1"))?
                     ..=Position::new(end)
                         .ok_or_else(|| PyValueError::new_err("end must be >= 1"))?,
             );
@@ -774,6 +786,7 @@ impl AlignmentFile {
     }
 
     fn check_index(&self) -> PyResult<()> {
+        self.ensure_reader()?;
         if !self.has_index() {
             return Err(PyIOError::new_err("file has no index (.bai/.csi/.crai)"));
         }
@@ -784,6 +797,7 @@ impl AlignmentFile {
         &self,
         py: Python<'py>,
     ) -> PyResult<Bound<'py, pyo3::types::PyList>> {
+        self.ensure_reader()?;
         use pyo3::types::{PyDict, PyList};
         if is_cram(&self.path) {
             return Err(PyIOError::new_err(
@@ -863,6 +877,7 @@ impl AlignmentFile {
         flag_required: u16,
         flag_filtered: Option<u16>,
     ) -> PyResult<u64> {
+        self.ensure_reader()?;
         let flag_filtered = match flag_filtered {
             Some(m) => m,
             None => read_callback_mask(read_callback)?,
@@ -886,6 +901,9 @@ impl AlignmentFile {
         };
         let start = start.unwrap_or(0);
         let end = resolved_end;
+        if start >= end {
+            return Ok(0);
+        }
         if is_cram(&self.path) {
             return Err(PyIOError::new_err(
                 "count() is not yet implemented for CRAM files",
@@ -916,12 +934,17 @@ impl AlignmentFile {
         truncate: bool,
         num_threads: usize,
     ) -> PyResult<crate::pileup_iter::PileupIter> {
+        self.ensure_reader()?;
         if is_cram(&self.path) {
             return Err(PyIOError::new_err(
                 "pileup() is not yet implemented for CRAM files",
             ));
         }
-        let _ = truncate;
+        if !truncate {
+            return Err(pyo3::exceptions::PyNotImplementedError::new_err(
+                "unsupported operation on this format",
+            ));
+        }
         let (positions, a, c, g, t, n_arr, depth) = crate::pileup::pileup_bases(
             &self.path,
             contig,
@@ -974,6 +997,7 @@ impl AlignmentFile {
         read_callback: &str,
         num_threads: usize,
     ) -> PyResult<(Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>)> {
+        self.ensure_reader()?;
         if is_cram(&self.path) {
             return Err(PyIOError::new_err(
                 "count_coverage() is not yet implemented for CRAM files",
@@ -1216,13 +1240,19 @@ impl AlignmentFile {
         let mut h = self.hts_options.borrow_mut();
         h.extend(opts);
     }
-    /// pysam `flush()` — no-op for readers; flushes BGZF buffer for writers.
     fn flush(&self) -> PyResult<()> {
+        if self.closed.get() {
+            return Err(PyValueError::new_err("file is closed"));
+        }
+        use std::io::Write;
+        if let Some(AnyIo::BamWriter(w)) = self.inner.borrow_mut().as_mut() {
+            w.get_mut().flush()?;
+        }
         Ok(())
     }
-    /// pysam `reset()` — no-op stub; full BGZF seek-to-start lands later.
+    /// Iterators use independent readers and start at the first record.
     fn reset(&self) -> PyResult<()> {
-        Ok(())
+        self.ensure_reader()
     }
     /// pysam `duplicate_filehandle` — always False (noodles doesn't dup FDs).
     #[getter]
@@ -3324,26 +3354,23 @@ impl AlignmentFile {
         self.find_introns(py, reads)
     }
 
-    /// pysam `seek(offset)` — no-op stub for BGZF virtual position.
-    /// Full seek support lands once noodles bgzf::Reader exposes a stable
-    /// virtual-position seek API.
     fn seek(&self, _offset: u64) -> PyResult<u64> {
-        Ok(0)
+        self.ensure_reader()?;
+        Err(pyo3::exceptions::PyNotImplementedError::new_err(
+            "unsupported operation on this format",
+        ))
     }
-    /// pysam `tell()` — no-op stub.
     fn tell(&self) -> PyResult<u64> {
-        Ok(0)
+        self.ensure_reader()?;
+        Err(pyo3::exceptions::PyNotImplementedError::new_err(
+            "unsupported operation on this format",
+        ))
     }
-
-    /// pysam `mate(segment)` — find the mate of a paired read.
-    /// Stub: returns None for v0.3.8. Full implementation requires an
-    /// index-driven re-scan that the rubam fetch API doesn't yet expose
-    /// in a re-entrant way (the AlignmentFile holds a single RefCell
-    /// reader). Pipelines that need this can fetch the mate region
-    /// manually.
-    #[pyo3(signature = (_segment))]
     fn mate(&self, _segment: &AlignedSegment) -> PyResult<Option<AlignedSegment>> {
-        Ok(None)
+        self.ensure_reader()?;
+        Err(pyo3::exceptions::PyNotImplementedError::new_err(
+            "unsupported operation on this format",
+        ))
     }
 }
 

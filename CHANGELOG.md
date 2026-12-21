@@ -6,6 +6,19 @@ versioning follows [SemVer](https://semver.org/) starting at v0.3.0.
 
 ## [Unreleased]
 
+## [0.3.14] - candidate
+
+### Fixed
+
+- Protect coordinate-sorted BAM merges against incompatible headers, invalid mate
+  IDs, dangling groups, incomplete streams, input aliases and failed writes.
+- Distinguish an omitted BAM end from zero. Use zero-based half-open VariantFile
+  intervals with a migration warning and `fetch_1based` for inclusive calls.
+- Report writer finalization failures and reject reads after close. Unsupported
+  seek, tell, mate, VariantFile index and untruncated pileup now raise explicitly.
+- Load the Python version from the extension. See [regressions](docs/regressions.md).
+
+
 ### Security
 
 - `VariantFile.subset_samples` and `VariantFile.drop_samples` now raise

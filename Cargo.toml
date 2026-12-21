@@ -1,6 +1,6 @@
 [package]
 name = "rubam"
-version = "0.3.13"
+version = "0.3.14"
 edition = "2021"
 authors = ["Victor Marin"]
 license = "MIT"
@@ -33,6 +33,8 @@ include = [
 ]
 
 [dependencies]
+same-file = "1"
+tempfile = "3"
 noodles = { version = "0.107", features = [
     "bam",
     "bcf",

@@ -4,7 +4,7 @@ from pathlib import Path
 import rubam
 import rubam.tools
 
-EXAMPLE_BAM = str(Path(__file__).parent / "example.bam")
+EXAMPLE_BAM = str(Path(__file__).parent / "fixtures" / "smoke.bam")
 
 def test_merge_two_copies_doubles_record_count():
     with tempfile.TemporaryDirectory() as td:

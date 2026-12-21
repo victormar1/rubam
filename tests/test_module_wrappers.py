@@ -119,9 +119,9 @@ def test_module_depth_invalid_args_raise():
 
 
 def test_module_merge_concatenates_bams(tmp_path):
-    # Merge example.bam with itself — exercises the call shape.
+    valid = str(Path(__file__).parent / "fixtures" / "smoke.bam")
     out = tmp_path / "merged.bam"
-    rubam.merge(str(out), EXAMPLE_BAM, EXAMPLE_BAM)
+    rubam.merge(str(out), valid, valid)
     assert out.exists()
     assert out.stat().st_size > 0
 

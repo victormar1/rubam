@@ -45,6 +45,18 @@ pub struct VariantFile {
     closed: Cell<bool>,
 }
 
+impl VariantFile {
+    fn ensure_reader(&self) -> PyResult<()> {
+        if self.closed.get() {
+            return Err(PyValueError::new_err("file is closed"));
+        }
+        if !self.is_read() {
+            return Err(PyValueError::new_err("not open for reading"));
+        }
+        Ok(())
+    }
+}
+
 #[pymethods]
 impl VariantFile {
     #[new]
@@ -75,10 +87,15 @@ impl VariantFile {
         !self.closed.get()
     }
 
-    fn close(&self) {
-        // Dropping the VariantIo will call try_finish on BGZF writers via Drop.
-        *self.inner.borrow_mut() = None;
+    fn close(&self) -> PyResult<()> {
         self.closed.set(true);
+        match self.inner.borrow_mut().take() {
+            Some(VariantIo::WriterPlain(mut w)) => w.get_mut().flush()?,
+            Some(VariantIo::WriterBgzf(w)) => w.into_inner().finish()?.flush()?,
+            Some(VariantIo::WriterBcf(w)) => w.into_inner().finish()?.flush()?,
+            _ => {}
+        }
+        Ok(())
     }
 
     fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -91,11 +108,12 @@ impl VariantFile {
         _exc_val: &Bound<'_, PyAny>,
         _exc_tb: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
-        self.close();
+        self.close()?;
         Ok(false)
     }
 
     fn __iter__(slf: PyRef<'_, Self>) -> PyResult<VariantFileIter> {
+        slf.ensure_reader()?;
         if slf.path.ends_with(".bcf") {
             // BCF binary path: read all records eagerly as RecordBuf.
             let path = slf.path.clone();
@@ -162,13 +180,36 @@ impl VariantFile {
         }
     }
 
-    /// Indexed query — returns records overlapping `[start, end]` (1-based, inclusive).
-    ///
-    /// `start` and `end` follow pysam conventions (1-based). Raises `ValueError`
-    /// if the contig is absent from the header. Returns an empty iterator if
-    /// `end <= start` or `start` is past the contig end (matches pysam semantics).
-    #[pyo3(signature = (contig, start, end))]
+    /// Zero-based, half-open. Use fetch_1based for the older inclusive convention.
     fn fetch(&self, contig: &str, start: usize, end: usize) -> PyResult<VariantFileFetchIter> {
+        self.ensure_reader()?;
+        Python::attach(|py| {
+            PyErr::warn(py,&py.get_type::<pyo3::exceptions::PyFutureWarning>(),
+            c"VariantFile.fetch now uses zero-based [start, end). Use fetch_1based for one-based inclusive intervals.",1)
+        })?;
+        self.query_interval(contig, start, end)
+    }
+
+    fn fetch_1based(
+        &self,
+        contig: &str,
+        start: usize,
+        end: usize,
+    ) -> PyResult<VariantFileFetchIter> {
+        self.ensure_reader()?;
+        if start == 0 || end < start {
+            return Err(PyValueError::new_err("require 1 <= start <= end"));
+        }
+        self.query_interval(contig, start - 1, end)
+    }
+}
+impl VariantFile {
+    fn query_interval(
+        &self,
+        contig: &str,
+        start: usize,
+        end: usize,
+    ) -> PyResult<VariantFileFetchIter> {
         use noodles::core::{Position, Region};
 
         let path = self.path.clone();
@@ -189,28 +230,12 @@ impl VariantFile {
             }
         };
 
-        // pysam-like: empty interval or start past reference end → empty iterator.
-        if end <= start {
+        let Some((start, end)) = crate::common::interval(start, end, ref_len_opt)? else {
             return Ok(VariantFileFetchIter {
-                records: RefCell::new(Vec::<vcf::variant::RecordBuf>::new().into_iter()),
+                records: RefCell::new(Vec::new().into_iter()),
                 header,
             });
-        }
-        if let Some(ref_len) = ref_len_opt {
-            if start >= ref_len {
-                return Ok(VariantFileFetchIter {
-                    records: RefCell::new(Vec::<vcf::variant::RecordBuf>::new().into_iter()),
-                    header,
-                });
-            }
-        }
-        // Clamp end to reference length when available.
-        let end = if let Some(ref_len) = ref_len_opt {
-            end.min(ref_len)
-        } else {
-            end
         };
-
         let region = Region::new(
             contig.as_bytes().to_vec(),
             Position::new(start).ok_or_else(|| PyValueError::new_err("start must be >= 1"))?
@@ -458,13 +483,21 @@ impl VariantFile {
             None
         }
     }
-    /// pysam `flush()` — no-op for now (BGZF buffer flush lands later).
     fn flush(&self) -> PyResult<()> {
+        if self.closed.get() {
+            return Err(PyValueError::new_err("file is closed"));
+        }
+        match self.inner.borrow_mut().as_mut() {
+            Some(VariantIo::WriterPlain(w)) => w.get_mut().flush()?,
+            Some(VariantIo::WriterBgzf(w)) => w.get_mut().flush()?,
+            Some(VariantIo::WriterBcf(w)) => w.get_mut().flush()?,
+            _ => {}
+        }
         Ok(())
     }
-    /// pysam `reset()` — no-op stub (full BGZF seek-to-start lands later).
+    /// Iterators use independent readers and start at the first record.
     fn reset(&self) -> PyResult<()> {
-        Ok(())
+        self.ensure_reader()
     }
     /// pysam `add_hts_options(opts)` — no-op for pysam-compat.
     fn add_hts_options(&self, _opts: Vec<String>) {}
@@ -1726,13 +1759,17 @@ impl VariantFile {
     fn header_written(&self) -> bool {
         self.is_write()
     }
-    /// pysam `seek(offset)` / `tell()` / `new_record_copy(template)` —
-    /// no-op stubs for now.
     fn seek(&self, _offset: u64) -> PyResult<u64> {
-        Ok(0)
+        self.ensure_reader()?;
+        Err(pyo3::exceptions::PyNotImplementedError::new_err(
+            "unsupported operation on this format",
+        ))
     }
     fn tell(&self) -> PyResult<u64> {
-        Ok(0)
+        self.ensure_reader()?;
+        Err(pyo3::exceptions::PyNotImplementedError::new_err(
+            "unsupported operation on this format",
+        ))
     }
 }
 
@@ -1745,6 +1782,7 @@ impl VariantFile {
     }
     /// pysam `copy()` — re-open the file in read mode at the same path.
     fn copy(&self) -> PyResult<VariantFile> {
+        self.ensure_reader()?;
         Self::open_read(&self.path)
     }
     /// pysam `duplicate_filehandle` — False (noodles doesn't dup FDs).
@@ -1763,9 +1801,10 @@ impl VariantFile {
     /// otherwise raises NotImplementedError.
     #[pyo3(signature = (_filename = None))]
     fn index(&self, _filename: Option<&str>) -> PyResult<()> {
-        // Best-effort: noodles tabix builder is the right entry point but
-        // requires re-reading the file. For pysam-compat we return Ok.
-        Ok(())
+        self.ensure_reader()?;
+        Err(pyo3::exceptions::PyNotImplementedError::new_err(
+            "unsupported operation on this format",
+        ))
     }
     /// pysam `get_tid(name)` — contig index by name; -1 if unknown.
     fn get_tid(&self, name: &str) -> i64 {

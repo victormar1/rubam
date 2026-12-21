@@ -10,6 +10,8 @@
 
 > **Before sharing variant data**
 >
+> `AlignmentFile.fetch` and `VariantFile.fetch` use **zero-based, end-exclusive** coordinates starting with 0.3.14. For inclusive VCF positions use `fetch_1based(contig, first, last)`. Depth functions remain one-based inclusive. See [migration notes](docs/regressions.md).
+>
 > Released versions through 0.3.13 silently retain all samples when calling `VariantFile.subset_samples()` or `drop_samples()`. The development version rejects these unsupported operations. Verify the header, sample columns and other identifying metadata independently before sharing any output.
 
 > Originally forked from [`rustbam`](https://github.com/shahcompbio/rustbam) (Choi *et al.*). `rubam` is now an independent project: pure-Rust backend ([`noodles`](https://github.com/zaeleus/noodles)), expanded API, cross-platform CI and comparative benchmarks.
