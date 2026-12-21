@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used)]
 //! `rubam-depth` — pure-Rust CLI for per-base depth.
 //!
 //! Equivalent to `rubam depth` but without any Python in the hot path:
@@ -12,13 +14,13 @@ use rubam::depth::compute_depths_native;
 fn print_usage() {
     eprintln!(
         "rubam-depth — pure-Rust per-base depth\n\n\
-         Usage: rubam-depth <bam> <chrom> <start> <end> \\\n\
-         \t[-n THREADS] [-Q MIN_MAPQ] [-q MIN_BQ] [-d MAX_DEPTH] [-t STEP]\n\n\
+         Usage: rubam-depth <bam|cram> <chrom> <start> <end> \\\n\
+         \t[-n THREADS] [-Q MIN_MAPQ] [-q MIN_BQ] [-d MAX_DEPTH] [-t STEP] [-T REF.fa]\n\n\
          Output: chrom \\t pos \\t depth   (samtools-depth-compatible)"
     );
 }
 
-fn main() {
+fn main() -> io::Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.len() < 4 || args.iter().any(|a| a == "-h" || a == "--help") {
         print_usage();
@@ -35,6 +37,7 @@ fn main() {
     let mut min_bq: u8 = 13;
     let mut max_depth: u32 = 8000;
     let mut step: u64 = 1;
+    let mut reference = None;
 
     let mut i = 4;
     while i < args.len() {
@@ -44,47 +47,65 @@ fn main() {
                 .unwrap_or_else(|| die("missing value"))
         };
         match args[i].as_str() {
+            "-T" | "--reference" => {
+                reference = Some(next());
+                i += 2;
+            }
             "-n" | "--num-threads" => {
-                threads = next().parse().unwrap_or(12);
+                threads = next().parse().unwrap_or_else(|_| die("invalid threads"));
                 i += 2;
             }
             "-Q" | "--min-mapq" => {
-                min_mapq = next().parse().unwrap_or(0);
+                min_mapq = next().parse().unwrap_or_else(|_| die("invalid min_mapq"));
                 i += 2;
             }
             "-q" | "--min-bq" => {
-                min_bq = next().parse().unwrap_or(13);
+                min_bq = next().parse().unwrap_or_else(|_| die("invalid min_bq"));
                 i += 2;
             }
             "-d" | "--max-depth" => {
-                max_depth = next().parse().unwrap_or(8000);
+                max_depth = next().parse().unwrap_or_else(|_| die("invalid max_depth"));
                 i += 2;
             }
             "-t" | "--step" => {
-                step = next().parse().unwrap_or(1);
+                step = next().parse().unwrap_or_else(|_| die("invalid step"));
                 i += 2;
             }
             other => die(&format!("unknown option: {other}")),
         }
     }
 
-    let (positions, depths) = compute_depths_native(
-        bam, &chrom, start, end, step, min_mapq, min_bq, max_depth, threads,
-    )
-    .unwrap_or_else(|e| die(&e));
+    let (positions, depths) = if rubam::cram::is_cram(bam) {
+        rubam::cram::depths(
+            bam,
+            reference.as_deref(),
+            &chrom,
+            start,
+            end,
+            step,
+            min_mapq,
+            min_bq,
+            max_depth,
+        )?
+    } else {
+        compute_depths_native(
+            bam, &chrom, start, end, step, min_mapq, min_bq, max_depth, threads,
+        )
+        .unwrap_or_else(|e| die(&e))
+    };
 
     let stdout = io::stdout();
     let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
     let mut buf = itoa_buf();
     for (p, d) in positions.iter().zip(depths.iter()) {
-        out.write_all(chrom.as_bytes()).unwrap();
-        out.write_all(b"\t").unwrap();
-        out.write_all(write_u64(&mut buf, *p)).unwrap();
-        out.write_all(b"\t").unwrap();
-        out.write_all(write_u32(&mut buf, *d)).unwrap();
-        out.write_all(b"\n").unwrap();
+        out.write_all(chrom.as_bytes())?;
+        out.write_all(b"\t")?;
+        out.write_all(write_u64(&mut buf, *p))?;
+        out.write_all(b"\t")?;
+        out.write_all(write_u32(&mut buf, *d))?;
+        out.write_all(b"\n")?;
     }
-    out.flush().unwrap();
+    out.flush()
 }
 
 fn die(msg: &str) -> ! {

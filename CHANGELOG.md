@@ -6,6 +6,20 @@ versioning follows [SemVer](https://semver.org/) starting at v0.3.0.
 
 ## [Unreleased]
 
+## [0.4.0-alpha.2] - candidate
+
+- Add typed coverage, zero-copy NumPy, pandas and Arrow views, a Polars
+  adapter and staged Arrow IPC and Parquet export. Numeric memory budgets
+  apply per batch. Stepped depth now stays on the same sampling grid.
+- Decode VCF and BCF in parallel with ordered contig ranges or batches.
+  Preserve projected samples, cursor offsets and duplicate positions.
+- Read sequential CRAM without CRAI. Add indexed depth, pileup, count
+  and count_coverage, including reference-aware native depth commands.
+- Add native FASTA, FASTQ, reheader, split and quickcheck commands.
+  See [file requirements and limits](docs/samtools_compatibility.md).
+- Check Python signatures, reject direct Rust unwraps in Clippy and
+  forbid unsafe code in the library and command binaries.
+
 ## [0.4.0-alpha.1] - candidate
 
 - Read indexed CRAM with noodles 0.122, restore missing MD/NM with the

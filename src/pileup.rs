@@ -33,6 +33,7 @@ use crate::common::{open_indexed, read_header_indexed, validate_chrom};
     max_depth = 8000,
     num_threads = 4,
     flag_filter = 0x704,
+    *, reference_filename=None, max_memory=None,
 ))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn pileup_bases(
@@ -46,6 +47,8 @@ pub fn pileup_bases(
     max_depth: usize,
     num_threads: usize,
     flag_filter: u16,
+    reference_filename: Option<&str>,
+    max_memory: Option<u64>,
 ) -> PyResult<(
     Vec<u64>,
     Vec<u32>,
@@ -55,6 +58,7 @@ pub fn pileup_bases(
     Vec<u32>,
     Vec<u32>,
 )> {
+    crate::common::check_budget(start, end, step, 56, max_memory)?;
     if start == 0 || end < start {
         return Err(PyValueError::new_err(format!(
             "invalid interval: start={start}, end={end} (require 1<=start<=end)"
@@ -64,6 +68,40 @@ pub fn pileup_bases(
         return Err(PyValueError::new_err("step must be >= 1"));
     }
 
+    let max_depth = max_depth.min(u32::MAX as usize) as u32;
+    if crate::cram::is_cram(bam_path) {
+        let positions: Vec<_> = (start..=end).step_by(step as usize).collect();
+        let size = positions.len();
+        let [mut a, mut c, mut g, mut t, mut n, mut depth] =
+            std::array::from_fn(|_| vec![0u32; size]);
+        crate::cram::bases(
+            bam_path,
+            reference_filename,
+            chromosome,
+            start,
+            end,
+            min_mapq,
+            min_bq,
+            flag_filter,
+            |p, b| {
+                if !(start..=end).contains(&p) || !(p - start).is_multiple_of(step) {
+                    return;
+                }
+                let i = ((p - start) / step) as usize;
+                if depth[i] < max_depth {
+                    depth[i] += 1;
+                    match b {
+                        b'A' => a[i] += 1,
+                        b'C' => c[i] += 1,
+                        b'G' => g[i] += 1,
+                        b'T' => t[i] += 1,
+                        _ => n[i] += 1,
+                    }
+                }
+            },
+        )?;
+        return Ok((positions, a, c, g, t, n, depth));
+    }
     let mut probe = open_indexed(bam_path)?;
     let header = read_header_indexed(&mut probe)?;
     validate_chrom(&header, chromosome)?;
@@ -107,7 +145,7 @@ pub fn pileup_bases(
                 step,
                 min_mapq,
                 min_bq,
-                max_depth as u32,
+                max_depth,
                 hi - lo,
                 flag_filter,
             )
@@ -273,4 +311,58 @@ fn process_pileup_chunk(
         n: n_arr,
         depth,
     })
+}
+
+/// Native columns backed by Rust allocations. No per-element Python objects.
+#[pyfunction]
+#[pyo3(signature=(bam_path,chromosome,start,end,step=1,min_mapq=0,min_bq=13,max_depth=8000,num_threads=4,flag_filter=0x704,*,reference_filename=None,max_memory=None))]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn pileup_bases_numpy<'py>(
+    py: Python<'py>,
+    bam_path: &str,
+    chromosome: &str,
+    start: u64,
+    end: u64,
+    step: u64,
+    min_mapq: u8,
+    min_bq: u8,
+    max_depth: usize,
+    num_threads: usize,
+    flag_filter: u16,
+    reference_filename: Option<&str>,
+    max_memory: Option<u64>,
+) -> PyResult<(
+    Bound<'py, numpy::PyArray1<u64>>,
+    Bound<'py, numpy::PyArray1<u32>>,
+    Bound<'py, numpy::PyArray1<u32>>,
+    Bound<'py, numpy::PyArray1<u32>>,
+    Bound<'py, numpy::PyArray1<u32>>,
+    Bound<'py, numpy::PyArray1<u32>>,
+    Bound<'py, numpy::PyArray1<u32>>,
+)> {
+    use numpy::IntoPyArray;
+    py.import("numpy")?;
+    let (pos, a, c, g, t, n, d) = pileup_bases(
+        bam_path,
+        chromosome,
+        start,
+        end,
+        step,
+        min_mapq,
+        min_bq,
+        max_depth,
+        num_threads,
+        flag_filter,
+        reference_filename,
+        max_memory,
+    )?;
+    Ok((
+        pos.into_pyarray(py),
+        a.into_pyarray(py),
+        c.into_pyarray(py),
+        g.into_pyarray(py),
+        t.into_pyarray(py),
+        n.into_pyarray(py),
+        d.into_pyarray(py),
+    ))
 }

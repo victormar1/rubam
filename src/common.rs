@@ -17,6 +17,29 @@ use noodles::sam::header::{
 /// Default SAM-flag mask: `UNMAP (0x4) | SECONDARY (0x100) | QCFAIL (0x200) | DUP (0x400)`.
 pub const FLAG_FILTER_DEFAULT: u16 = 0x4 | 0x100 | 0x200 | 0x400;
 
+pub(crate) fn position(p: usize) -> io::Result<noodles::core::Position> {
+    noodles::core::Position::new(p)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "position must be positive"))
+}
+
+#[cfg(feature = "python")]
+pub(crate) fn check_budget(
+    start: u64,
+    end: u64,
+    step: u64,
+    bytes: u64,
+    max_memory: Option<u64>,
+) -> pyo3::PyResult<()> {
+    if let Some(limit) = max_memory {
+        if start > 0 && end >= start && step > 0 && (end - start) / step + 1 > limit / bytes {
+            return Err(pyo3::exceptions::PyMemoryError::new_err(
+                "numeric buffers exceed max_memory, use analytics.batches()",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// BAM magic number (`BAM\1`).
 const BAM_MAGIC: &[u8; 4] = b"BAM\x01";
 
@@ -150,7 +173,7 @@ pub fn read_bam_header_tolerant<R: Read>(reader: &mut R) -> io::Result<noodles::
             name.pop();
         }
         let l_ref = read_i32_le(reader)?;
-        let len = NonZero::new(l_ref.max(1) as usize).unwrap();
+        let len = NonZero::new(l_ref.max(1) as usize).unwrap_or(NonZero::<usize>::MIN);
         bin_refs.insert(name.into(), Map::<ReferenceSequence>::new(len));
     }
 
@@ -258,7 +281,6 @@ impl BamQuery {
         start: usize,
         end: usize,
     ) -> io::Result<Self> {
-        use noodles::core::Position;
         if start > end {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -268,10 +290,9 @@ impl BamQuery {
         let chunks = if start == end {
             Vec::new()
         } else {
-            reader.index().query(
-                id,
-                (Position::new(start + 1).unwrap()..=Position::new(end).unwrap()).into(),
-            )?
+            reader
+                .index()
+                .query(id, (position(start + 1)?..=position(end)?).into())?
         };
         Ok(Self {
             reader: bam::io::Reader::from(reader.into_inner()),
@@ -370,17 +391,18 @@ mod tests {
     }
 
     #[test]
-    fn well_formed_header_preserves_metadata() {
+    fn well_formed_header_preserves_metadata() -> io::Result<()> {
         let txt = format!(
             "@HD\tVN:1.6\tSO:coordinate\n{}@RG\tID:s1\tSM:NA12878\n@PG\tID:bwa\tPN:bwa\n",
             sq_block()
         );
         let bytes = raw_bam_header(&txt, REFS);
-        let header = read_bam_header_tolerant(&mut &bytes[..]).unwrap();
+        let header = read_bam_header_tolerant(&mut &bytes[..])?;
         // The strict fast path must run for valid headers, keeping @RG/@PG.
         assert_eq!(header.read_groups().len(), 1);
         assert_eq!(header.programs().as_ref().len(), 1);
         assert!(header.header().is_some());
+        Ok(())
     }
 
     #[test]

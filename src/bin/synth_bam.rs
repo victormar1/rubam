@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used)]
 //! `rubam-synth-bam` — pure-Rust synthetic BAM generator for benchmarking.
 //!
 //! Produces a coordinate-sorted, indexed BAM with single-end reads uniformly
@@ -218,7 +220,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     bam_writer.write_header(&header)?;
 
     let plain_cigar: Cigar = [Op::new(Kind::Match, args.read_len)].into_iter().collect();
-    let mapq = MappingQuality::new(60).expect("60 is a valid MAPQ");
+    let mapq = MappingQuality::new(60).ok_or("invalid synthetic MAPQ")?;
     let qual_template = QualityScores::from(vec![30u8; args.read_len]);
 
     let mut record = RecordBuf::default();
@@ -227,8 +229,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for (idx, start) in starts.iter().enumerate() {
         let mut seq_bytes = vec![0u8; args.read_len];
-        for j in 0..args.read_len {
-            seq_bytes[j] = match rng.range(4) {
+        for base in &mut seq_bytes {
+            *base = match rng.range(4) {
                 0 => b'A',
                 1 => b'C',
                 2 => b'G',

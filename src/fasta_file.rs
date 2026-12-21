@@ -119,14 +119,14 @@ impl FastaFile {
 
     /// Tuple of reference names, in FAI order. Matches `pysam.FastaFile.references`.
     #[getter]
-    fn references<'py>(&self, py: Python<'py>) -> Bound<'py, PyTuple> {
-        PyTuple::new(py, &self.refs).unwrap()
+    fn references<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        PyTuple::new(py, &self.refs)
     }
 
     /// Tuple of reference lengths (as ints), in FAI order. Matches `pysam.FastaFile.lengths`.
     #[getter]
-    fn lengths<'py>(&self, py: Python<'py>) -> Bound<'py, PyTuple> {
-        PyTuple::new(py, &self.lengths).unwrap()
+    fn lengths<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        PyTuple::new(py, &self.lengths)
     }
 
     #[getter]

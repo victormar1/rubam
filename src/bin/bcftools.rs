@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used)]
 //! `rubam bcftools <subcommand>` shadow CLI.
 //!
 //! Mirrors a subset of the bcftools CLI for drop-in replacement. Each
@@ -122,12 +124,11 @@ fn sub_view(args: &[String]) -> i32 {
                 i += 2;
             }
             "-s" | "--samples" => {
-                let s = args.get(i + 1).cloned();
-                if s.is_none() {
+                let Some(s) = args.get(i + 1) else {
                     eprintln!("view: -s needs an argument");
                     return 2;
-                }
-                samples = Some(s.unwrap().split(',').map(String::from).collect());
+                };
+                samples = Some(s.split(',').map(String::from).collect());
                 i += 2;
             }
             "-o" | "--output" => {

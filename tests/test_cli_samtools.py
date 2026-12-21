@@ -170,3 +170,21 @@ def test_native_depth_bed_and_output(tmp_path):
     assert p.returncode == 0, p.stderr
     assert [int(r.split()[1]) for r in out.read_text().splitlines()] == list(range(1, 8))
     assert run("depth", "-r", "chr1:1-5", "-Q", "oops", source).returncode != 0
+
+
+def test_new_native_commands(tmp_path):
+    source = str(Path(__file__).parent / "fixtures" / "smoke.bam")
+    assert run("quickcheck", source).returncode == 0
+    assert run("quickcheck", str(tmp_path / "missing.bam")).returncode != 0
+    for cmd, prefix in [("fasta", ">"), ("fastq", "@")]:
+        result = run(cmd, source)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.startswith(prefix)
+    header = tmp_path / "header.sam"
+    header.write_bytes(b"@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:1000\n@RG\tID:x\n")
+    target = tmp_path / "out.bam"
+    result = run("reheader", "-o", str(target), str(header), source)
+    assert result.returncode == 0, result.stderr
+    assert run("quickcheck", str(target)).returncode == 0
+    assert run("split", "-f", str(tmp_path / "part-%#.bam"), str(target)).returncode != 0
+    assert not list(tmp_path.glob("part-*.bam"))

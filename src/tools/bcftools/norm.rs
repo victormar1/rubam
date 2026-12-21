@@ -440,7 +440,7 @@ fn left_align(
         if r.is_empty() || a.is_empty() {
             break;
         }
-        if *r.last().unwrap() != *a.last().unwrap() {
+        if r.last() != a.last() {
             break;
         }
         if p <= 1 {

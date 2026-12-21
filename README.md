@@ -6,7 +6,7 @@
 ![Python](https://img.shields.io/badge/python-3.8%20–%203.13-blue)
 ![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-informational)
 
-`rubam` is a Rust BAM/VCF analysis library with Python bindings and native wheels for Windows, Linux and macOS. BAM depth and selected count and coverage operations are tested against samtools or pysam under the conditions below. Some compatibility wrappers require external tools. See the [API compatibility matrix](docs/pysam_compatibility_matrix.md) for limitations. CRAM is experimental. Header reading works, but record decoding can fail on unsupported codecs.
+`rubam` is a Rust BAM/VCF analysis library with Python bindings and native wheels for Windows, Linux and macOS. BAM depth and selected count and coverage operations are tested against samtools or pysam under the conditions below. Some compatibility wrappers require external tools. See the [API compatibility matrix](docs/pysam_compatibility_matrix.md) for limitations. CRAM supports sequential reading and indexed count, depth and pileup. Codec coverage is experimental.
 
 > **Before sharing variant data**
 >
@@ -23,7 +23,7 @@
 | Native Windows wheel | ❌ | ❌ | ❌ | ✅ |
 | Multi-threaded depth | ❌ (GIL) | ⚠ partial | ❌ | ✅ |
 | Python API | ✅ | ❌ | ❌ | ✅ |
-| CRAM support | ✅ | ✅ | ✅ | ⚠ (skeleton v0.3.1; full decode v0.4) |
+| CRAM support | ✅ | ✅ | ✅ | ⚠ Read and coverage in 0.4 alpha |
 | Pure-Rust (no C dep) | ❌ | n/a | ❌ | ✅ |
 | `pip install` "just works" on Windows | ❌ | n/a | ❌ | ✅ |
 
@@ -189,16 +189,31 @@ rubam depth sample.bam chr1 1000000 1001000 -n 12 -Q 20 -q 20 > depth.tsv
 - `get_depths_numpy(...)` — zero-copy `np.uint64` / `np.uint32` return path
   (~4.5× lower peak RSS than the list path; needs `pip install rubam[numpy]`).
 
-### 0.4 alpha
+### 0.4 alpha 2
 
-See the [tested scope and migration notes](docs/alpha.md). Indexed CRAM
-decoding with a matching indexed FASTA is experimental. BAM fetch, Tabix
-queries and sequential BCF reads stream records. CRAM and variant region
-queries still buffer results, so use bounded windows.
+See [tested behavior and limits](docs/alpha.md) and [native commands](docs/samtools_compatibility.md).
+Install the optional analytics dependencies with `pip install ".[analytics]"`
+from a checkout with the Rust toolchain installed.
 
-### Roadmap
-- `to_pandas()` zero-copy helper; Parquet output.
-- `rubam.compat.pysam` drop-in shim (v0.5).
+```python
+import rubam
+
+# One-based, inclusive. Use kind="depth" to omit the five base columns.
+rubam.analytics.export("in.bam", "chr1", 1, 100000, "coverage.parquet",
+                       kind="pileup", max_memory=4 * 1024 * 1024)
+
+with rubam.VariantFile("in.vcf.gz", threads=4) as variants:
+    for variant in variants:
+        print(variant.contig, variant.pos)
+```
+
+- Typed depth and pileup columns for NumPy, pandas, Arrow and Polars.
+  Export Arrow IPC or Parquet in batches without Python integer lists.
+- Parallel VCF/BCF decoding preserves file order and sample selection.
+- Indexed CRAM depth, counts and pileup, plus sequential CRAM iteration.
+  Supply the matching indexed FASTA for externally referenced files.
+- Native `fastq`, `fasta`, `reheader`, `split` and `quickcheck` join `faidx`.
+  CRAM writing and the full `rubam.compat.pysam` layer remain future work.
 
 ### What's new in 0.2
 

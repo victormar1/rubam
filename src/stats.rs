@@ -50,7 +50,9 @@ const FLAG_SUPPLEMENTARY: u16 = 0x800;
     min_mapq = 0,
     flag_required = 0,
     flag_filtered = 0x704,
+    *, reference_filename=None,
 ))]
+#[allow(clippy::too_many_arguments)]
 pub fn count_reads(
     bam_path: &str,
     chromosome: &str,
@@ -59,6 +61,7 @@ pub fn count_reads(
     min_mapq: u8,
     flag_required: u16,
     flag_filtered: u16,
+    reference_filename: Option<&str>,
 ) -> PyResult<u64> {
     if start == 0 || end < start {
         return Err(PyValueError::new_err(format!(
@@ -66,6 +69,27 @@ pub fn count_reads(
         )));
     }
 
+    if crate::cram::is_cram(bam_path) {
+        let mut n = 0;
+        crate::cram::visit(
+            bam_path,
+            reference_filename,
+            chromosome,
+            start,
+            end,
+            |_, r| {
+                let flags = r.flags().bits();
+                if flags & flag_required == flag_required
+                    && flags & flag_filtered == 0
+                    && r.mapping_quality().map_or(0, |v| v.get()) >= min_mapq
+                {
+                    n += 1;
+                }
+                Ok(())
+            },
+        )?;
+        return Ok(n);
+    }
     let mut reader = open_indexed(bam_path)?;
     let header = read_header_indexed(&mut reader)?;
     validate_chrom(&header, chromosome)?;

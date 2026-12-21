@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used)]
 //! rubam — Rust BAM library with two public surfaces.
 //!
 //!   - [`api`] — pure-Rust types ([`api::AlignmentFile`], [`api::AlignedSegment`],
@@ -28,6 +30,7 @@ pub mod api;
 #[cfg(feature = "python")]
 pub mod bgzf_file;
 pub mod common;
+pub mod cram;
 pub mod depth;
 #[cfg(feature = "python")]
 pub mod fasta_file;
@@ -54,8 +57,14 @@ fn _rubam(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(depth::get_depths_numpy, m)?)?;
     m.add_function(wrap_pyfunction!(depth::get_depths_regions, m)?)?;
     m.add_function(wrap_pyfunction!(pileup::pileup_bases, m)?)?;
+    m.add_function(wrap_pyfunction!(pileup::pileup_bases_numpy, m)?)?;
     m.add_function(wrap_pyfunction!(stats::count_reads, m)?)?;
     m.add_function(wrap_pyfunction!(stats::flag_stats, m)?)?;
+    m.add_function(wrap_pyfunction!(tools::transforms::fastq, m)?)?;
+    m.add_function(wrap_pyfunction!(tools::transforms::fasta, m)?)?;
+    m.add_function(wrap_pyfunction!(tools::transforms::split, m)?)?;
+    m.add_function(wrap_pyfunction!(tools::transforms::reheader, m)?)?;
+    m.add_function(wrap_pyfunction!(tools::transforms::quickcheck, m)?)?;
     m.add_function(wrap_pyfunction!(tools::sort::sort, m)?)?;
     m.add_function(wrap_pyfunction!(tools::index::index, m)?)?;
     m.add_function(wrap_pyfunction!(tools::view::view, m)?)?;

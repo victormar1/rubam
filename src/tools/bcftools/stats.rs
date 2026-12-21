@@ -109,7 +109,7 @@ where
         return (0, 0, 0, 1);
     }
 
-    let vals: Vec<usize> = indices.into_iter().map(|i| i.unwrap()).collect();
+    let vals: Vec<usize> = indices.into_iter().flatten().collect();
 
     // All zero → hom_ref
     if vals.iter().all(|&v| v == 0) {

@@ -1,6 +1,6 @@
 # rubam ↔ pysam compatibility matrix
 
-**0.4.0 alpha 1** · See [verified behavior and limits](alpha.md).
+**0.4.0 alpha 2** · See [verified behavior and limits](alpha.md).
 The matrix describes the subset tested by this repository. Historical rows
 outside that subset are retained for context. Check the exact options before
 substituting rubam for another reader.
@@ -24,14 +24,14 @@ Status legend:
 | `AlignmentFile(path, "wb", header=Header)` | **full (BAM)** | yes | Same as `template=` form, but the header is supplied explicitly |
 | `AlignmentFile.write(segment)` | **full (BAM)** | yes | Validated by `tests/test_bam_write_path.py` (samtools-cross-validated record count) + `tests/test_bam_write_field_level.py` (field-level roundtrip on every record) + `tests/test_aligned_segment_setters.py` (synthetic + mutated records) + `tests/test_bam_write_builder.py` (full mutation/builder + `to_dict`/`from_dict` roundtrip, samtools-cross-validated). CRAM write remains roadmap |
 | `AlignmentFile.close()` | **full** | yes | Writes the BGZF EOF block on writers (so `samtools view` accepts the output as well-formed) |
-| `AlignmentFile(path, "rb", reference_filename=...)` | experimental | yes | indexed CRAM queries with a matching FASTA and CRAI, no CRAM write or linear iteration |
-| `fetch(contig=None, start=0, end=None, *, until_eof=False)` | **full** (BAM), **experimental** (CRAM) | yes | `(contig, start, end)` indexed query OR `until_eof=True` for full-BAM streaming; CRAM only on indexed query path |
-| `__iter__()` | **full** (BAM) | yes | streaming reader; CRAM raises `PyIOError` (use `fetch()`) |
+| `AlignmentFile(path, "rb", reference_filename=...)` | experimental | yes | CRAM iteration without CRAI, indexed queries with CRAI, matching external FASTA where required |
+| `fetch(contig=None, start=0, end=None, *, until_eof=False)` | **full** (BAM), **experimental** (CRAM) | yes | `(contig, start, end)` indexed query OR `until_eof=True` for sequential BAM or CRAM iteration |
+| `__iter__()` | **full** (BAM), **experimental** (CRAM) | yes | streaming reader for BAM or CRAM |
 | `pileup(contig, start, end)` | **partial** | yes | returns rubam's samtools-depth-conformant counts; differs from `pysam.pileup().nsegments` on indel-rich data (see Sup. S4) |
 | `count_coverage(contig, start, end)` | **full** | yes | matches `pysam.count_coverage` on the tested datasets |
-| `count(contig, start=None, end=None, ...)` | **full** (BAM), **none** (CRAM) | yes | when `start`/`end` are omitted, defaults to the whole contig (1..reference_length). Default `read_callback='nofilter'` matches pysam; `read_callback='all'` / `min_mapq` / `flag_required` / `flag_filtered` knobs supported |
+| `count(contig, start=None, end=None, ...)` | **full** (BAM), **experimental** (CRAM) | yes | when `start`/`end` are omitted, defaults to the whole contig (1..reference_length). Default `read_callback='nofilter'` matches pysam; `read_callback='all'` / `min_mapq` / `flag_required` / `flag_filtered` knobs supported |
 | `get_reference_length(contig)` | **full** | yes | raises `KeyError` on unknown contig (matches pysam) |
-| `head(n)` | **full** (BAM), **none** (CRAM) | yes | streaming read of first N records |
+| `head(n)` | **full** (BAM), **experimental** (CRAM) | yes | streaming read of first N records |
 | `head_index` | **none** | n/a | roadmap |
 | `references` (getter) | **full** | yes | tuple of contig names |
 | `lengths` (getter) | **full** | yes | tuple of contig lengths |

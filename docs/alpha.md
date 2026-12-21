@@ -1,7 +1,7 @@
-# rubam 0.4 alpha 1
+# rubam 0.4 alpha 2
 
 This development build is intended for validation. Python package metadata
-uses `0.4.0a1` and Rust uses the equivalent `0.4.0-alpha.1`. The extension
+uses `0.4.0a2` and Rust uses the equivalent `0.4.0-alpha.2`. The extension
 provides `rubam.__version__`. Use a separate environment for each build.
 
 ## Coordinates and file lifetime
@@ -59,6 +59,66 @@ gene label. Overlaps count once per gene. Coverage uses MAPQ 0, BQ 13,
 the default read mask and both mates. Low intervals are below the smallest
 threshold, in BED coordinates. Empty intervals have null summary statistics.
 
+## Analytics and memory budgets
+
+Use the `numpy` extra for arrays, `analytics` for pandas and PyArrow, or
+`polars` for the Polars adapter. These packages are optional. The legacy
+list-returning functions remain available at the top level.
+
+```python
+from rubam import analytics
+
+batch = analytics.pileup_bases("in.bam", "chr1", 101, 200)
+columns = batch.to_numpy()
+frame = batch.to_pandas()
+table = batch.to_arrow()
+batch.to_parquet("one.parquet")
+batch.to_ipc("one.arrow")
+
+for chunk in analytics.batches("in.bam", "chr1", 1, 100000, step=3,
+                               max_memory=1024 * 1024):
+    print(chunk.to_numpy()["depth"].mean())
+
+analytics.export("in.bam", "chr1", 1, 100000, "depth.arrow",
+                 kind="depth", max_memory=1024 * 1024)
+```
+
+The position column uses uint64 and counts use uint32. A zero is an observed
+absence of qualifying bases. Failed reads raise an error. Each result covers
+one contig. Arrow schema metadata and pandas attributes carry the contig and
+one-based coordinate convention. Keep the contig name separately when using
+NumPy or Polars. NumPy, pandas and Arrow initially share numeric buffers.
+Treat them as read-only when sharing. Later edits may trigger a copy.
+`to_polars()` uses Arrow. File exports replace their destination only after
+the writer closes. Each batch is one Arrow table or Parquet row group for
+normal chunk sizes.
+
+`max_memory` is a byte budget for the numeric result and chunk assembly
+per batch. Depth reserves 16 bytes per row and pileup 56. This excludes
+reference sequences, indexes, reader and compression state, Python lists
+and previously retained batches. It does not bound process RSS.
+Single-result calls reject an oversized result with `MemoryError`.
+Use `analytics.batches`, `analytics.export` or `rubam.depth_chunks` for
+long intervals. `step` keeps the same sampling origin across all chunks.
+
+`analytics.pileup_at_positions` returns the requested one-based sites in
+order. `coverage_summary` returns one row per BED interval. `callable_regions`
+returns zero-based half-open intervals with both depth bounds inclusive.
+It scans the reference dictionary and merges runs across batch boundaries.
+
+## Multi-threaded variants
+
+`VariantFile(path, threads=4)` enables parallel sequential decoding.
+The default is one worker. Valid counts are 1 through 64. With a usable
+TBI or CSI, work is partitioned at physical contig boundaries and emitted
+in file order, including repeated positions. Without multiple boundaries,
+typed fields are decoded in ordered batches of up to 64 records. A missing
+or unreadable index does not prevent sequential decoding. Region queries
+still require a valid index. Rebuild stale indexes before use.
+The stream tracks the last delivered offset for `tell`. Seeking, resetting
+or closing cancels read-ahead. Indexed fetch uses a separate reader.
+Throughput depends on contig balance, storage and record complexity.
+
 ## Native tools and limits
 
 - Install the standalone Windows, Linux or macOS executables from the source
@@ -66,7 +126,7 @@ threshold, in BED coordinates. Empty intervals have null summary statistics.
   The Python wheel includes the Python CLI. The generic `samtools` and
   `bcftools` command shims still require a matching external executable.
 - `rubam-samtools depth -a -b targets.bed -q 13 -Q 0 -o out.tsv in.bam`
-  accepts a BED union or `-r chr1:1-100`, one indexed BAM, `-@` workers
+  accepts a BED union or `-r chr1:1-100`, one indexed BAM or CRAM, `-@` BAM workers
   and `-d` cap. Defaults are 4 workers and cap 8000. Without `-a` only
   positive depths are emitted. This subset does not collapse overlapping mates.
 - `rubam.tools.sort` uses stable temporary runs. `memory_limit` budgets
@@ -76,9 +136,14 @@ threshold, in BED coordinates. Empty intervals have null summary statistics.
   The merge command requires sorted inputs and compatible dictionaries and
   metadata. Rebuild indexes after replacing data.
 - `AlignmentFile.fetch` streams BAM via BAI or CSI. The Rust API also exposes
-  `fetch_with_index`. CRAM reads require a CRAI and, for externally referenced
-  data, the matching indexed FASTA. CRAM writing and linear traversal remain
-  unsupported. Keep indexed CRAM and variant windows small. They are buffered.
+  `fetch_with_index`. Sequential CRAM reads use one container at a time.
+  Iteration, `head`, `reset` and `fetch(until_eof=True)` work without CRAI.
+  Indexed CRAM queries, count, count_coverage, pileup and depth require CRAI.
+  Provide `reference_filename` for externally referenced CRAM. Free depth,
+  pileup and count functions also accept that keyword. CRAM decoding uses a
+  single reader per query. CRAM writing and virtual-offset seek/tell remain
+  unsupported. Keep indexed CRAM and variant fetch windows small. They buffer
+  returned records. Count and coverage consume records as they are decoded.
 - `FastxFile` detects gzip and BGZF by content. FASTQ sequences and
   qualities may wrap onto multiple lines. Short or extra qualities raise
   an error. Memory use scales with the largest record.
@@ -99,6 +164,11 @@ threshold, in BED coordinates. Empty intervals have null summary statistics.
 
 Run `cargo test --locked --no-default-features`, build the standalone binaries,
 then `maturin develop --release --locked` and `python -m pytest -q`.
+For distribution, run `python .github/clean_wheel.py dist` on the unsigned
+wheels before signing. It removes local Cargo URIs from CycloneDX metadata
+and refreshes the wheel manifest. Also remap local source paths at compile
+time and inspect the output archives before distributing them.
+
 The optional comparison tests use pysam. Set `RUBAM_TEST_CRAM` and
 `RUBAM_TEST_REF` locally to run indexed CRAM tests. Never commit real samples,
 their paths, test logs or local validation databases.

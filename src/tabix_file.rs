@@ -2,7 +2,6 @@
 use crate::common::Chunks;
 use noodles::{
     bgzf,
-    core::Position,
     csi::{
         self,
         binning_index::index::header::{format::CoordinateSystem, Format},
@@ -20,6 +19,7 @@ use std::{fs::File, io::BufRead, path::PathBuf};
 pub struct TabixFile {
     path: PathBuf,
     index: vcf::Index,
+    header: csi::binning_index::index::Header,
 }
 
 #[pymethods]
@@ -39,19 +39,21 @@ impl TabixFile {
                 "SAM Tabix indexes are unsupported",
             ));
         }
-        Ok(Self { path, index })
+        Ok(Self {
+            path,
+            header: h.clone(),
+            index,
+        })
     }
     fn contigs(&self) -> Vec<String> {
-        self.index
-            .header()
-            .unwrap()
+        self.header
             .reference_sequence_names()
             .iter()
             .map(|n| n.to_string())
             .collect()
     }
     fn query(&self, name: &str, start: usize, end: usize) -> PyResult<TabixFileIter> {
-        let h = self.index.header().unwrap();
+        let h = &self.header;
         let id = h
             .reference_sequence_names()
             .get_index_of(name.as_bytes())
@@ -63,7 +65,7 @@ impl TabixFile {
         let chunks = match crate::common::interval(start, end, Some(limit))? {
             Some((lo, hi)) => self.index.query(
                 id,
-                (Position::new(lo).unwrap()..=Position::new(hi).unwrap()).into(),
+                (crate::common::position(lo)?..=crate::common::position(hi)?).into(),
             )?,
             None => Vec::new(),
         };

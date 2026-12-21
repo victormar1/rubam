@@ -36,6 +36,7 @@ def _opt_import(name: str):
         return None
 
 get_depths_numpy = _opt_import("get_depths_numpy")
+pileup_bases_numpy = _opt_import("pileup_bases_numpy")
 FastaFile        = _opt_import("FastaFile")          # v0.3.3
 FastxFile        = _opt_import("FastxFile")          # v0.3.6 — FASTA/FASTQ streaming
 FastxRecord      = _opt_import("FastxRecord")        # v0.3.6
@@ -160,7 +161,7 @@ def view(bam_path, region=None, *, min_mapq=0, flag_required=0, flag_filtered=0,
 
 
 def depth(bam_path, region=None, *, chromosome=None, start=None, end=None,
-          min_mapq=0, min_bq=13, max_depth=8000, num_threads=4):
+          min_mapq=0, min_bq=13, max_depth=8000, num_threads=4, reference_filename=None):
     """pysam.depth-compatible — return TSV `contig\\tpos\\tdepth` output as a
     multi-line string. Accepts either a samtools-style `region="chr:start-end"`
     (1-based inclusive) or explicit `chromosome`, `start`, `end`."""
@@ -180,14 +181,15 @@ def depth(bam_path, region=None, *, chromosome=None, start=None, end=None,
                 s = int(rng.replace(",", ""))
                 e = s
         else:
-            chrom, s, e = region, 1, 1
+            with AlignmentFile(bam, reference_filename=reference_filename) as source:
+                chrom, s, e = region, 1, source.get_reference_length(region)
         chromosome, start, end = chrom, s, e
     if chromosome is None or start is None or end is None:
         raise ValueError("rubam.depth: must supply region=... or chromosome/start/end")
     positions, depths = get_depths(
         bam, chromosome, start, end,
         step=1, min_mapq=min_mapq, min_bq=min_bq,
-        max_depth=max_depth, num_threads=num_threads,
+        max_depth=max_depth, num_threads=num_threads, reference_filename=reference_filename,
     )
     return "\n".join(f"{chromosome}\t{p}\t{d}" for p, d in zip(positions, depths))
 
@@ -206,83 +208,27 @@ def depth_chunks(
     max_depth: int = 8000,
     num_threads: int = 4,
     memory_mode=None,
+    max_memory=None,
+    reference_filename=None,
 ):
-    """Iterate over the requested region in fixed-size chunks, yielding
-    ``(positions, depths)`` numpy arrays of at most ``chunk_size`` elements
-    each.
+    """Yield (position, depth) NumPy arrays for one inclusive interval.
 
-    The numpy arrays returned by `get_depths_numpy` carry the whole region in
-    memory at once (~1 GB peak RSS on chr20 64 Mb). For callers that work in a
-    streaming fashion — writing a bedgraph line by line, computing per-bin
-    summaries, feeding a downstream sink — this iterator keeps the peak RSS
-    bounded to roughly ``chunk_size * 12 bytes`` (≈12 MB at the default
-    ``chunk_size=1_000_000``), regardless of how big the requested region is.
-
-    Closes the v5 reviewer ask for a "rubam.depth_chunks(..., chunk_size=...,
-    return_type='numpy')" entry point.
-
-    Parameters
-    ----------
-    bam_path : str | os.PathLike
-        Path to the indexed BAM (`.bam.bai` or `.bam.csi` must exist).
-    chromosome, start, end : str, int, int
-        1-based, inclusive region.
-    chunk_size : int
-        Maximum number of positions per yielded chunk. Default 1,000,000.
-    step, min_mapq, min_bq, max_depth, num_threads, memory_mode :
-        Forwarded verbatim to ``get_depths_numpy`` for each chunk.
-
-    Yields
-    ------
-    (positions, depths) : (np.ndarray[uint64], np.ndarray[uint32])
-        Each pair covers at most ``chunk_size`` positions in 1-based coordinates.
-        The arrays are contiguous and disjoint across iterations.
-
-    Examples
-    --------
-    >>> for pos, dep in rubam.depth_chunks("x.bam", "chr1", 1, 248_956_422,
-    ...                                    chunk_size=1_000_000):
-    ...     out.write(f"{pos[0]}\\t{pos[-1]}\\t{dep.mean():.1f}\\n")
-
-    Notes
-    -----
-    The implementation is a thin Python loop over ``get_depths_numpy``; each
-    chunk reopens the BAM index (cheap, ~ms). For maximum throughput on
-    multi-core machines, prefer the single-shot ``get_depths_numpy`` if the
-    full region fits in RAM.
+    chunk_size bounds the span in bases. Every sample lies on the grid
+    start + i * step, including across chunk boundaries. max_memory limits
+    numeric buffers per batch in bytes (16 per row, excluding readers,
+    references, and objects retained by the caller). For CRAM supply
+    reference_filename when the reference is external.
     """
-    if get_depths_numpy is None:
-        raise RuntimeError(
-            "rubam.depth_chunks requires get_depths_numpy from the v0.3.2+ "
-            "compiled extension; this rubam build is older."
-        )
-    if start < 1 or end < start:
-        raise ValueError(f"invalid region: start={start}, end={end} (need 1 <= start <= end)")
-    if chunk_size < 1:
-        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+    for batch in analytics.batches(
+        bam_path, chromosome, start, end, chunk_size=chunk_size, step=step,
+        min_mapq=min_mapq, min_bq=min_bq, max_depth=max_depth,
+        num_threads=num_threads, memory_mode=memory_mode,
+        max_memory=max_memory, reference_filename=reference_filename,
+    ):
+        data = batch.to_numpy()
+        yield data["position"], data["depth"]
+        del data, batch
 
-    # pyo3 get_depths_numpy still expects a str path until that binding is
-    # migrated to PathBuf too (AlignmentFile already accepts pathlib.Path).
-    import os
-    bam_path = os.fspath(bam_path)
-
-    cur = start
-    while cur <= end:
-        sub_end = min(cur + chunk_size - 1, end)
-        positions, depths = get_depths_numpy(
-            bam_path,
-            chromosome,
-            cur,
-            sub_end,
-            step=step,
-            min_mapq=min_mapq,
-            min_bq=min_bq,
-            max_depth=max_depth,
-            num_threads=num_threads,
-            memory_mode=memory_mode,
-        )
-        yield positions, depths
-        cur = sub_end + 1
 
 from rubam import tools  # noqa: F401  re-export the namespace
 
@@ -946,8 +892,11 @@ version = _VersionShim()
 
 
 from .reports import panel_coverage, verify_export
+from . import analytics
 
 __all__ = [
+    "analytics",
+    "pileup_bases_numpy",
     "panel_coverage",
     "verify_export",
     "AlignedSegment",

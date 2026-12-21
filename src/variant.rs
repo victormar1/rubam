@@ -4,8 +4,10 @@
 //! `noodles-vcf` and (later) `noodles-bcf`, with a streaming iterator and an
 //! indexed query path. Phase A of `paper/PLAN_v0.3.md`.
 
+mod parallel;
 use std::cell::{Cell, RefCell};
 use std::io::{BufReader, Seek, SeekFrom, Write};
+use std::sync::Arc;
 use std::{fs::File, rc::Rc};
 
 use crate::tools::bcftools::view::Projection;
@@ -47,6 +49,7 @@ pub struct VariantFile {
     closed: Cell<bool>,
     projection: Option<Projection>,
     started: Cell<bool>,
+    threads: usize,
 }
 
 impl VariantFile {
@@ -64,25 +67,31 @@ impl VariantFile {
 #[pymethods]
 impl VariantFile {
     #[new]
-    #[pyo3(signature = (path, mode = "r", header = None, *, drop_samples=false))]
+    #[pyo3(signature = (path, mode = "r", header = None, *, drop_samples=false, threads=1))]
     fn new(
         path: &str,
         mode: &str,
         header: Option<&VariantHeader>,
         drop_samples: bool,
+        threads: usize,
     ) -> PyResult<Self> {
-        if drop_samples {
-            if mode != "r" {
-                return Err(PyValueError::new_err(
-                    "select samples on the reader before opening an output",
-                ));
-            }
-            let mut reader = Self::open_read(path)?;
-            reader.drop_samples()?;
-            return Ok(reader);
+        if !(1..=64).contains(&threads) {
+            return Err(PyValueError::new_err("threads must be between 1 and 64"));
+        }
+        if mode != "r" && (threads != 1 || drop_samples) {
+            return Err(PyValueError::new_err(
+                "sample selection and parallel decoding require read mode",
+            ));
         }
         match mode {
-            "r" => Self::open_read(path),
+            "r" => {
+                let mut reader = Self::open_read(path)?;
+                reader.threads = threads;
+                if drop_samples {
+                    reader.drop_samples()?;
+                }
+                Ok(reader)
+            }
             "w" => Self::open_write_plain(path, header),
             "wz" => Self::open_write_bgzf(path, header),
             "wb" => Self::open_write_bcf(path, header),
@@ -109,6 +118,11 @@ impl VariantFile {
     fn close(&self) -> PyResult<()> {
         self.closed.set(true);
         match self.inner.borrow_mut().take() {
+            Some(VariantIo::Reader(r)) => {
+                let mut stream = r.borrow_mut();
+                stream.closed = true;
+                stream.parallel = None;
+            }
             Some(VariantIo::WriterPlain(mut w)) => w.get_mut().flush()?,
             Some(VariantIo::WriterBgzf(w)) => w.into_inner().finish()?.flush()?,
             Some(VariantIo::WriterBcf(w)) => w.into_inner().finish()?.flush()?,
@@ -138,11 +152,19 @@ impl VariantFile {
         if let Some(p) = &slf.projection {
             p.check(&source)?;
         }
+        if slf.threads > 1 && inner.borrow().parallel.is_none() {
+            let mut stream = inner.borrow_mut();
+            stream.parallel = Some(parallel::Parallel::new(
+                &slf.path,
+                &mut stream,
+                slf.threads,
+            )?);
+        }
         slf.started.set(true);
         Ok(VariantFileIter {
             source,
             inner,
-            header: slf.header()?.inner,
+            header: Arc::new(slf.header()?.inner),
             projection: slf.projection.clone(),
         })
     }
@@ -214,7 +236,7 @@ impl VariantFile {
         start: usize,
         end: usize,
     ) -> PyResult<VariantFileFetchIter> {
-        use noodles::core::{Position, Region};
+        use noodles::core::Region;
 
         self.started.set(true);
         let header = self.header()?.inner;
@@ -242,7 +264,7 @@ impl VariantFile {
         if let Some((a, b)) = crate::common::interval(start, end, length)? {
             let region = Region::new(
                 contig.as_bytes().to_vec(),
-                Position::new(a).unwrap()..=Position::new(b).unwrap(),
+                crate::common::position(a)?..=crate::common::position(b)?,
             );
             macro_rules! collect_records {
                 ($fmt:ident, $reader:expr) => {{
@@ -286,7 +308,7 @@ impl VariantFile {
         }
         Ok(VariantFileFetchIter {
             records: RefCell::new(records.into_iter()),
-            header,
+            header: Arc::new(header),
         })
     }
 }
@@ -301,24 +323,11 @@ impl VariantFile {
         }
     }
     fn open_read(path: &str) -> PyResult<Self> {
-        let file = File::open(path)?;
-        let mut reader = if path.to_ascii_lowercase().ends_with(".bcf") {
-            Source::Bcf(bcf::io::Reader::new(file))
-        } else if [".gz", ".bgz", ".bgzf"]
-            .iter()
-            .any(|suffix| path.to_ascii_lowercase().ends_with(suffix))
-        {
-            Source::Bgzf(vcf::io::Reader::new(bgzf::io::Reader::new(file)))
-        } else {
-            Source::Plain(vcf::io::Reader::new(BufReader::new(file)))
-        };
-        let header = match &mut reader {
-            Source::Bcf(r) => r.read_header()?,
-            Source::Bgzf(r) => r.read_header()?,
-            Source::Plain(r) => r.read_header()?,
-        };
+        let (mut reader, header) = Source::open(path)?;
         let start = reader.tell()?;
         let stream = VariantStream {
+            closed: false,
+            parallel: None,
             source: if matches!(&reader, Source::Bcf(_)) {
                 header.clone()
             } else {
@@ -335,6 +344,7 @@ impl VariantFile {
             closed: Cell::new(false),
             projection: None,
             started: Cell::new(false),
+            threads: 1,
         })
     }
 
@@ -360,6 +370,7 @@ impl VariantFile {
             closed: Cell::new(false),
             projection: None,
             started: Cell::new(false),
+            threads: 1,
         })
     }
 
@@ -380,6 +391,7 @@ impl VariantFile {
             closed: Cell::new(false),
             projection: None,
             started: Cell::new(false),
+            threads: 1,
         })
     }
 
@@ -399,6 +411,7 @@ impl VariantFile {
             closed: Cell::new(false),
             projection: None,
             started: Cell::new(false),
+            threads: 1,
         })
     }
 }
@@ -546,6 +559,7 @@ impl VariantFile {
     fn reset(&self) -> PyResult<()> {
         let stream = self.stream()?;
         let start = stream.borrow().start;
+        stream.borrow_mut().parallel = None;
         stream.borrow_mut().reader.seek(start)?;
         Ok(())
     }
@@ -559,11 +573,43 @@ enum Source {
     Bcf(bcf::io::Reader<bgzf::io::Reader<File>>),
 }
 struct VariantStream {
+    closed: bool,
     reader: Source,
+    parallel: Option<parallel::Parallel>,
     source: vcf::Header,
     start: u64,
 }
 impl Source {
+    fn open(path: &str) -> std::io::Result<(Self, vcf::Header)> {
+        let file = File::open(path)?;
+        let mut reader = if path.to_ascii_lowercase().ends_with(".bcf") {
+            Source::Bcf(bcf::io::Reader::new(file))
+        } else if [".gz", ".bgz", ".bgzf"]
+            .iter()
+            .any(|suffix| path.to_ascii_lowercase().ends_with(suffix))
+        {
+            Source::Bgzf(vcf::io::Reader::new(bgzf::io::Reader::new(file)))
+        } else {
+            Source::Plain(vcf::io::Reader::new(BufReader::new(file)))
+        };
+        let header = match &mut reader {
+            Source::Bcf(r) => r.read_header()?,
+            Source::Bgzf(r) => r.read_header()?,
+            Source::Plain(r) => r.read_header()?,
+        };
+        Ok((reader, header))
+    }
+    fn read(
+        &mut self,
+        source: &vcf::Header,
+        record: &mut vcf::variant::RecordBuf,
+    ) -> std::io::Result<usize> {
+        match self {
+            Source::Plain(r) => r.read_record_buf(source, record),
+            Source::Bgzf(r) => r.read_record_buf(source, record),
+            Source::Bcf(r) => r.read_record_buf(source, record),
+        }
+    }
     fn tell(&mut self) -> std::io::Result<u64> {
         Ok(match self {
             Source::Plain(r) => r.get_mut().stream_position()?,
@@ -586,7 +632,7 @@ pub struct VariantFileIter {
     source: vcf::Header,
     projection: Option<Projection>,
     inner: Stream,
-    header: vcf::Header,
+    header: Arc<vcf::Header>,
 }
 
 #[pymethods]
@@ -596,19 +642,30 @@ impl VariantFileIter {
     }
 
     fn __next__(&self) -> PyResult<Option<VariantRecord>> {
-        let mut record = vcf::variant::RecordBuf::default();
-        let n = match &mut self.inner.borrow_mut().reader {
-            Source::Plain(r) => r.read_record_buf(&self.source, &mut record)?,
-            Source::Bgzf(r) => r.read_record_buf(&self.source, &mut record)?,
-            Source::Bcf(r) => r.read_record_buf(&self.source, &mut record)?,
-        };
-        if n == 0 {
-            return Ok(None);
+        let mut state = self.inner.borrow_mut();
+        if state.closed {
+            return Err(PyValueError::new_err("file is closed"));
         }
+        let VariantStream {
+            reader, parallel, ..
+        } = &mut *state;
+        let mut record = if let Some(parallel) = parallel {
+            let Some(r) = parallel.next(reader, &self.source)? else {
+                return Ok(None);
+            };
+            r
+        } else {
+            let mut r = vcf::variant::RecordBuf::default();
+            if reader.read(&self.source, &mut r)? == 0 {
+                return Ok(None);
+            }
+            r
+        };
         if let Some(p) = &self.projection {
             p.apply(&mut record)?;
         }
         Ok(Some(VariantRecord {
+            recycle: parallel.as_ref().and_then(parallel::Parallel::recycler),
             inner: record,
             header: self.header.clone(),
         }))
@@ -622,7 +679,7 @@ impl VariantFileIter {
 #[pyclass(unsendable)]
 pub struct VariantFileFetchIter {
     records: RefCell<std::vec::IntoIter<vcf::variant::RecordBuf>>,
-    header: vcf::Header,
+    header: Arc<vcf::Header>,
 }
 
 #[pymethods]
@@ -633,6 +690,7 @@ impl VariantFileFetchIter {
 
     fn __next__(&self) -> Option<VariantRecord> {
         self.records.borrow_mut().next().map(|rec| VariantRecord {
+            recycle: None,
             inner: rec,
             header: self.header.clone(),
         })
@@ -642,8 +700,18 @@ impl VariantFileFetchIter {
 /// Python-side handle to a VCF/BCF record (a single variant line).
 #[pyclass]
 pub struct VariantRecord {
+    recycle: Option<parallel::Recycle>,
     pub(crate) inner: vcf::variant::RecordBuf,
-    pub(crate) header: vcf::Header,
+    pub(crate) header: Arc<vcf::Header>,
+}
+
+impl Drop for VariantRecord {
+    fn drop(&mut self) {
+        if let Some(recycle) = self.recycle.take() {
+            // The producer may be blocked on read-ahead or already closed.
+            let _ = recycle.try_send(std::mem::take(&mut self.inner));
+        }
+    }
 }
 
 #[pymethods]
@@ -702,8 +770,9 @@ impl VariantRecord {
         }
 
         Ok(Self {
+            recycle: None,
             inner: builder.build(),
-            header: header.inner.clone(),
+            header: Arc::new(header.inner.clone()),
         })
     }
 
@@ -997,7 +1066,7 @@ impl VariantRecord {
 #[pyclass(unsendable)]
 pub struct VariantSamples {
     record: vcf::variant::RecordBuf,
-    header: vcf::Header,
+    header: Arc<vcf::Header>,
 }
 
 #[pymethods]
@@ -1055,7 +1124,7 @@ impl VariantSamplesIter {
 #[pyclass(unsendable)]
 pub struct VariantSample {
     record: vcf::variant::RecordBuf,
-    header: vcf::Header,
+    header: Arc<vcf::Header>,
     name: String,
 }
 
@@ -1739,6 +1808,7 @@ impl VariantRecord {
     /// pysam `copy()` — deep-copy the record. Backed by `RecordBuf::clone`.
     fn copy(&self) -> VariantRecord {
         VariantRecord {
+            recycle: None,
             inner: self.inner.clone(),
             header: self.header.clone(),
         }
@@ -1756,8 +1826,9 @@ impl VariantRecord {
             return Err(PyValueError::new_err("translation would relabel samples"));
         }
         Ok(VariantRecord {
+            recycle: None,
             inner: self.inner.clone(),
-            header: other_header.inner.clone(),
+            header: Arc::new(other_header.inner.clone()),
         })
     }
     /// pysam `format` — list of FORMAT keys present in this record.
@@ -1772,7 +1843,7 @@ impl VariantRecord {
     #[pyo3(name = "header")]
     fn header_alias(&self) -> VariantHeader {
         VariantHeader {
-            inner: self.header.clone(),
+            inner: self.header.as_ref().clone(),
         }
     }
 }
@@ -1825,8 +1896,9 @@ impl VariantFile {
             *rec.quality_score_mut() = Some(q);
         }
         Ok(VariantRecord {
+            recycle: None,
             inner: rec,
-            header: hdr,
+            header: Arc::new(hdr),
         })
     }
 
@@ -1860,11 +1932,17 @@ impl VariantFile {
         if offset < stream.borrow().start {
             return Err(PyValueError::new_err("offset is inside the header"));
         }
+        stream.borrow_mut().parallel = None;
         let position = stream.borrow_mut().reader.seek(offset)?;
         Ok(position)
     }
     fn tell(&self) -> PyResult<u64> {
-        Ok(self.stream()?.borrow_mut().reader.tell()?)
+        let stream = self.stream()?;
+        let mut state = stream.borrow_mut();
+        if let Some(p) = &state.parallel {
+            return Ok(p.cursor);
+        }
+        Ok(state.reader.tell()?)
     }
 }
 
@@ -1879,6 +1957,7 @@ impl VariantFile {
     fn copy(&self) -> PyResult<VariantFile> {
         self.ensure_reader()?;
         let mut f = Self::open_read(&self.path)?;
+        f.threads = self.threads;
         if let Some(p) = &self.projection {
             p.check(&f.header()?.inner)?;
             f.subset_samples(
@@ -1897,11 +1976,11 @@ impl VariantFile {
     fn duplicate_filehandle(&self) -> bool {
         false
     }
-    /// pysam `threads` — no-op kwarg storage; VCF iteration is single-threaded.
+    /// Requested number of decoding workers.
     #[getter]
     #[pyo3(name = "threads")]
     fn threads_getter(&self) -> usize {
-        1
+        self.threads
     }
     /// pysam `index(filename=None)` — build a `.tbi`/`.csi` index alongside this VCF.
     /// Routes through `tools::bcftools::index::bcftools_index_native` if available;
@@ -1969,14 +2048,16 @@ impl VariantFile {
     /// pysam `open(path, mode='r', ...)` — classmethod wrapper around `__new__`.
     /// For symmetry we provide it on the instance too (pysam exposes both forms).
     #[classmethod]
-    #[pyo3(signature = (path, mode = "r", header = None))]
+    #[pyo3(signature = (path, mode = "r", header = None, *, threads=1, drop_samples=false))]
     fn open(
         _cls: &Bound<'_, pyo3::types::PyType>,
         path: &str,
         mode: &str,
         header: Option<&VariantHeader>,
+        threads: usize,
+        drop_samples: bool,
     ) -> PyResult<VariantFile> {
-        Self::new(path, mode, header, false)
+        Self::new(path, mode, header, drop_samples, threads)
     }
     /// pysam `parse_region(region=None, contig=None, start=None, end=None)`.
     #[pyo3(signature = (region = None, contig = None, start = None, end = None))]

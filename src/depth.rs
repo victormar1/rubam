@@ -77,6 +77,7 @@ fn compute_depths_internal(
     max_depth: usize,
     num_threads: usize,
     memory_mode: Option<&str>,
+    reference_filename: Option<&str>,
 ) -> PyResult<(Vec<u64>, Vec<u32>)> {
     let bam_path: &str = bam_path.to_str().ok_or_else(|| {
         PyValueError::new_err(
@@ -92,6 +93,20 @@ fn compute_depths_internal(
         return Err(PyValueError::new_err("step must be >= 1"));
     }
 
+    if crate::cram::is_cram(bam_path) {
+        resolve_mode(memory_mode, num_threads, 1)?;
+        return Ok(crate::cram::depths(
+            bam_path,
+            reference_filename,
+            chromosome,
+            start,
+            end,
+            step,
+            min_mapq,
+            min_bq,
+            max_depth.min(u32::MAX as usize) as u32,
+        )?);
+    }
     let mut probe = open_indexed(bam_path)?;
     let header = read_header_indexed(&mut probe)?;
     validate_chrom(&header, chromosome)?;
@@ -130,7 +145,7 @@ fn compute_depths_internal(
             step,
             min_mapq,
             min_bq,
-            max_depth as u32,
+            max_depth.min(u32::MAX as usize) as u32,
             hi - lo,
         )
     };
@@ -145,7 +160,10 @@ fn compute_depths_internal(
     let chunk_results: Result<Vec<Vec<u32>>, PyErr> =
         pool.install(|| (0..n_chunks).into_par_iter().map(chunk_op).collect());
 
-    let depths: Vec<u32> = chunk_results?.into_iter().flatten().collect();
+    let mut depths = Vec::with_capacity(n);
+    for batch in chunk_results? {
+        depths.extend(batch);
+    }
     debug_assert_eq!(depths.len(), positions.len());
     Ok((positions, depths))
 }
@@ -169,6 +187,7 @@ fn compute_depths_internal(
     max_depth = 8000,
     num_threads = 4,
     memory_mode = None,
+    *, reference_filename=None, max_memory=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn get_depths(
@@ -182,7 +201,10 @@ pub fn get_depths(
     max_depth: usize,
     num_threads: usize,
     memory_mode: Option<&str>,
+    reference_filename: Option<&str>,
+    max_memory: Option<u64>,
 ) -> PyResult<(Vec<u64>, Vec<u32>)> {
+    crate::common::check_budget(start, end, step, 16, max_memory)?;
     compute_depths_internal(
         bam_path.as_path(),
         chromosome,
@@ -194,6 +216,7 @@ pub fn get_depths(
         max_depth,
         num_threads,
         memory_mode,
+        reference_filename,
     )
 }
 
@@ -221,6 +244,7 @@ pub fn get_depths(
     max_depth = 8000,
     num_threads = 4,
     memory_mode = None,
+    *, reference_filename=None, max_memory=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn get_depths_numpy<'py>(
@@ -235,7 +259,11 @@ pub fn get_depths_numpy<'py>(
     max_depth: usize,
     num_threads: usize,
     memory_mode: Option<&str>,
+    reference_filename: Option<&str>,
+    max_memory: Option<u64>,
 ) -> PyResult<(Bound<'py, PyArray1<u64>>, Bound<'py, PyArray1<u32>>)> {
+    py.import("numpy")?;
+    crate::common::check_budget(start, end, step, 16, max_memory)?;
     let (positions, depths) = compute_depths_internal(
         bam_path.as_path(),
         chromosome,
@@ -247,6 +275,7 @@ pub fn get_depths_numpy<'py>(
         max_depth,
         num_threads,
         memory_mode,
+        reference_filename,
     )?;
     Ok((positions.into_pyarray(py), depths.into_pyarray(py)))
 }
@@ -266,6 +295,7 @@ pub fn get_depths_numpy<'py>(
     min_bq = 13,
     max_depth = 8000,
     num_threads = 4,
+    *, reference_filename=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn get_depths_regions(
@@ -276,6 +306,7 @@ pub fn get_depths_regions(
     min_bq: u8,
     max_depth: usize,
     num_threads: usize,
+    reference_filename: Option<&str>,
 ) -> PyResult<Vec<(Vec<u64>, Vec<u32>)>> {
     if step == 0 {
         return Err(PyValueError::new_err("step must be >= 1"));
@@ -284,6 +315,24 @@ pub fn get_depths_regions(
         .to_str()
         .ok_or_else(|| PyValueError::new_err("bam_path must be valid UTF-8"))?;
 
+    if crate::cram::is_cram(bam_path) {
+        return regions
+            .iter()
+            .map(|(chrom, start, end)| {
+                Ok(crate::cram::depths(
+                    bam_path,
+                    reference_filename,
+                    chrom,
+                    *start,
+                    *end,
+                    step,
+                    min_mapq,
+                    min_bq,
+                    max_depth.min(u32::MAX as usize) as u32,
+                )?)
+            })
+            .collect();
+    }
     let mut probe = open_indexed(bam_path)?;
     let header = read_header_indexed(&mut probe)?;
     drop(probe);
@@ -304,7 +353,7 @@ pub fn get_depths_regions(
     let header = Arc::new(header);
     let bam_path: Arc<str> = Arc::from(bam_path);
 
-    let max_depth_u32 = max_depth as u32;
+    let max_depth_u32 = max_depth.min(u32::MAX as usize) as u32;
     let header_ref = header.clone();
     let bam_path_ref = bam_path.clone();
 
@@ -322,7 +371,9 @@ pub fn get_depths_regions(
                     &header_ref,
                     &chrom_bytes,
                     positions[0],
-                    *positions.last().unwrap(),
+                    *positions
+                        .last()
+                        .ok_or_else(|| PyValueError::new_err("empty positions"))?,
                     *start,
                     step,
                     min_mapq,
@@ -411,7 +462,10 @@ pub fn compute_depths_native(
         })
         .collect();
 
-    let depths: Vec<u32> = chunk_results?.into_iter().flatten().collect();
+    let mut depths = Vec::with_capacity(n);
+    for batch in chunk_results? {
+        depths.extend(batch);
+    }
     Ok((positions, depths))
 }
 

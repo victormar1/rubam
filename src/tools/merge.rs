@@ -34,6 +34,10 @@ pub(crate) fn check_input(input: &str, output: &Path) -> io::Result<()> {
     if output.try_exists()? && same_file::is_same_file(input, output)? {
         return Err(invalid("output aliases an input file"));
     }
+    check_eof(input)
+}
+
+pub(super) fn check_eof(input: &str) -> io::Result<()> {
     // A block-aligned truncation can otherwise look like a normal end of stream.
     const EOF: [u8; 28] = [
         31, 139, 8, 4, 0, 0, 0, 0, 0, 255, 6, 0, 66, 67, 2, 0, 27, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -169,9 +173,10 @@ pub(super) fn merge_sorted(
 mod tests {
     use super::*;
     #[test]
-    fn header_order_length_and_metadata_are_significant() {
+    fn header_order_length_and_metadata_are_significant() -> Result<(), Box<dyn std::error::Error>>
+    {
         let header = "@SQ\tSN:a\tLN:5\n@SQ\tSN:b\tLN:6\n@RG\tID:r\tSM:s\n@PG\tID:p\tPN:app\n";
-        let a = header.parse().unwrap();
+        let a = header.parse()?;
         for other in [
             header.replace("LN:5", "LN:7"),
             header.replace(
@@ -181,11 +186,12 @@ mod tests {
             header.replace("SM:s", "SM:t"),
             header.replace("PN:app", "PN:other"),
         ] {
-            assert!(compatible(&a, &other.parse().unwrap()).is_err());
+            assert!(compatible(&a, &other.parse()?).is_err());
         }
         let bad = RecordBuf::builder()
             .set_mate_reference_sequence_id(2)
             .build();
         assert!(validate_record(&bad, &a).is_err());
+        Ok(())
     }
 }

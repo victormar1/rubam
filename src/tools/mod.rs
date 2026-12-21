@@ -14,4 +14,5 @@ pub mod index;
 mod index_output;
 pub mod merge;
 pub mod sort;
+pub mod transforms;
 pub mod view;

@@ -281,12 +281,35 @@ def test_synthetic_cram_parity(tmp_path):
         with pysam.AlignmentFile(cram, "wc", template=src, reference_filename=ref) as writer:
             for r in src:
                 writer.write(r)
+    assert rubam.tools.quickcheck(cram)
+    with rubam.AlignmentFile(cram, "rc", reference_filename=ref) as linear:
+        assert not linear.has_index() and linear.is_cram and not linear.is_bam
+        first = linear.head(2)
+        assert [r.query_name for r in first] == [next(iter(linear)).query_name for _ in range(2)]
+        assert len(list(linear.fetch(until_eof=True))) == 48
+        linear.reset()
+        assert len(list(linear)) == 50
+        with pytest.raises(OSError):
+            linear.fetch("chr1", 1, 200)
     pysam.index(cram)
     with rubam.AlignmentFile(cram, reference_filename=ref) as f:
         with pysam.AlignmentFile(cram, "rc", reference_filename=ref) as oracle:
             ours = list(f.fetch("chr1", 0, 1000))
             expected = list(oracle.fetch("chr1", 0, 1000))
         assert len(ours) == len(expected) == 50
+        with rubam.AlignmentFile(BAM) as bam:
+            assert f.count("chr1", 0, 1000) == bam.count("chr1", 0, 1000)
+            assert f.count_coverage("chr1", 50, 900) == bam.count_coverage("chr1", 50, 900)
+            for truncate in (True, False):
+                def columns(handle):
+                    return [(v.reference_pos, v.depth, v.a, v.c, v.g, v.t, v.n)
+                            for v in handle.pileup("chr1", 201, 420, max_depth=2, truncate=truncate)]
+                assert columns(f) == columns(bam)
+        args = ("chr1", 51, 900)
+        for func in (rubam.get_depths, rubam.pileup_bases):
+            assert func(cram, *args, step=3, reference_filename=ref) == func(BAM, *args, step=3)
+        assert rubam.get_depths_regions(cram, [args], reference_filename=ref) == rubam.get_depths_regions(BAM, [args])
+        assert rubam.count_reads(cram, *args, reference_filename=ref) == rubam.count_reads(BAM, *args)
         for a, b in zip(ours, expected):
             assert (a.query_name, a.query_sequence, a.cigarstring, list(a.query_qualities)) == (
                 b.query_name, b.query_sequence, b.cigarstring, list(b.query_qualities))

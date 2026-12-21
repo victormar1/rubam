@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used)]
 //! `rubam samtools <subcommand>` shadow CLI.
 //!
 //! Mirrors a subset of the samtools CLI for drop-in replacement. Each
@@ -20,7 +22,12 @@ fn print_top_help() {
            flagstat  samtools flagstat\n  \
            idxstats  samtools idxstats\n  \
            calmd     Recompute NM and MD\n  \
-           faidx     Build FASTA index / extract subsequence\n"
+           faidx     Build FASTA index / extract subsequence\n  \
+           fastq     Export primary reads as FASTQ\n  \
+           fasta     Export primary reads as FASTA\n  \
+           reheader  Replace the header of a BAM\n  \
+           quickcheck  Check header and EOF marker\n  \
+           split     Split BAM by read group\n"
     );
 }
 
@@ -33,6 +40,13 @@ fn main() {
     let sub = &args[0];
     let rest = &args[1..];
     let rc = match sub.as_str() {
+        "fasta" | "fastq" | "reheader" | "quickcheck" | "split" => match transform(sub, rest) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("{sub}: {e}");
+                1
+            }
+        },
         "depth" => match sub_depth(rest) {
             Ok(()) => 0,
             Err(e) => {
@@ -352,6 +366,7 @@ fn sub_depth(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         io::{BufRead, BufReader, BufWriter, Write},
         path::Path,
     };
+    let mut reference = None;
     let (mut region, mut bed, mut output, mut input) = (None, None, None, None);
     let (mut mapq, mut bq, mut max, mut threads, mut zero) = (0, 13, 8000, 4usize, false);
     let mut it = args.iter();
@@ -360,6 +375,7 @@ fn sub_depth(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         match arg.as_str() {
             "-r" => region = Some(value()?),
             "-b" => bed = Some(value()?),
+            "-T" | "--reference" => reference = Some(value()?),
             "-o" => output = Some(value()?),
             "-q" => bq = value()?.parse()?,
             "-Q" => mapq = value()?.parse()?,
@@ -367,7 +383,7 @@ fn sub_depth(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "-@" | "-n" => threads = value()?.parse()?,
             "-a" | "-aa" => zero = true,
             "-h" | "--help" => {
-                println!("depth [-a] [-q BQ] [-Q MAPQ] [-d MAX] [-@ N] [-r CHR:START-END | -b BED] [-o OUT] BAM");
+                println!("depth [-a] [-q BQ] [-Q MAPQ] [-d MAX] [-@ N] [-r CHR:START-END | -b BED] [-o OUT] [-T REF.fa] BAM|CRAM");
                 return Ok(());
             }
             s if !s.starts_with('-') && input.is_none() => input = Some(s),
@@ -378,8 +394,12 @@ fn sub_depth(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         return Err("use positive threads and only one of -b and -r".into());
     }
     let input = input.ok_or("missing BAM")?;
-    let mut reader = rubam::common::open_indexed(input)?;
-    let h = rubam::common::read_header_indexed(&mut reader)?;
+    let cram = rubam::cram::is_cram(input);
+    let h = if cram {
+        rubam::cram::open(input, reference)?.read_header()?
+    } else {
+        rubam::common::read_header_indexed(&mut rubam::common::open_indexed(input)?)?
+    };
     let refs = h.reference_sequences();
     let mut regions: Vec<(usize, u64, u64)> = Vec::new();
     let tid = |name: &str| {
@@ -441,7 +461,7 @@ fn sub_depth(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let sink: Box<dyn Write> = if let Some(path) = output.filter(|p| *p != "-") {
         let path = Path::new(path);
         if path.try_exists()? {
-            for p in [Some(input), bed].into_iter().flatten() {
+            for p in [Some(input), bed, reference].into_iter().flatten() {
                 if same_file::is_same_file(path, p)? {
                     return Err("output aliases input".into());
                 }
@@ -456,19 +476,34 @@ fn sub_depth(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut out = BufWriter::new(sink);
     for (id, start, end) in merged {
-        let chrom = std::str::from_utf8(refs.get_index(id).unwrap().0.as_ref())?;
+        let chrom =
+            std::str::from_utf8(refs.get_index(id).ok_or("invalid reference ID")?.0.as_ref())?;
         for lo in (start..=end).step_by(1000000) {
-            let (pos, depth) = rubam::depth::compute_depths_native(
-                input,
-                chrom,
-                lo,
-                (lo + 999999).min(end),
-                1,
-                mapq,
-                bq,
-                if max == 0 { u32::MAX } else { max },
-                threads,
-            )?;
+            let (pos, depth) = if cram {
+                rubam::cram::depths(
+                    input,
+                    reference,
+                    chrom,
+                    lo,
+                    (lo + 999999).min(end),
+                    1,
+                    mapq,
+                    bq,
+                    if max == 0 { u32::MAX } else { max },
+                )?
+            } else {
+                rubam::depth::compute_depths_native(
+                    input,
+                    chrom,
+                    lo,
+                    (lo + 999999).min(end),
+                    1,
+                    mapq,
+                    bq,
+                    if max == 0 { u32::MAX } else { max },
+                    threads,
+                )?
+            };
             for (p, d) in pos.into_iter().zip(depth) {
                 if zero || d > 0 {
                     writeln!(out, "{chrom}\t{p}\t{d}")?;
@@ -480,6 +515,50 @@ fn sub_depth(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     drop(out);
     if let Some((f, path)) = temp {
         f.persist(path)?;
+    }
+    Ok(())
+}
+
+fn transform(cmd: &str, args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use rubam::tools::transforms::*;
+    const HELP:&str="fastq [-1 R1.fq [-2 R2.fq] [-s single.fq]] input.bam\nfasta [-o output.fa] input.bam\nreheader -o output.bam header.sam input.bam\nsplit -f pattern input.bam\nquickcheck [-u] input ...";
+    if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        println!("{HELP}");
+        return Ok(());
+    }
+    let mut files = vec![];
+    let (mut output, mut second, mut single) = (None, None, None);
+    let mut unmapped = false;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let mut value = || it.next().map(String::as_str).ok_or("missing option value");
+        match (cmd, arg.as_str()) {
+            ("fastq", "-1") | ("fastq" | "fasta" | "reheader", "-o") | ("split", "-f") => {
+                output = Some(value()?)
+            }
+            ("fastq", "-2") => second = Some(value()?),
+            ("fastq", "-s") => single = Some(value()?),
+            ("quickcheck", "-u") => unmapped = true,
+            (_, s) if !s.starts_with('-') => files.push(s),
+            _ => return Err(HELP.into()),
+        }
+    }
+    match (cmd, files.as_slice()) {
+        ("quickcheck", [_, ..]) => {
+            if files.iter().any(|p| !quickcheck(p, unmapped)) {
+                return Err("invalid or incomplete input".into());
+            }
+        }
+        ("fasta" | "fastq", [input]) => {
+            export_reads(input, output, second, single, cmd == "fastq")?;
+        }
+        ("reheader", [header, input]) => {
+            reheader(input, header, output.ok_or(HELP)?)?;
+        }
+        ("split", [input]) => {
+            split(input, output.unwrap_or("%*_%#.bam"), "RG")?;
+        }
+        _ => return Err(HELP.into()),
     }
     Ok(())
 }

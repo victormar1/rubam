@@ -5,7 +5,6 @@
 //! (BAM path) or a `sam::alignment::RecordBuf` (CRAM path).
 
 use std::cell::RefCell;
-use std::fs::File;
 
 use pyo3::exceptions::{PyIOError, PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -288,7 +287,7 @@ pub(crate) enum AnyRecord {
 // Inner reader enum for AlignmentFile.
 // ---------------------------------------------------------------------------
 
-pub(crate) type IndexedCramReader = noodles::cram::io::IndexedReader<File>;
+type CramCursor = std::rc::Rc<RefCell<crate::cram::Stream>>;
 
 /// Type alias for the BAM writer that backs `AlignmentFile(path, "wb", ...)`.
 /// `bam::io::Writer::new` wraps its inner writer in a BGZF compressor, so the
@@ -298,36 +297,11 @@ pub(crate) type BamFileWriter = noodles::bam::io::Writer<noodles::bgzf::io::Writ
 #[allow(dead_code)]
 pub(crate) enum AnyIo {
     Bam(crate::common::IndexedBamReader),
-    Cram(IndexedCramReader),
+    Cram(CramCursor),
     BamWriter(BamFileWriter),
 }
 
-/// Build an fasta::Repository from an optional reference FASTA path.
-/// Returns an empty repository if `reference_filename` is None.
-///
-/// Supports both uncompressed `.fa` (needs `.fa.fai`) and BGZF-compressed
-/// `.fa.gz` (needs `.fa.gz.fai` + `.fa.gz.gzi`).
-fn build_fasta_repo(reference_filename: Option<&str>) -> PyResult<noodles::fasta::Repository> {
-    match reference_filename {
-        None => Ok(noodles::fasta::Repository::default()),
-        Some(ref_path) => {
-            // fasta::io::indexed_reader::Builder handles both plain and BGZF-compressed
-            // FASTA automatically based on the file extension.  It looks for <path>.fai
-            // and, for .gz files, also <path>.gzi.
-            let indexed_reader = noodles::fasta::io::indexed_reader::Builder::default()
-                .build_from_path(ref_path)
-                .map_err(|e| {
-                    PyIOError::new_err(format!(
-                        "failed to open reference FASTA '{ref_path}': {e}\n\
-                         (for .fa: run `samtools faidx {ref_path}`;\n\
-                          for .fa.gz: run `bgzip -d {ref_path}` first)"
-                    ))
-                })?;
-            let adapter = noodles::fasta::repository::adapters::IndexedReader::new(indexed_reader);
-            Ok(noodles::fasta::Repository::new(adapter))
-        }
-    }
-}
+use crate::cram::is_cram;
 
 /// Thin handle around an indexed BAM or CRAM reader.
 ///
@@ -353,18 +327,6 @@ pub struct AlignmentFile {
     cursor: std::rc::Rc<std::cell::Cell<Option<u64>>>,
 }
 
-fn is_cram(path: &str) -> bool {
-    path.to_ascii_lowercase().ends_with(".cram")
-}
-
-fn open_indexed_cram(path: &str, reference_filename: Option<&str>) -> PyResult<IndexedCramReader> {
-    let repo = build_fasta_repo(reference_filename)?;
-    noodles::cram::io::indexed_reader::Builder::default()
-        .set_reference_sequence_repository(repo)
-        .build_from_path(path)
-        .map_err(|e| PyIOError::new_err(format!("failed to open indexed CRAM at {path}: {e}")))
-}
-
 /// Map a pysam `read_callback` string to the SAM-flag filter mask it implies.
 ///
 /// pysam semantics: `'nofilter'` keeps every read (mask `0`); `'all'` skips
@@ -383,8 +345,16 @@ fn read_callback_mask(read_callback: &str) -> PyResult<u16> {
 impl AlignmentFile {
     fn stream(&self) -> PyResult<AlignmentFileStreamIter> {
         self.ensure_reader()?;
-        if is_cram(&self.path) {
-            return Err(PyIOError::new_err("use fetch for CRAM"));
+        if let Some(AnyIo::Cram(reader)) = self.inner.borrow().as_ref() {
+            return Ok(AlignmentFileStreamIter {
+                reader: StreamReader::Cram(reader.clone()),
+                header: self
+                    .header
+                    .as_ref()
+                    .ok_or_else(|| PyValueError::new_err("missing CRAM header"))?
+                    .clone(),
+                cursor: self.cursor.clone(),
+            });
         }
         let mut reader = open_streaming(&self.path)?;
         let header = read_header_streaming(&mut reader)?;
@@ -394,7 +364,7 @@ impl AlignmentFile {
         self.cursor
             .set(Some(reader.get_ref().virtual_position().into()));
         Ok(AlignmentFileStreamIter {
-            reader: RefCell::new(reader),
+            reader: StreamReader::Bam(RefCell::new(reader)),
             header,
             cursor: self.cursor.clone(),
         })
@@ -475,16 +445,13 @@ impl AlignmentFile {
             });
         }
         // ---------- read mode ----------
-        if mode != "rb" {
+        if mode != "rb" && !(mode == "rc" && is_cram(path)) {
             return Err(PyValueError::new_err(format!(
-                "supported modes: 'rb' (read), 'wb' (write); got {mode:?}"
+                "supported modes: 'rb' or 'rc' (read), 'wb' (write); got {mode:?}"
             )));
         }
         if is_cram(path) {
-            let mut reader = open_indexed_cram(path, reference_filename)?;
-            let header = reader
-                .read_header()
-                .map_err(|e| PyIOError::new_err(format!("failed to read CRAM header: {e}")))?;
+            let (header, reader) = crate::cram::Stream::open(path, reference_filename)?;
             Ok(Self {
                 path: path.to_string(),
                 mode: mode.to_string(),
@@ -492,7 +459,7 @@ impl AlignmentFile {
                 threads,
                 hts_options: RefCell::new(Vec::new()),
                 check_truncation_flag: std::cell::Cell::new(true),
-                inner: RefCell::new(Some(AnyIo::Cram(reader))),
+                inner: RefCell::new(Some(AnyIo::Cram(std::rc::Rc::new(RefCell::new(reader))))),
                 header: Some(header),
                 closed: std::cell::Cell::new(false),
                 cursor: Default::default(),
@@ -680,8 +647,6 @@ impl AlignmentFile {
         end: Option<usize>,
         until_eof: bool,
     ) -> PyResult<Py<PyAny>> {
-        use noodles::core::{Position, Region};
-
         self.ensure_reader()?;
         let path = self.path.clone();
 
@@ -703,73 +668,38 @@ impl AlignmentFile {
         })?;
 
         if is_cram(&path) {
-            // Re-open the CRAM with a fresh indexed reader (same as BAM fetch approach).
-            let ref_file = self.reference_filename.as_deref();
-            let mut reader = open_indexed_cram(&path, ref_file)?;
-            let header = reader
-                .read_header()
-                .map_err(|e| PyIOError::new_err(format!("read CRAM header: {e}")))?;
-
-            let ref_len = match header.reference_sequences().get(contig.as_bytes()) {
-                Some(rs) => rs.length().get(),
-                None => {
-                    return Err(PyValueError::new_err(format!(
-                        "chromosome {contig} not in CRAM header"
-                    )));
-                }
-            };
-            let Some((first, end)) =
-                crate::common::interval(start, end.unwrap_or(ref_len), Some(ref_len))?
-            else {
-                let empty = AlignmentFileFetchIter {
-                    records: RefCell::new(Vec::<AnyRecord>::new().into_iter()),
-                    header,
-                };
-                return Ok(Py::new(py, empty)?.into_any().into());
-            };
-            let region = Region::new(
-                contig.as_bytes().to_vec(),
-                Position::new(first).ok_or_else(|| PyValueError::new_err("start+1 must be >= 1"))?
-                    ..=Position::new(end)
-                        .ok_or_else(|| PyValueError::new_err("end must be >= 1"))?,
-            );
-            let query = reader
-                .query(&header, &region)
-                .map_err(|e| PyIOError::new_err(format!("CRAM query: {e}")))?;
-            let mut reference = if ref_file.is_some() {
-                Some(crate::tools::calmd::ReferenceWindow::new(build_fasta_repo(
-                    ref_file,
-                )?))
-            } else {
-                None
-            };
-            let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut buf: Vec<AnyRecord> = Vec::new();
-                for r in query.records() {
-                    let mut rec = r.map_err(|e| PyIOError::new_err(format!("CRAM record: {e}")))?;
-                    if rec.flags().is_unmapped() && rec.mapping_quality().is_none() {
-                        *rec.mapping_quality_mut() =
-                            noodles::sam::alignment::record::MappingQuality::new(0);
-                    }
-                    let mut seq: Vec<u8> = rec.sequence().as_ref().to_vec();
-                    seq.make_ascii_uppercase();
-                    *rec.sequence_mut() = seq.into();
-                    if let Some(window) = &mut reference {
-                        window.annotate(&header, &mut rec, true)?;
-                    }
-                    buf.push(AnyRecord::Cram(rec));
-                }
-                Ok::<Vec<AnyRecord>, PyErr>(buf)
-            }));
-            let buf = match panic_result {
-                Ok(Ok(buf)) => buf,
-                Ok(Err(e)) => return Err(e),
-                Err(_) => {
-                    return Err(PyIOError::new_err(
-                        "CRAM decoder rejected the record or codec",
-                    ));
-                }
-            };
+            let header = self
+                .header
+                .as_ref()
+                .ok_or_else(|| PyValueError::new_err("missing header"))?
+                .clone();
+            let length = self
+                .get_reference_length(contig)
+                .map_err(|_| PyValueError::new_err("unknown CRAM contig"))?;
+            let mut buf = Vec::new();
+            if let Some((first, last)) =
+                crate::common::interval(start, end.unwrap_or(length), Some(length))?
+            {
+                let reference = self.reference_filename.as_deref();
+                let mut window = reference
+                    .map(|r| {
+                        crate::cram::repository(Some(r))
+                            .map(crate::tools::calmd::ReferenceWindow::new)
+                    })
+                    .transpose()?;
+                crate::cram::visit(
+                    &path,
+                    reference,
+                    contig,
+                    first as u64,
+                    last as u64,
+                    |h, mut rec| {
+                        crate::cram::normalize(h, &mut rec, &mut window)?;
+                        buf.push(AnyRecord::Cram(rec));
+                        Ok(())
+                    },
+                )?;
+            }
             let cram_iter = AlignmentFileFetchIter {
                 records: RefCell::new(buf.into_iter()),
                 header,
@@ -800,7 +730,7 @@ impl AlignmentFile {
             let id = header
                 .reference_sequences()
                 .get_index_of(contig.as_bytes())
-                .unwrap();
+                .ok_or_else(|| PyValueError::new_err("unknown contig"))?;
             let query = crate::common::BamQuery::new(reader, id, first - 1, end)?;
             Ok(Py::new(py, IndexedBamIter { query, header })?.into_any())
         }
@@ -856,15 +786,21 @@ impl AlignmentFile {
     }
 
     fn head(&self, n: usize) -> PyResult<Vec<AlignedSegment>> {
+        self.ensure_reader()?;
         if is_cram(&self.path) {
-            return Err(PyIOError::new_err(
-                "head() is not yet implemented for CRAM files; use fetch() instead",
-            ));
+            let (header, mut reader) =
+                crate::cram::Stream::open(&self.path, self.reference_filename.as_deref())?;
+            let mut out = Vec::new();
+            for _ in 0..n {
+                let Some(rec) = reader.next(&header)? else {
+                    break;
+                };
+                out.push(AlignedSegment::new(AnyRecord::Cram(rec), header.clone()));
+            }
+            return Ok(out);
         }
-        let path = self.path.clone();
-        let mut reader = open_indexed(&path)?;
-        let header = read_header_indexed(&mut reader)
-            .map_err(|e| PyIOError::new_err(format!("read header: {e}")))?;
+        let mut reader = open_streaming(&self.path)?;
+        let header = read_header_streaming(&mut reader)?;
         let mut out = Vec::with_capacity(n);
         let mut record = noodles::bam::Record::default();
         for _ in 0..n {
@@ -921,11 +857,6 @@ impl AlignmentFile {
         else {
             return Ok(0);
         };
-        if is_cram(&self.path) {
-            return Err(PyIOError::new_err(
-                "count() is not yet implemented for CRAM files",
-            ));
-        }
         count_reads(
             &self.path,
             contig,
@@ -934,6 +865,7 @@ impl AlignmentFile {
             min_mapq,
             flag_required,
             flag_filtered,
+            self.reference_filename.as_deref(),
         )
     }
 
@@ -952,11 +884,6 @@ impl AlignmentFile {
         num_threads: usize,
     ) -> PyResult<crate::pileup_iter::PileupIter> {
         self.ensure_reader()?;
-        if is_cram(&self.path) {
-            return Err(PyIOError::new_err(
-                "pileup() is not yet implemented for CRAM files",
-            ));
-        }
         let h = self
             .header
             .as_ref()
@@ -979,6 +906,7 @@ impl AlignmentFile {
         if !truncate {
             return crate::pileup_iter::overlapping_columns(
                 &self.path,
+                self.reference_filename.as_deref(),
                 contig,
                 id,
                 first - 1,
@@ -999,6 +927,8 @@ impl AlignmentFile {
             max_depth,
             num_threads,
             crate::common::FLAG_FILTER_DEFAULT,
+            self.reference_filename.as_deref(),
+            None,
         )?;
         let mut cols: Vec<crate::pileup_iter::PileupColumn> = Vec::with_capacity(positions.len());
         for i in 0..positions.len() {
@@ -1044,11 +974,6 @@ impl AlignmentFile {
         num_threads: usize,
     ) -> PyResult<(Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>)> {
         self.ensure_reader()?;
-        if is_cram(&self.path) {
-            return Err(PyIOError::new_err(
-                "count_coverage() is not yet implemented for CRAM files",
-            ));
-        }
         let length = self
             .get_reference_length(contig)
             .map_err(|_| PyValueError::new_err("unknown contig"))?;
@@ -1066,6 +991,8 @@ impl AlignmentFile {
             usize::MAX,
             num_threads,
             flag_filter,
+            self.reference_filename.as_deref(),
+            None,
         )?;
         Ok((a, c, g, t))
     }
@@ -1127,7 +1054,8 @@ impl AlignmentFile {
     /// pysam `is_bam` — True if file is BAM.
     #[getter]
     fn is_bam(&self) -> bool {
-        self.path.to_ascii_lowercase().ends_with(".bam") || self.mode.contains('b')
+        !self.is_cram()
+            && (self.path.to_ascii_lowercase().ends_with(".bam") || self.mode.contains('b'))
     }
     /// pysam `is_cram` — True if file is CRAM.
     #[getter]
@@ -1304,6 +1232,14 @@ impl AlignmentFile {
     /// Set the sequential reader position back to the first record.
     fn reset(&self) -> PyResult<()> {
         self.ensure_reader()?;
+        if let Some(AnyIo::Cram(cursor)) = self.inner.borrow().as_ref() {
+            let (header, reader) =
+                crate::cram::Stream::open(&self.path, self.reference_filename.as_deref())?;
+            if self.header.as_ref() != Some(&header) {
+                return Err(PyIOError::new_err("CRAM header changed"));
+            }
+            *cursor.borrow_mut() = reader;
+        }
         self.cursor.set(None);
         Ok(())
     }
@@ -2750,11 +2686,16 @@ impl IndexedBamIter {
     }
 }
 
-/// Streaming BAM iterator (no index required) — used when no .bai/.csi exists.
+enum StreamReader {
+    Bam(RefCell<crate::common::StreamingBamReader>),
+    Cram(CramCursor),
+}
+
+/// Sequential BAM or CRAM records without an index.
 #[pyclass(unsendable)]
 pub struct AlignmentFileStreamIter {
     cursor: std::rc::Rc<std::cell::Cell<Option<u64>>>,
-    reader: RefCell<crate::common::StreamingBamReader>,
+    reader: StreamReader,
     header: noodles::sam::Header,
 }
 
@@ -2766,7 +2707,15 @@ impl AlignmentFileStreamIter {
 
     fn __next__(&self) -> PyResult<Option<AlignedSegment>> {
         let mut record = noodles::bam::Record::default();
-        let mut guard = self.reader.borrow_mut();
+        let mut guard = match &self.reader {
+            StreamReader::Bam(reader) => reader.borrow_mut(),
+            StreamReader::Cram(reader) => {
+                return Ok(reader
+                    .borrow_mut()
+                    .next(&self.header)?
+                    .map(|r| AlignedSegment::new(AnyRecord::Cram(r), self.header.clone())))
+            }
+        };
         let n = guard.read_record(&mut record)?;
         self.cursor
             .set(Some(guard.get_ref().virtual_position().into()));
@@ -3002,18 +2951,12 @@ impl Header {
 fn revcomp(s: &str) -> String {
     s.chars()
         .rev()
-        .map(|c| match c {
-            'A' => 'T',
-            'a' => 't',
-            'T' => 'A',
-            't' => 'a',
-            'C' => 'G',
-            'c' => 'g',
-            'G' => 'C',
-            'g' => 'c',
-            'N' => 'N',
-            'n' => 'n',
-            x => x,
+        .map(|c| {
+            if c.is_ascii() {
+                crate::tools::transforms::complement(c as u8) as char
+            } else {
+                c
+            }
         })
         .collect()
 }
@@ -3483,6 +3426,11 @@ impl AlignmentFile {
     }
     fn tell(&self) -> PyResult<u64> {
         self.ensure_reader()?;
+        if self.is_cram() {
+            return Err(pyo3::exceptions::PyNotImplementedError::new_err(
+                "CRAM tell",
+            ));
+        }
         if self.cursor.get().is_none() {
             self.stream()?;
         }

@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "rubam"
-version = "0.4.0a1"
+version = "0.4.0a2"
 authors = [
     { name = "Victor Marin" }
 ]
@@ -32,6 +32,8 @@ keywords = ["bam", "cram", "bioinformatics", "genomics", "rust", "windows", "pil
 # other entry point works without it. Install with `pip install rubam[numpy]`.
 [project.optional-dependencies]
 numpy = ["numpy>=1.21"]
+analytics = ["numpy>=1.21", "pandas>=1.5", "pyarrow>=12"]
+polars = ["numpy>=1.21", "pyarrow>=12", "polars>=0.20"]
 
 [project.urls]
 Homepage = "https://github.com/victormar1/rubam"
