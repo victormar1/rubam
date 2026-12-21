@@ -14,14 +14,14 @@ use pyo3::prelude::*;
 
 use std::cell::RefCell;
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 
 use noodles::bgzf;
 
 /// Inner I/O enum: BGZF reader, BGZF writer, or closed.
 enum BgzfInner {
     Reader(BufReader<bgzf::io::Reader<File>>),
-    Writer(bgzf::io::Writer<BufWriter<File>>),
+    Writer(bgzf::io::Writer<File>),
     Closed,
 }
 
@@ -51,7 +51,9 @@ impl BGZFile {
             "wb" | "w" => {
                 let f = File::create(&path)
                     .map_err(|e| PyIOError::new_err(format!("create BGZF {path_str:?}: {e}")))?;
-                let writer = bgzf::io::Writer::new(BufWriter::new(f));
+                // The BGZF writer already buffers a full block. Its flush must
+                // reach the file, including for a short final block.
+                let writer = bgzf::io::Writer::new(f);
                 BgzfInner::Writer(writer)
             }
             other => {
@@ -73,19 +75,12 @@ impl BGZFile {
         let mut inner = self.inner.borrow_mut();
         match &mut *inner {
             BgzfInner::Reader(r) => {
-                if n < 0 {
-                    let mut buf = Vec::new();
-                    r.read_to_end(&mut buf)
-                        .map_err(|e| PyIOError::new_err(format!("read: {e}")))?;
-                    Ok(buf)
-                } else {
-                    let mut buf = vec![0u8; n as usize];
-                    let got = r
-                        .read(&mut buf)
-                        .map_err(|e| PyIOError::new_err(format!("read: {e}")))?;
-                    buf.truncate(got);
-                    Ok(buf)
-                }
+                let mut buf = Vec::new();
+                let limit = if n < 0 { u64::MAX } else { n as u64 };
+                r.take(limit)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| PyIOError::new_err(format!("read: {e}")))?;
+                Ok(buf)
             }
             BgzfInner::Writer(_) => Err(PyIOError::new_err("read on write-mode BGZFile")),
             BgzfInner::Closed => Err(PyIOError::new_err("read on closed BGZFile")),
@@ -136,10 +131,9 @@ impl BGZFile {
         let mut inner = self.inner.borrow_mut();
         match &mut *inner {
             BgzfInner::Writer(w) => {
-                let n = w
-                    .write(data)
+                w.write_all(data)
                     .map_err(|e| PyIOError::new_err(format!("write: {e}")))?;
-                Ok(n)
+                Ok(data.len())
             }
             BgzfInner::Reader(_) => Err(PyIOError::new_err("write on read-mode BGZFile")),
             BgzfInner::Closed => Err(PyIOError::new_err("write on closed BGZFile")),
@@ -166,8 +160,10 @@ impl BGZFile {
 
     /// Close the file (write EOF block for writers).
     fn close(&self) -> PyResult<()> {
-        let mut inner = self.inner.borrow_mut();
-        *inner = BgzfInner::Closed;
+        let inner = std::mem::replace(&mut *self.inner.borrow_mut(), BgzfInner::Closed);
+        if let BgzfInner::Writer(writer) = inner {
+            writer.finish()?.flush()?;
+        }
         Ok(())
     }
 
