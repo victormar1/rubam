@@ -6,6 +6,22 @@ versioning follows [SemVer](https://semver.org/) starting at v0.3.0.
 
 ## [Unreleased]
 
+## [0.4.0-rc.2] - pre-release
+
+- Stream indexed CRAM queries one container at a time. Check CRAI offsets,
+  slice lengths and references. Preserve the final aligned base with indexes
+  that understate the span by one. Reject premature sequential EOF and
+  unsupported CRAM versions explicitly.
+- Keep the VCF/BCF cursor at the last delivered record on a read error.
+  Further iteration raises an error until a successful seek or reset.
+  Preserve valid records before a malformed binary record in the same batch.
+- Detect VCF compression by content and retain the result after close.
+  Read extended BGZF headers sequentially. Check the BCF terminal block
+  before reading or indexing and recognize uppercase BCF extensions.
+- Release the Python GIL during parallel batch decoding, reuse bounded
+  text buffers and fail promptly on concurrent access to a busy reader.
+- Return a successful exit status for `rubam-depth --help`.
+
 - Complete BGZFile reads and writes across block boundaries. Propagate
   final block and EOF errors on close, including context manager exit.
 - Reject missing BGZF EOF blocks when opening, processing or indexing

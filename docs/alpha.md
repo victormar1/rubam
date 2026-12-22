@@ -1,7 +1,7 @@
-# rubam 0.4 RC 1
+# rubam 0.4 RC 2
 
 This release candidate is intended for validation. Python package metadata
-uses `0.4.0rc1` and Rust uses the equivalent `0.4.0-rc.1`. The extension
+uses `0.4.0rc2` and Rust uses the equivalent `0.4.0-rc.2`. The extension
 provides `rubam.__version__`. Use a separate environment for each build.
 
 ## Coordinates and file lifetime
@@ -119,10 +119,14 @@ changes by category (`duplicate_definitions` and `info_svlen`). An unchanged
 header returns an empty dictionary. Native bcftools commands report these
 counts on standard error and use the adjusted header for their outputs.
 
-Use a compressed suffix (`.gz`, `.bgz`, `.bgzf`) for compressed input to
-`VariantFile`. Ordinary gzip and concatenated members support iteration.
-Opening a BGZF VCF, building its index and recovering it require the final
-BGZF EOF block. A missing complete gzip member or a plain text truncation
+`VariantFile` detects VCF compression from the file contents and retains
+`compression` after close. Use a `.bcf` extension for compressed BCF.
+Ordinary gzip and concatenated gzip members support sequential iteration.
+Extended BGZF headers with extra subfields use the sequential `GZIP`
+reader. For random access, run `repair_vcf` to produce canonical BGZF,
+then build an index. Opening or indexing compressed BCF and BGZF VCF,
+and recovering a BGZF VCF, require the final BGZF EOF block.
+A missing complete gzip member or a plain text truncation
 at a row boundary may be undetectable. A terminal marker alone cannot prove
 that all data blocks are present.
 
@@ -170,12 +174,16 @@ or unreadable index does not prevent sequential decoding. Region queries
 still require a valid index. Rebuild stale indexes before use.
 The stream tracks the last delivered offset for `tell`. Seeking, resetting
 or closing cancels read-ahead. Indexed fetch uses a separate reader.
-An error terminates parallel iteration. Its cursor remains at the end of
-the last delivered record. Single-threaded text parsing consumes a malformed
-row and can continue on the next row. After any error, use `reset()` or
-`seek()` to a known record boundary before resuming. Seeking in ordinary
-gzip replays the input from the beginning. Keep the input unchanged.
+After a decoding or sample projection error, `tell()` still points to
+the end of the last delivered record. This holds for all thread counts.
+Both the current iterator and a new iteration over the same file raise
+`OSError` until a successful `reset()` or `seek()`. Seeking to the saved
+position retries the failing record. Gzip seeks replay the input from
+the beginning. Keep the input unchanged.
 
+Parallel readers release the GIL while fetching and decoding a batch.
+Use one reader per consumer. Concurrent access to a busy stream raises
+`OSError` instead of waiting for another Python thread.
 Open a fresh reader in each process. Iteration and cursor operations on an
 inherited reader raise `OSError` after `fork`. Prefer `spawn` or `forkserver`.
 Closing an inherited reader avoids joining vanished workers. Any copied
@@ -207,15 +215,23 @@ Throughput depends on contig balance, storage and record complexity.
   single reader per query. The test matrix covers CRAM 3.0 and 3.1,
   embedded and external references, reference-free data, multiple slices
   per container and mixed-reference slices. Indexed queries select each
-  matching physical container once. A missing start or zero span on the
-  requested reference, or a selected offset outside the file, raises an error.
-  Rebuild the CRAI whenever the data changes. Stored tags are returned as
+  matching physical container once. Only matching slices are decoded.
+  A selected offset, length or reference inconsistent with the container
+  raises an error. So does a missing start or zero span on the requested
+  reference. The reader allows a one-base margin for short CRAI spans
+  before applying the exact overlap filter to each record. An index that
+  omits entire slices can still miss records. Rebuild the CRAI whenever
+  the data changes. Stored tags are returned as
   decoded. Supply the matching FASTA to derive missing MD and NM tags,
   including for files with an embedded reference. Without a FASTA these
   two derived tags may differ from htslib defaults.
   Codec support outside these fixtures remains experimental.
-  CRAM writing and virtual-offset seek/tell remain
-  unsupported. Keep indexed CRAM and variant fetch windows small. They buffer
+  Only versions 3.0 and 3.1 are accepted. CRAM writing and virtual-offset
+  seek/tell remain unsupported. Indexed CRAM `fetch` owns an independent
+  reader that remains usable after the parent file closes. It holds a
+  query plan and decodes one container at a time. A later damaged slice
+  can raise an error during iteration. Always consume the iterator before
+  treating its results as complete. Indexed variant queries still buffer
   returned records. Retained BAM and CRAM reads share an immutable header
   within each iterator. Count and coverage consume records as they are decoded.
 - `FastxFile` detects gzip and BGZF by content. FASTQ sequences and

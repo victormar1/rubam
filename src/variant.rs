@@ -7,10 +7,13 @@
 use crate::tools::bcftools::repair::{self, header_with_report as text_header};
 mod parallel;
 mod text;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
+use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
-use std::sync::Arc;
-use std::{fs::File, rc::Rc};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, MutexGuard,
+};
 
 use crate::tools::bcftools::view::Projection;
 use noodles::bcf;
@@ -57,10 +60,18 @@ fn process_changed(owner: u32) -> bool {
     cfg!(unix) && owner != std::process::id()
 }
 
-type Stream = Rc<RefCell<VariantStream>>;
-type VcfWriterPlain = vcf::io::Writer<Box<dyn Write>>;
-type VcfWriterBgzf = vcf::io::Writer<bgzf::io::Writer<Box<dyn Write>>>;
-type BcfWriter = bcf::io::Writer<bgzf::io::Writer<Box<dyn Write>>>;
+// A decoder can release the GIL while holding the stream. Waiting on a
+// lock here could deadlock the decoder or a child forked by another thread.
+fn access<T>(lock: &Mutex<T>) -> PyResult<MutexGuard<'_, T>> {
+    lock.try_lock().map_err(|_| {
+        PyIOError::new_err("variant stream unavailable or busy, reopen VariantFile after fork")
+    })
+}
+
+type Stream = Arc<Mutex<VariantStream>>;
+type VcfWriterPlain = vcf::io::Writer<Box<dyn Write + Send>>;
+type VcfWriterBgzf = vcf::io::Writer<bgzf::io::Writer<Box<dyn Write + Send>>>;
+type BcfWriter = bcf::io::Writer<bgzf::io::Writer<Box<dyn Write + Send>>>;
 
 /// Internal enum: a VariantFile is either open for reading or for writing
 /// (in one of three write formats).
@@ -78,25 +89,25 @@ enum VariantIo {
 ///   `"w"`  — plain VCF text,
 ///   `"wz"` — BGZF-compressed VCF (`.vcf.gz`),
 ///   `"wb"` — BCF binary.
-#[pyclass(unsendable)]
+#[pyclass]
 pub struct VariantFile {
     path: String,
     mode: String,
-    inner: RefCell<Option<VariantIo>>,
+    inner: Mutex<Option<VariantIo>>,
+    compression: &'static str,
     header: Option<vcf::Header>,
-    closed: Cell<bool>,
+    closed: AtomicBool,
     projection: Option<Projection>,
-    started: Cell<bool>,
+    started: AtomicBool,
     threads: usize,
 }
 
 impl VariantFile {
     fn ordinary_gzip(&self) -> bool {
-        matches!(self.inner.borrow().as_ref(), Some(VariantIo::Reader(r))
-            if matches!(r.borrow().reader, Source::Gzip(..)))
+        self.compression == "GZIP"
     }
     fn ensure_reader(&self) -> PyResult<()> {
-        if self.closed.get() {
+        if self.closed.load(Ordering::Relaxed) {
             return Err(PyValueError::new_err("file is closed"));
         }
         if !self.is_read() {
@@ -155,22 +166,23 @@ impl VariantFile {
     /// Counts of compatibility changes applied to the input VCF header.
     #[getter]
     fn header_repairs(&self) -> PyResult<repair::Counts> {
-        Ok(self.stream()?.borrow().repairs.clone())
+        Ok(access(self.stream()?.as_ref())?.repairs.clone())
     }
 
     #[getter]
     fn is_open(&self) -> bool {
-        !self.closed.get()
+        !self.closed.load(Ordering::Relaxed)
     }
 
     fn close(&self) -> PyResult<()> {
-        self.closed.set(true);
-        match self.inner.borrow_mut().take() {
-            Some(VariantIo::Reader(r)) => {
-                let mut stream = r.borrow_mut();
-                stream.closed = true;
-                stream.cancel_parallel();
-            }
+        let mut io = access(&self.inner)?;
+        if let Some(VariantIo::Reader(r)) = io.as_ref() {
+            let mut stream = access(r)?;
+            stream.closed = true;
+            stream.cancel_parallel();
+        }
+        self.closed.store(true, Ordering::Relaxed);
+        match io.take() {
             Some(VariantIo::WriterPlain(mut w)) => w.get_mut().flush()?,
             Some(VariantIo::WriterBgzf(w)) => w.into_inner().finish()?.flush()?,
             Some(VariantIo::WriterBcf(w)) => w.into_inner().finish()?.flush()?,
@@ -196,19 +208,20 @@ impl VariantFile {
     fn __iter__(slf: PyRef<'_, Self>) -> PyResult<VariantFileIter> {
         slf.ensure_reader()?;
         let inner = slf.stream()?;
-        let source = inner.borrow().source.clone();
+        let mut stream = access(&inner)?;
+        let source = stream.source.clone();
         if let Some(p) = &slf.projection {
             p.check(&source)?;
         }
-        if slf.threads > 1 && inner.borrow().parallel.is_none() {
-            let mut stream = inner.borrow_mut();
+        if slf.threads > 1 && !stream.failed && stream.parallel.is_none() {
             stream.parallel = Some(parallel::Parallel::new(
                 &slf.path,
                 &mut stream,
                 slf.threads,
             )?);
         }
-        slf.started.set(true);
+        drop(stream);
+        slf.started.store(true, Ordering::Relaxed);
         Ok(VariantFileIter {
             source,
             inner,
@@ -234,7 +247,7 @@ impl VariantFile {
                 "record samples do not match output header",
             ));
         }
-        let mut guard = self.inner.borrow_mut();
+        let mut guard = access(&self.inner)?;
         match guard.as_mut() {
             None => Err(PyIOError::new_err("file is closed")),
             Some(VariantIo::Reader(_)) => {
@@ -288,10 +301,10 @@ impl VariantFile {
 
         if self.ordinary_gzip() {
             return Err(PyIOError::new_err(
-                "indexed fetch requires BGZF, use repair_vcf and build an index",
+                "indexed fetch requires canonical BGZF, use repair_vcf and build an index",
             ));
         }
-        self.started.set(true);
+        self.started.store(true, Ordering::Relaxed);
         let header = self.header()?.inner;
         // VCF contig declarations are optional. A Tabix index can supply
         // a missing name, but cannot supply a sequence length. BCF record
@@ -373,9 +386,9 @@ impl VariantFile {
 impl VariantFile {
     fn stream(&self) -> PyResult<Stream> {
         self.ensure_reader()?;
-        match self.inner.borrow().as_ref() {
+        match access(&self.inner)?.as_ref() {
             Some(VariantIo::Reader(r)) => {
-                r.borrow().check_process()?;
+                access(r)?.check_process()?;
                 Ok(r.clone())
             }
             _ => Err(PyIOError::new_err("file is closed")),
@@ -384,9 +397,16 @@ impl VariantFile {
     fn open_read(path: &str) -> PyResult<Self> {
         let (mut reader, header, repairs) = Source::open(path)?;
         let start = reader.tell()?;
+        let compression = match &reader {
+            Source::Gzip(_) => "GZIP",
+            Source::Plain(_) => "NONE",
+            Source::Bgzf(_) | Source::Bcf(_) => "BGZF",
+        };
         let stream = VariantStream {
             owner: std::process::id(),
             repairs,
+            cursor: start,
+            failed: false,
             closed: false,
             parallel: None,
             source: if matches!(&reader, Source::Bcf(_)) {
@@ -400,11 +420,12 @@ impl VariantFile {
         Ok(Self {
             path: path.to_string(),
             mode: "r".into(),
-            inner: RefCell::new(Some(VariantIo::Reader(Rc::new(RefCell::new(stream))))),
+            compression,
+            inner: Mutex::new(Some(VariantIo::Reader(Arc::new(Mutex::new(stream))))),
             header: Some(header),
-            closed: Cell::new(false),
+            closed: AtomicBool::new(false),
             projection: None,
-            started: Cell::new(false),
+            started: AtomicBool::new(false),
             threads: 1,
         })
     }
@@ -419,18 +440,19 @@ impl VariantFile {
         let hdr = Self::require_header(header, "w")?;
         let f = std::fs::File::create(path)
             .map_err(|e| PyIOError::new_err(format!("create {path}: {e}")))?;
-        let mut writer: VcfWriterPlain = vcf::io::Writer::new(Box::new(f) as Box<dyn Write>);
+        let mut writer: VcfWriterPlain = vcf::io::Writer::new(Box::new(f) as Box<dyn Write + Send>);
         writer
             .write_header(&hdr)
             .map_err(|e| PyIOError::new_err(format!("write_header: {e}")))?;
         Ok(Self {
             path: path.to_string(),
             mode: "w".to_string(),
-            inner: RefCell::new(Some(VariantIo::WriterPlain(writer))),
+            compression: "NONE",
+            inner: Mutex::new(Some(VariantIo::WriterPlain(writer))),
             header: Some(hdr),
-            closed: Cell::new(false),
+            closed: AtomicBool::new(false),
             projection: None,
-            started: Cell::new(false),
+            started: AtomicBool::new(false),
             threads: 1,
         })
     }
@@ -439,7 +461,7 @@ impl VariantFile {
         let hdr = Self::require_header(header, "wz")?;
         let f = std::fs::File::create(path)
             .map_err(|e| PyIOError::new_err(format!("create {path}: {e}")))?;
-        let bgzf_inner = bgzf::io::Writer::new(Box::new(f) as Box<dyn Write>);
+        let bgzf_inner = bgzf::io::Writer::new(Box::new(f) as Box<dyn Write + Send>);
         let mut writer: VcfWriterBgzf = vcf::io::Writer::new(bgzf_inner);
         writer
             .write_header(&hdr)
@@ -447,11 +469,12 @@ impl VariantFile {
         Ok(Self {
             path: path.to_string(),
             mode: "wz".to_string(),
-            inner: RefCell::new(Some(VariantIo::WriterBgzf(writer))),
+            compression: "BGZF",
+            inner: Mutex::new(Some(VariantIo::WriterBgzf(writer))),
             header: Some(hdr),
-            closed: Cell::new(false),
+            closed: AtomicBool::new(false),
             projection: None,
-            started: Cell::new(false),
+            started: AtomicBool::new(false),
             threads: 1,
         })
     }
@@ -460,18 +483,19 @@ impl VariantFile {
         let hdr = Self::require_header(header, "wb")?;
         let f = std::fs::File::create(path)
             .map_err(|e| PyIOError::new_err(format!("create {path}: {e}")))?;
-        let mut writer: BcfWriter = bcf::io::Writer::new(Box::new(f) as Box<dyn Write>);
+        let mut writer: BcfWriter = bcf::io::Writer::new(Box::new(f) as Box<dyn Write + Send>);
         writer
             .write_header(&hdr)
             .map_err(|e| PyIOError::new_err(format!("write_header: {e}")))?;
         Ok(Self {
             path: path.to_string(),
             mode: "wb".to_string(),
-            inner: RefCell::new(Some(VariantIo::WriterBcf(writer))),
+            compression: "BGZF",
+            inner: Mutex::new(Some(VariantIo::WriterBcf(writer))),
             header: Some(hdr),
-            closed: Cell::new(false),
+            closed: AtomicBool::new(false),
             projection: None,
-            started: Cell::new(false),
+            started: AtomicBool::new(false),
             threads: 1,
         })
     }
@@ -561,20 +585,10 @@ impl VariantFile {
             "UNKNOWN"
         }
     }
-    /// Format by suffix, distinguishing ordinary gzip in compressed VCF input.
+    /// Compression mode of the open reader or writer.
     #[getter]
     fn compression(&self) -> &'static str {
-        let p = self.path.to_ascii_lowercase();
-        if self.ordinary_gzip() {
-            "GZIP"
-        } else if [".gz", ".bgz", ".bgzf", ".bcf"]
-            .iter()
-            .any(|e| p.ends_with(e))
-        {
-            "BGZF"
-        } else {
-            "NONE"
-        }
+        self.compression
     }
     /// pysam `category` — always "variant".
     #[getter]
@@ -614,10 +628,10 @@ impl VariantFile {
     }
 
     fn flush(&self) -> PyResult<()> {
-        if self.closed.get() {
+        if self.closed.load(Ordering::Relaxed) {
             return Err(PyValueError::new_err("file is closed"));
         }
-        match self.inner.borrow_mut().as_mut() {
+        match access(&self.inner)?.as_mut() {
             Some(VariantIo::WriterPlain(w)) => w.get_mut().flush()?,
             Some(VariantIo::WriterBgzf(w)) => w.get_mut().flush()?,
             Some(VariantIo::WriterBcf(w)) => w.get_mut().flush()?,
@@ -627,7 +641,7 @@ impl VariantFile {
     }
     fn reset(&self) -> PyResult<()> {
         let stream = self.stream()?;
-        let start = stream.borrow().start;
+        let start = access(&stream)?.start;
         self.seek(start)?;
         Ok(())
     }
@@ -650,6 +664,8 @@ enum Source {
 struct VariantStream {
     owner: u32,
     repairs: repair::Counts,
+    cursor: u64,
+    failed: bool,
     closed: bool,
     reader: Source,
     parallel: Option<parallel::Parallel>,
@@ -682,20 +698,21 @@ impl Drop for VariantStream {
 
 impl Source {
     fn open(path: &str) -> std::io::Result<(Self, vcf::Header, repair::Counts)> {
-        let mut file = File::open(path)?;
         let mut reader = if path.to_ascii_lowercase().ends_with(".bcf") {
-            Source::Bcf(bcf::io::Reader::new(file))
-        } else if [".gz", ".bgz", ".bgzf"]
-            .iter()
-            .any(|suffix| path.to_ascii_lowercase().ends_with(suffix))
-        {
-            if repair::compression(&mut file)? == repair::Compression::Gzip {
-                Source::Gzip(Box::new(vcf::io::Reader::new(gzip_reader(file))))
-            } else {
-                Source::Bgzf(vcf::io::Reader::new(bgzf::io::Reader::new(file)))
-            }
+            Source::Bcf(bcf::io::Reader::new(repair::open_bcf(path)?))
         } else {
-            Source::Plain(vcf::io::Reader::new(BufReader::new(file)))
+            let mut file = File::open(path)?;
+            match repair::compression(&mut file)? {
+                repair::Compression::Gzip => {
+                    Source::Gzip(Box::new(vcf::io::Reader::new(gzip_reader(file))))
+                }
+                repair::Compression::Bgzf => {
+                    Source::Bgzf(vcf::io::Reader::new(bgzf::io::Reader::new(file)))
+                }
+                repair::Compression::Plain => {
+                    Source::Plain(vcf::io::Reader::new(BufReader::new(file)))
+                }
+            }
         };
         let (header, repairs) = match &mut reader {
             Source::Bcf(r) => (r.read_header()?, repair::Counts::new()),
@@ -758,7 +775,7 @@ impl Source {
 }
 
 /// Streaming iterator over VariantRecord. Constructed by `VariantFile.__iter__`.
-#[pyclass(unsendable)]
+#[pyclass]
 pub struct VariantFileIter {
     source: vcf::Header,
     projection: Option<Projection>,
@@ -772,8 +789,8 @@ impl VariantFileIter {
         slf
     }
 
-    fn __next__(&self) -> PyResult<Option<VariantRecord>> {
-        let mut state = self.inner.borrow_mut();
+    fn __next__(&self, py: Python<'_>) -> PyResult<Option<VariantRecord>> {
+        let mut state = access(&self.inner)?;
         if state.closed {
             return Err(PyValueError::new_err("file is closed"));
         }
@@ -785,27 +802,46 @@ impl VariantFileIter {
         {
             state.check_process()?;
         }
+        if state.failed {
+            return Err(PyIOError::new_err(
+                "variant stream stopped after an error, call seek() or reset()",
+            ));
+        }
         let VariantStream {
             reader,
             parallel,
             owner,
+            cursor,
+            failed,
             ..
         } = &mut *state;
-        let mut record = if let Some(parallel) = parallel {
-            let Some(r) = parallel.next(reader, &self.source)? else {
+        // Only publish the end position after decoding and projection succeed.
+        // On error the stream stays stopped until an explicit seek or reset.
+        *failed = true;
+        let (end, mut record) = if let Some(engine) = parallel {
+            let Some(row) = engine.next(py, reader, &self.source)? else {
+                *failed = false;
                 return Ok(None);
             };
-            r
+            row
         } else {
-            let mut r = vcf::variant::RecordBuf::default();
-            if reader.read(&self.source, &mut r)? == 0 {
+            let mut record = vcf::variant::RecordBuf::default();
+            let n = reader.read(&self.source, &mut record)?;
+            if n == 0 {
+                *failed = false;
                 return Ok(None);
             }
-            r
+            let end = match reader {
+                Source::Plain(_) | Source::Gzip(_) => *cursor + n as u64,
+                _ => reader.tell()?,
+            };
+            (end, record)
         };
         if let Some(p) = &self.projection {
             p.apply(&mut record)?;
         }
+        *cursor = end;
+        *failed = false;
         Ok(Some(VariantRecord {
             recycle: parallel
                 .as_ref()
@@ -2054,7 +2090,7 @@ impl VariantFile {
     /// Select samples once, before reading. Preserve file order and only INFO/END.
     fn subset_samples(&mut self, samples: Vec<String>) -> PyResult<()> {
         self.ensure_reader()?;
-        if self.started.get() || self.projection.is_some() {
+        if self.started.load(Ordering::Relaxed) || self.projection.is_some() {
             return Err(PyValueError::new_err("select samples once, before reading"));
         }
         let h = self
@@ -2078,12 +2114,16 @@ impl VariantFile {
     }
     fn seek(&self, offset: u64) -> PyResult<u64> {
         let stream = self.stream()?;
-        if offset < stream.borrow().start {
+        let mut state = access(&stream)?;
+        if offset < state.start {
             return Err(PyValueError::new_err("offset is inside the header"));
         }
-        let mut state = stream.borrow_mut();
-        let restart = state.parallel.take().is_some();
+        let restart = state.parallel.is_some()
+            || (state.failed && self.threads > 1 && self.started.load(Ordering::Relaxed));
+        state.cancel_parallel();
+        state.failed = true;
         let position = state.reader.seek(offset)?;
+        state.cursor = position;
         if restart {
             state.parallel = Some(parallel::Parallel::new(
                 &self.path,
@@ -2091,15 +2131,11 @@ impl VariantFile {
                 self.threads,
             )?);
         }
+        state.failed = false;
         Ok(position)
     }
     fn tell(&self) -> PyResult<u64> {
-        let stream = self.stream()?;
-        let mut state = stream.borrow_mut();
-        if let Some(p) = &state.parallel {
-            return Ok(p.cursor);
-        }
-        Ok(state.reader.tell()?)
+        Ok(access(self.stream()?.as_ref())?.cursor)
     }
 }
 

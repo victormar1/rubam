@@ -78,15 +78,32 @@ impl Shards {
                     break;
                 }
                 let mut record = returned.try_recv().unwrap_or_default();
-                if reader.read(&header, &mut record)? == 0 {
-                    if end.is_some() {
-                        return Err(io::Error::other("premature EOF before indexed contig"));
+                match reader.read(&header, &mut record) {
+                    Err(e) => {
+                        batch.push(Err(e));
+                        break;
                     }
-                    break;
+                    Ok(0) => {
+                        if end.is_some() {
+                            batch
+                                .push(Err(io::Error::other("premature EOF before indexed contig")));
+                        }
+                        break;
+                    }
+                    Ok(_) => {}
                 }
-                cursor = reader.tell()?;
+                cursor = match reader.tell() {
+                    Ok(end) => end,
+                    Err(e) => {
+                        batch.push(Err(e));
+                        break;
+                    }
+                };
                 if end.is_some_and(|stop| cursor > stop) {
-                    return Err(io::Error::other("index boundary is not a record boundary"));
+                    batch.push(Err(io::Error::other(
+                        "index boundary is not a record boundary",
+                    )));
+                    break;
                 }
                 batch.push(Ok((cursor, record)));
                 if batch.len() == BATCH {
@@ -132,7 +149,6 @@ enum Engine {
 pub(super) struct Parallel {
     engine: Engine,
     rows: std::vec::IntoIter<Row>,
-    pub(super) cursor: u64,
     done: bool,
 }
 
@@ -166,7 +182,6 @@ impl Parallel {
                     cursor,
                 )?),
                 rows: Vec::new().into_iter(),
-                cursor,
                 done: false,
             });
         }
@@ -198,7 +213,6 @@ impl Parallel {
         Ok(Self {
             engine,
             rows: Vec::new().into_iter(),
-            cursor,
             done: false,
         })
     }
@@ -218,27 +232,29 @@ impl Parallel {
 
     pub(super) fn next(
         &mut self,
+        py: pyo3::Python<'_>,
         reader: &mut Source,
         source: &vcf::Header,
-    ) -> io::Result<Option<RecordBuf>> {
+    ) -> io::Result<Option<(u64, RecordBuf)>> {
         if self.done {
             return Ok(None);
         }
         self.done = true; // terminate after a failed worker rather than skipping a shard
         if self.rows.len() == 0 {
-            self.rows = match &mut self.engine {
-                Engine::Contigs(s) => s.batch()?,
-                Engine::Text(t) => t.batch(reader)?,
-                Engine::Records(pool) => decode_batch(pool, reader, source)?,
-            }
-            .into_iter();
+            let engine = &mut self.engine;
+            self.rows = py
+                .detach(|| match engine {
+                    Engine::Contigs(s) => s.batch(),
+                    Engine::Text(t) => t.batch(reader),
+                    Engine::Records(pool) => decode_batch(pool, reader, source),
+                })?
+                .into_iter();
         }
         let Some((cursor, record)) = self.rows.next().transpose()? else {
             return Ok(None);
         };
-        self.cursor = cursor;
         self.done = false;
-        Ok(Some(record))
+        Ok(Some((cursor, record)))
     }
 }
 
@@ -252,18 +268,28 @@ fn decode_batch(
         return Err(io::Error::other("expected a BCF stream"));
     };
     let mut raw = Vec::with_capacity(BATCH);
+    let mut error = None;
     for _ in 0..BATCH {
         let mut record = bcf::Record::default();
-        if r.read_record(&mut record)? == 0 {
-            break;
+        match r.read_record(&mut record) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => {
+                error = Some(e);
+                break;
+            }
         }
         raw.push((u64::from(r.get_ref().virtual_position()), record));
     }
-    Ok(pool.install(|| {
+    let mut rows: Batch = pool.install(|| {
         raw.into_par_iter()
             .map(|(offset, record)| {
                 RecordBuf::try_from_variant_record(header, &record).map(|r| (offset, r))
             })
             .collect()
-    }))
+    });
+    if let Some(e) = error {
+        rows.push(Err(e));
+    }
+    Ok(rows)
 }

@@ -1,5 +1,6 @@
 """Parallel decoding must preserve file order, cursor position and projections."""
 from pathlib import Path
+import gzip
 import subprocess
 import sys
 import pytest
@@ -180,3 +181,118 @@ def test_wide_samples_and_records_retained_on_early_close(tmp_path):
             it = iter(f)
             kept = [next(it) for _ in range(3)]
         assert [r.samples[names[-1]]["GT"] for r in kept] == [(0, 1)] * 3
+
+
+def _make_short_bcf(tmp_path):
+    p = tmp_path / "variants.bcf"
+    text = tmp_path / "variants.vcf"
+    text.write_text("##fileformat=VCFv4.3\n"
+                    "##contig=<ID=A,length=100>\n##contig=<ID=B,length=100>\n"
+                    "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+                    + "".join(f"{c}\t{i}\t.\tA\tG\t.\tPASS\t.\n"
+                              for c in "AB" for i in range(1, 9)))
+    with rubam.VariantFile(str(text)) as src, rubam.VariantFile(str(p), "wb", header=src.header) as w:
+        for record in src:
+            w.write(record)
+    return p
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_bcf_partial_block_keeps_records_before_error(tmp_path, indexed):
+    p = _make_short_bcf(tmp_path)
+    if indexed:
+        rubam.tools.bcftools.index(str(p), csi=True)
+    # The compressed envelope is complete. Only the last binary record is cut.
+    payload = gzip.decompress(p.read_bytes())
+    with rubam.BGZFile(p, "wb") as dst:
+        dst.write(payload[:-3])
+    for threads in (1, 4):
+        with rubam.VariantFile(str(p), threads=threads) as f:
+            it = iter(f)
+            actual = [(r.contig, r.pos) for r in (next(it) for _ in range(15))]
+            assert actual == [(c, i) for c in "AB" for i in range(1, 9)][:-1]
+            pos = f.tell()
+            with pytest.raises(OSError):
+                next(it)
+            assert f.tell() == pos
+            with pytest.raises(OSError, match="reset"):
+                list(it)
+            with pytest.raises(OSError, match="seek"):
+                list(f)
+            f.reset()
+            assert next(it).pos == 1
+
+
+def test_bcf_without_eof_never_publishes_output(tmp_path):
+    p = _make_short_bcf(tmp_path)
+    p.write_bytes(p.read_bytes()[:-28])
+    out = tmp_path / "converted.vcf"
+    with pytest.raises(OSError, match="EOF"):
+        rubam.VariantFile(str(p))
+    with pytest.raises(OSError, match="EOF"):
+        rubam.tools.bcftools.index(str(p), csi=True)
+    with pytest.raises(OSError, match="EOF"):
+        rubam.tools.bcftools.view(str(p), output=str(out))
+    assert not out.exists() and not Path(str(p) + ".csi").exists()
+
+
+
+def test_uppercase_bcf_index_and_view(tmp_path):
+    p = _make_short_bcf(tmp_path).rename(tmp_path / "UPPER.BCF")
+    rubam.tools.bcftools.index(str(p), csi=True)
+    with rubam.VariantFile(str(p), threads=4) as f:
+        assert len(list(f.fetch("B", 0, 8))) == 8
+        f.seek(f.tell())
+        assert len(list(f)) == 16
+    assert f.compression == "BGZF"
+    out = tmp_path / "upper.vcf"
+    rubam.tools.bcftools.view(str(p), output=str(out))
+    with rubam.VariantFile(str(out)) as f:
+        assert len(list(f)) == 16
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux fork regression")
+def test_fork_from_another_thread_during_decode(tmp_path):
+    path = str(tmp_path / "busy.bcf")
+    with rubam.VariantFile(str(_make_short_bcf(tmp_path))) as src, \
+            rubam.VariantFile(path, "wb", header=src.header) as dst:
+        for record in src:
+            for _ in range(1024):
+                dst.write(record)
+    rubam.tools.bcftools.index(path, csi=True)
+    subprocess.run([sys.executable, "-c", """
+import os, signal, sys, threading
+import rubam
+ready = threading.Event()
+result = []
+def read():
+    global f, it
+    f = rubam.VariantFile(sys.argv[1], threads=4)
+    it = iter(f)
+    next(it)
+    ready.set()
+    result.append(sum(1 for _ in it))
+
+worker = threading.Thread(target=read)
+worker.start()
+assert ready.wait(5)
+pid = os.fork()
+if pid == 0:
+    signal.alarm(5)
+    for op in (lambda: next(it), f.tell, f.reset, lambda: iter(f)):
+        try:
+            op()
+        except OSError as exc:
+            assert "fork" in str(exc)
+        else:
+            os._exit(3)
+    try:
+        f.close()
+    except OSError as exc:
+        assert "fork" in str(exc)
+    os._exit(0)
+assert os.waitpid(pid, 0)[1] == 0
+worker.join()
+assert result == [16383]
+f.close()
+""", path], check=True, timeout=20)

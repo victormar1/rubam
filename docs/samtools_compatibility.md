@@ -1,4 +1,4 @@
-# Native commands in 0.4 RC 1
+# Native commands in 0.4 RC 2
 
 `rubam-samtools depth` accepts a single indexed BAM or CRAM. It writes one row
 per selected position with tab-separated reference, one-based position and

@@ -16,7 +16,10 @@ def make_cram(tmp_path, options):
     path = str(tmp_path / "tiny.cram")
     Path(ref).write_bytes(b">one\n" + b"ACGT" * 250 + b"\n>two\n" + b"GACT" * 250 + b"\n")
     pysam.faidx(ref)
-    header = pysam.AlignmentHeader.from_references(["one", "two"], [1000, 1000])
+    header = pysam.AlignmentHeader.from_dict({
+        "HD": {"VN": "1.6", "SO": "coordinate"},
+        "SQ": [{"SN": name, "LN": 1000} for name in ("one", "two")],
+    })
     with pysam.AlignmentFile(path, "wc", header=header, reference_filename=ref,
                              format_options=options) as dest:
         for i in range(24):
@@ -228,3 +231,90 @@ def test_embedded_reference_derived_tags_with_fasta(tmp_path):
         assert [fields(r) for r in f] == [fields(r) for r in oracle]
         assert [fields(r) for r in f.fetch("one", 0, 1000)] == [
             fields(r) for r in oracle.fetch("one", 0, 1000)]
+
+
+@pytest.mark.parametrize("column", [4, 5])
+def test_cram_fetch_streams_and_latches_late_index_errors(tmp_path, column):
+    path, ref = make_cram(tmp_path, [b"version=3.0", b"seqs_per_slice=3", b"slices_per_container=2"])
+    idx = Path(path + ".crai")
+    lines = gzip.decompress(idx.read_bytes()).splitlines()
+    # Corrupt only the second container. Its offset is still in the file.
+    entry = lines[2].split(b"\t")
+    assert entry[3] != lines[0].split(b"\t")[3]
+    entry[column] = str(int(entry[column]) - 1).encode()
+    lines[2] = b"\t".join(entry)
+    idx.write_bytes(gzip.compress(b"\n".join(lines) + b"\n"))
+    with rubam.AlignmentFile(path, reference_filename=ref) as f:
+        it = f.fetch("one", 0, 260)
+        assert [next(it).query_name for _ in range(6)] == ["read%d" % i for i in range(6)]
+        for _ in range(2):
+            with pytest.raises(OSError, match="CRAI"):
+                next(it)
+        assert len(list(f.fetch("one", 0, 10))) == 1
+        assert next(iter(f)).query_name == "read0"
+    with pytest.raises((OSError, RuntimeError), match="CRAI"):
+        rubam.get_depths(path, "one", 1, 260, reference_filename=ref)
+
+
+def test_truncated_cram_never_returns_partial_indexed_result(tmp_path):
+    path, ref = make_cram(tmp_path, [b"version=3.0"])
+    p = Path(path)
+    p.write_bytes(p.read_bytes()[:-8])
+    with rubam.AlignmentFile(path, reference_filename=ref) as f:
+        with pytest.raises(OSError, match="EOF"):
+            list(f.fetch("one", 0, 100))
+        it = iter(f)
+        with pytest.raises(OSError):
+            list(it)
+        with pytest.raises(OSError):
+            next(it)
+        f.reset()
+        assert next(iter(f)).query_name == "read0"
+
+
+def test_unsupported_cram_version_is_explicit(tmp_path):
+    path, ref = make_cram(tmp_path, [b"version=2.1"])
+    assert not rubam.tools.quickcheck(path)
+    with pytest.raises(OSError, match=r"unsupported CRAM version 2\.1"):
+        rubam.AlignmentFile(path, reference_filename=ref)
+    with pytest.raises((OSError, RuntimeError), match=r"unsupported CRAM version 2\.1"):
+        rubam.count_reads(path, "one", 1, 20, reference_filename=ref)
+
+
+def test_cram_detects_premature_eof(tmp_path):
+    path, ref = make_cram(tmp_path, [b"version=3.0"])
+    p = Path(path)
+    raw = p.read_bytes()
+    p.write_bytes(raw + raw[-38:])
+    with rubam.AlignmentFile(path, reference_filename=ref) as f:
+        it = iter(f)
+        for _ in range(2):
+            with pytest.raises(OSError, match="premature CRAM EOF"):
+                list(it)
+
+
+def test_cram_short_span_and_duplicate_index_entries(tmp_path):
+    path, ref = make_cram(tmp_path, [b"version=3.0", b"seqs_per_slice=3", b"slices_per_container=2"])
+    idx = Path(path + ".crai")
+    lines = gzip.decompress(idx.read_bytes()).splitlines()
+    # Reproduce the final one-base discrepancy seen with HTSJDK 2.24.1.
+    entry = lines[3].split(b"\t")
+    entry[2] = str(int(entry[2]) - 1).encode()
+    lines[3:4] = [b"\t".join(entry)] * 2
+    idx.write_bytes(gzip.compress(b"\n".join(lines) + b"\n"))
+    with rubam.AlignmentFile(path, reference_filename=ref) as f:
+        last = f.fetch("one", 246, 247)
+        assert f.count("one", 246, 247) == 1
+        assert f.count("one", 247, 248) == 0
+    assert [r.query_name for r in last] == ["read11"]
+
+
+def test_cram_index_wrong_reference(tmp_path):
+    path, ref = make_cram(tmp_path, [b"version=3.0"])
+    idx = Path(path + ".crai")
+    lines = gzip.decompress(idx.read_bytes()).splitlines()
+    lines[0] = b"0\t" + lines[1].split(b"\t", 1)[1]
+    idx.write_bytes(gzip.compress(b"\n".join(lines) + b"\n"))
+    with rubam.AlignmentFile(path, reference_filename=ref) as f:
+        with pytest.raises(OSError, match="CRAI reference"):
+            list(f.fetch("one", 0, 10))

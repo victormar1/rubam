@@ -90,7 +90,7 @@ fn read_all_records_vcf(path: &str) -> io::Result<(vcf::Header, Vec<vcf::variant
 }
 
 fn read_all_records_bcf(path: &str) -> io::Result<(vcf::Header, Vec<vcf::variant::RecordBuf>)> {
-    let f = File::open(path)?;
+    let f = super::repair::open_bcf(path)?;
     let mut reader = bcf::io::Reader::new(f);
     let header = reader.read_header()?;
     let mut buf = vcf::variant::RecordBuf::default();
@@ -105,7 +105,7 @@ fn read_all_records_bcf(path: &str) -> io::Result<(vcf::Header, Vec<vcf::variant
 }
 
 fn read_input(input: &str) -> io::Result<(vcf::Header, Vec<vcf::variant::RecordBuf>)> {
-    if input.ends_with(".bcf") {
+    if input.to_ascii_lowercase().ends_with(".bcf") {
         read_all_records_bcf(input)
     } else {
         read_all_records_vcf(input)

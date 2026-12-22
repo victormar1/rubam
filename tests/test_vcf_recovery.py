@@ -155,7 +155,8 @@ def test_ordered_parallel_error_and_long_line(tmp_path):
         assert len(next(it).info["X"][0]) == 1050000
         with pytest.raises(OSError):
             next(it)
-        assert list(it) == []
+        with pytest.raises(OSError, match="reset"):
+            list(it)
         f.reset()
         assert next(iter(f)).pos == 1
 
@@ -194,23 +195,42 @@ def test_scalar_af_and_invalid_utf8_row(tmp_path):
 
 
 @pytest.mark.parametrize("threads", [1, 4])
-def test_read_error_and_cursor_contract(tmp_path, threads):
-    p = tmp_path / "fail.vcf"
+@pytest.mark.parametrize("kind", ["plain", "bgzf", "gzip"])
+@pytest.mark.parametrize("blank", [False, True])
+def test_read_error_and_cursor_contract(tmp_path, threads, kind, blank):
+    p = tmp_path / ("fail.vcf" if kind == "plain" else "fail.vcf.gz")
     good = BASE + COLUMNS + "\n" + ROW + "\n"
-    bad = ROW.replace("\t1\t", "\tbad\t") + "\n"
-    p.write_bytes((good + bad + ROW).encode())
+    bad = ("" if blank else ROW.replace("\t1\t", "\tbad\t")) + "\n"
+    text = (good + bad + ROW).replace("\n", "\r\n").encode()
+    if kind == "bgzf":
+        with rubam.BGZFile(p, "wb") as w:
+            w.write(text)
+    else:
+        p.write_bytes(gzip.compress(text) if kind == "gzip" else text)
     with rubam.VariantFile(str(p), threads=threads) as f:
         it = iter(f)
         assert next(it).pos == 1
         with pytest.raises(OSError):
             next(it)
-        assert f.tell() == (len(good + bad) if threads == 1 else len(good))
-        assert len(list(it)) == (1 if threads == 1 else 0)
+        assert f.tell() == len(good.replace("\n", "\r\n").encode())
+        with pytest.raises(OSError, match="seek"):
+            next(it)
+        with pytest.raises(OSError, match="reset"):
+            list(f)
+        f.seek(f.tell())
+        with pytest.raises(OSError):
+            next(it)
         f.reset()
         assert next(it).pos == 1
         with pytest.raises(OSError):
             next(it)
-        assert len(list(it)) == (1 if threads == 1 else 0)
+        with pytest.raises(OSError, match="seek"):
+            next(it)
+        with pytest.raises(OSError, match="reset"):
+            list(f)
+        f.seek(f.tell())
+        with pytest.raises(OSError):
+            next(it)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="requires rename of an open file")
@@ -241,3 +261,62 @@ def test_truncated_gzip_member_keeps_valid_prefix(tmp_path, threads):
         with pytest.raises(OSError):
             next(it)
         assert f.tell() == len(prefix)
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_gzip_extra_before_bc_falls_back_to_sequential(tmp_path, threads):
+    p = tmp_path / "extra.vcf.gz"
+    text = (BASE + COLUMNS + "\n" + ROW + "\n").encode()
+    with rubam.BGZFile(p, "wb") as w:
+        w.write(text)
+    raw = bytearray(p.read_bytes())
+    # Add a second gzip subfield before BC and adjust XLEN and BSIZE.
+    size = int.from_bytes(raw[16:18], "little")
+    raw[10:12] = (12).to_bytes(2, "little")
+    raw[16:18] = (size + 6).to_bytes(2, "little")
+    raw[12:12] = b"XY\x02\x00ab"
+    p.write_bytes(raw)
+    assert gzip.decompress(raw) == text
+    with rubam.VariantFile(str(p), threads=threads) as f:
+        assert f.compression == "GZIP"
+        assert [r.pos for r in f] == [1]
+        f.reset()
+        assert next(iter(f)).pos == 1
+        with pytest.raises(OSError, match="BGZF"):
+            f.fetch("c", 0, 1)
+    p.write_bytes(raw[:-28])
+    with pytest.raises(OSError, match="EOF"):
+        rubam.VariantFile(str(p))
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_failed_seek_never_resumes_at_readahead(tmp_path, threads):
+    p = tmp_path / "gzip.vcf"
+    text = (BASE + COLUMNS + "\n" + (ROW + "\n") * 1200).encode()
+    p.write_bytes(gzip.compress(text))
+    with rubam.VariantFile(str(p), threads=threads) as f:
+        assert f.compression == "GZIP"
+        it = iter(f)
+        next(it)
+        pos = f.tell()
+        with pytest.raises(OSError):
+            f.seek(len(text) + 1)
+        assert f.tell() == pos
+        with pytest.raises(OSError, match="reset"):
+            list(it)
+        f.seek(pos)
+        assert len(list(it)) == 1199
+
+
+@pytest.mark.parametrize("kind", ["plain", "bgzf", "gzip"])
+def test_compression_survives_close(tmp_path, kind):
+    p = tmp_path / "input.vcf"
+    data = (BASE + COLUMNS + "\n" + ROW + "\n").encode()
+    if kind == "bgzf":
+        with rubam.BGZFile(p, "wb") as w:
+            w.write(data)
+    else:
+        p.write_bytes(gzip.compress(data) if kind == "gzip" else data)
+    with rubam.VariantFile(str(p)) as f:
+        assert next(iter(f)).pos == 1
+    assert f.compression == {"plain": "NONE", "bgzf": "BGZF", "gzip": "GZIP"}[kind]

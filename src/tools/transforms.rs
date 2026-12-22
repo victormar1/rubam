@@ -9,7 +9,7 @@ use sam::alignment::{
 };
 use std::{
     fs::File,
-    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
+    io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -26,18 +26,7 @@ pub fn quickcheck(input: &str, allow_unmapped: bool) -> bool {
         let mut magic = [0; 4];
         file.read_exact(&mut magic)?;
         if &magic == b"CRAM" {
-            // CRAM v3 EOF container (CRAM specification, section 9).
-            const EOF: [u8; 38] = [
-                15, 0, 0, 0, 255, 255, 255, 255, 15, 224, 69, 79, 70, 0, 0, 0, 0, 1, 0, 5, 189,
-                217, 79, 0, 1, 0, 6, 6, 1, 0, 1, 0, 1, 0, 238, 99, 1, 75,
-            ];
-            file.seek(SeekFrom::End(-38))?;
-            let mut end = [0; 38];
-            file.read_exact(&mut end)?;
-            if end != EOF {
-                return Err(invalid("missing CRAM EOF"));
-            }
-            file.rewind()?;
+            crate::cram::check_file(&mut file, true)?;
             cram::io::Reader::new(file).read_header()
         } else {
             check_eof(input)?;

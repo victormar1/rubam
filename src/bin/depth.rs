@@ -22,9 +22,13 @@ fn print_usage() {
 
 fn main() -> io::Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.len() < 4 || args.iter().any(|a| a == "-h" || a == "--help") {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
         print_usage();
-        std::process::exit(if args.len() < 4 { 2 } else { 0 });
+        return Ok(());
+    }
+    if args.len() < 4 {
+        print_usage();
+        std::process::exit(2);
     }
 
     let bam = &args[0];

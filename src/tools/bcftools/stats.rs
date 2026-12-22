@@ -128,8 +128,8 @@ where
 // ---------------------------------------------------------------------------
 
 fn read_all_records(input: &str) -> io::Result<(vcf::Header, Vec<vcf::variant::RecordBuf>)> {
-    if input.ends_with(".bcf") {
-        let f = std::fs::File::open(input)?;
+    if input.to_ascii_lowercase().ends_with(".bcf") {
+        let f = super::repair::open_bcf(input)?;
         let mut reader = bcf::io::Reader::new(f);
         let header = reader.read_header()?;
         let mut buf = vcf::variant::RecordBuf::default();

@@ -676,38 +676,28 @@ impl AlignmentFile {
             let length = self
                 .get_reference_length(contig)
                 .map_err(|_| PyValueError::new_err("unknown CRAM contig"))?;
-            let mut buf = Vec::new();
-            if let Some((first, last)) =
+            let Some((first, last)) =
                 crate::common::interval(start, end.unwrap_or(length), Some(length))?
-            {
-                let reference = self.reference_filename.as_deref();
-                let mut window = reference
-                    .map(|r| {
-                        crate::cram::repository(Some(r))
-                            .map(crate::tools::calmd::ReferenceWindow::new)
-                    })
-                    .transpose()?;
-                crate::cram::visit(
-                    &path,
-                    reference,
-                    contig,
-                    first as u64,
-                    last as u64,
-                    |h, mut rec| {
-                        if buf.is_empty() && h != header.as_ref() {
-                            return Err(std::io::Error::other("CRAM header changed"));
-                        }
-                        crate::cram::normalize(h, &mut rec, &mut window)?;
-                        buf.push(AnyRecord::Cram(rec));
-                        Ok(())
-                    },
-                )?;
+            else {
+                let empty = AlignmentFileFetchIter {
+                    records: RefCell::new(Vec::new().into_iter()),
+                    header,
+                };
+                return Ok(Py::new(py, empty)?.into_any());
+            };
+            let reference = self.reference_filename.as_deref();
+            let (actual, mut reader) =
+                crate::cram::Stream::indexed(&path, reference, contig, first as u64, last as u64)?;
+            if &actual != header.as_ref() {
+                return Err(PyIOError::new_err("CRAM header changed"));
             }
-            let cram_iter = AlignmentFileFetchIter {
-                records: RefCell::new(buf.into_iter()),
+            reader.enable_tags(reference);
+            let cram_iter = AlignmentFileStreamIter {
+                reader: StreamReader::Cram(std::rc::Rc::new(RefCell::new(reader))),
+                cursor: Default::default(),
                 header,
             };
-            Ok(Py::new(py, cram_iter)?.into_any().into())
+            Ok(Py::new(py, cram_iter)?.into_any())
         } else {
             // BAM path — existing logic
             let mut reader = open_indexed(&path)?;

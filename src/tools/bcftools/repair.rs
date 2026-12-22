@@ -116,7 +116,12 @@ pub(crate) fn compression(file: &mut File) -> io::Result<Compression> {
                         .ok_or_else(|| invalid("invalid gzip extra field"))?;
                     if [*a, *b] == *b"BC" && size == 2 {
                         super::super::merge::check_eof_file(file)?;
-                        kind = Compression::Bgzf;
+                        // noodles supports the canonical six-byte BGZF extra
+                        // field. Read extended headers as a sequential gzip
+                        // stream, with the same mandatory terminal block.
+                        if extra.len() == 6 && fixed[1] == 4 {
+                            kind = Compression::Bgzf;
+                        }
                         break;
                     }
                 }
@@ -125,6 +130,13 @@ pub(crate) fn compression(file: &mut File) -> io::Result<Compression> {
     }
     file.rewind()?;
     Ok(kind)
+}
+
+pub(crate) fn open_bcf(path: impl AsRef<Path>) -> io::Result<File> {
+    let mut file = File::open(path)?;
+    super::super::merge::check_eof_file(&mut file)?;
+    file.rewind()?;
+    Ok(file)
 }
 
 pub(super) fn open(path: &Path) -> io::Result<Box<dyn BufRead>> {
@@ -255,7 +267,11 @@ fn write_row(
 /// Write a new BGZF VCF and reparse every row before publishing it.
 /// Only text inputs are accepted, including concatenated gzip members.
 pub fn repair_native(input: &Path, output: &Path, latin1_metadata: bool) -> io::Result<Counts> {
-    if !output.to_string_lossy().ends_with(".vcf.gz") {
+    if !output
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .ends_with(".vcf.gz")
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "expected a .vcf.gz destination",

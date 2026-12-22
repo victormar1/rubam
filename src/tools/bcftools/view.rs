@@ -213,12 +213,11 @@ pub fn view_native(
     header_only: bool,
     no_header: bool,
 ) -> io::Result<usize> {
-    let file = File::open(input)?;
     let (source, mut next): (
         _,
         Box<dyn FnMut(&vcf::Header, &mut vcf::variant::RecordBuf) -> io::Result<usize>>,
-    ) = if input.ends_with(".bcf") {
-        let mut reader = bcf::io::Reader::new(file);
+    ) = if input.to_ascii_lowercase().ends_with(".bcf") {
+        let mut reader = bcf::io::Reader::new(super::repair::open_bcf(input)?);
         (
             reader.read_header()?,
             Box::new(move |h, r| reader.read_record_buf(h, r)),
@@ -231,7 +230,7 @@ pub fn view_native(
         )
     };
     let mut header = source.clone();
-    let source = if input.ends_with(".bcf") {
+    let source = if input.to_ascii_lowercase().ends_with(".bcf") {
         source
     } else {
         super::vcf_read_header(source)

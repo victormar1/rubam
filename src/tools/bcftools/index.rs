@@ -32,12 +32,16 @@ enum InputKind {
 fn detect_format(path: &Path) -> io::Result<InputKind> {
     // BCF by extension
     if let Some(ext) = path.extension() {
-        if ext == "bcf" {
+        if ext.eq_ignore_ascii_case("bcf") {
             return Ok(InputKind::Bcf);
         }
     }
     // VCF.gz: name ends in ".vcf.gz"
-    if path.to_string_lossy().ends_with(".vcf.gz") {
+    if path
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .ends_with(".vcf.gz")
+    {
         return Ok(InputKind::VcfGz);
     }
     Err(io::Error::new(
@@ -97,6 +101,7 @@ fn build_vcf_index(input: &Path, format: vcf::index::Format) -> io::Result<vcf::
 
 /// Build a CSI index for a BCF file.
 fn build_csi_bcf(input: &Path) -> io::Result<csi::Index> {
+    super::super::merge::check_eof(input)?;
     bcf::fs::index(input)
 }
 

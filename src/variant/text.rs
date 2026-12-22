@@ -23,7 +23,8 @@ struct Block {
 
 struct Worker {
     input: Option<SyncSender<Block>>,
-    output: Receiver<Batch>,
+    output: Receiver<(Batch, Vec<u8>)>,
+    buffer: Vec<u8>,
     recycle: Recycle,
     handle: Option<thread::JoinHandle<()>>,
 }
@@ -61,7 +62,7 @@ impl Worker {
                         }
                     }
                 }
-                if results.send(batch).is_err() {
+                if results.send((batch, block.bytes)).is_err() {
                     break;
                 }
             }
@@ -69,6 +70,7 @@ impl Worker {
         Ok(Self {
             input: Some(input),
             output,
+            buffer: Vec::new(),
             recycle,
             handle: Some(handle),
         })
@@ -107,8 +109,8 @@ impl Text {
         self.current.as_ref().map(|w| w.recycle.clone())
     }
 
-    fn frame(&mut self, source: &mut Source) -> Block {
-        let mut bytes = Vec::new();
+    fn frame(&mut self, source: &mut Source, mut bytes: Vec<u8>) -> Block {
+        bytes.clear();
         let mut ends = Vec::with_capacity(self.size);
         while ends.len() < self.size && bytes.len() < 1024 * 1024 {
             let result = match source {
@@ -151,10 +153,10 @@ impl Text {
         }
         let failed = || io::Error::other("VCF worker stopped unexpectedly");
         while !self.eof {
-            let Some(w) = self.idle.pop() else {
+            let Some(mut w) = self.idle.pop() else {
                 break;
             };
-            let block = self.frame(source);
+            let block = self.frame(source, std::mem::take(&mut w.buffer));
             if block.ends.is_empty() {
                 break;
             }
@@ -165,10 +167,14 @@ impl Text {
                 .map_err(|_| failed())?;
             self.pending.push_back(w);
         }
-        let Some(w) = self.pending.pop_front() else {
+        let Some(mut w) = self.pending.pop_front() else {
             return self.error.take().map_or_else(|| Ok(Vec::new()), Err);
         };
-        let batch = w.output.recv().map_err(|_| failed())?;
+        let (batch, bytes) = w.output.recv().map_err(|_| failed())?;
+        // Return the allocation to its producer. Do not retain oversized lines.
+        if bytes.capacity() <= 2 * 1024 * 1024 {
+            w.buffer = bytes;
+        }
         self.current = Some(w);
         Ok(batch)
     }

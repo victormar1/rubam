@@ -469,6 +469,7 @@ c\t4\t.\tA\t<DEL>\t.\tPASS\tEND=bad
 
 def test_doctor_prerelease_versions():
     from rubam.reports import _version_key
+    assert _version_key(rubam.__version__) == "0.4.0rc2"
     assert _version_key("0.4.0-rc.1") == "0.4.0rc1"
     assert _version_key("0.4.0-beta.2") == "0.4.0b2"
     assert _version_key("0.4.0") == "0.4.0"
