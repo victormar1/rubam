@@ -8,7 +8,7 @@ therefore rely exclusively on what the wheel ships:
 
   - the native extension (``rubam._rubam``)
   - the package data file ``tests/fixtures/smoke.bam`` (+ ``.bai``)
-    accessed via :mod:`importlib.resources`.
+    installed alongside the native package.
 
 Exit code is 0 on success, non-zero on any failure (assertion or
 exception propagates).
@@ -17,41 +17,18 @@ exception propagates).
 from __future__ import annotations
 
 import sys
-from importlib import resources
 from pathlib import Path
 
 import rubam
 
 
 def _resolve_smoke_bam() -> Path:
-    """Locate the bundled ``smoke.bam`` shipped inside the wheel.
-
-    The fixture is included via the ``[tool.maturin]`` ``include`` directive
-    (see ``pyproject.toml``). When the wheel is installed the file lives
-    next to the ``rubam`` package, under ``tests/fixtures/smoke.bam``.
-
-    We try ``importlib.resources`` first (the canonical, wheel-friendly
-    path), and fall back to a filesystem walk anchored on the package
-    install location so that the smoke test stays useful even if the
-    packaging mechanics change.
-    """
-
-    # Preferred: importlib.resources on the rubam package itself.
-    pkg_root = resources.files("rubam")
-    candidate = pkg_root.joinpath("..", "tests", "fixtures", "smoke.bam")
-    try:
-        as_path = Path(str(candidate)).resolve()
-        if as_path.exists():
-            return as_path
-    except (FileNotFoundError, NotImplementedError):
-        pass
-
-    # Fallback: walk a few common roots adjacent to the package.
-    pkg_dir = Path(str(pkg_root)).resolve()
-    for base in (pkg_dir.parent, pkg_dir.parent.parent):
-        guess = base / "tests" / "fixtures" / "smoke.bam"
-        if guess.exists():
-            return guess
+    """Find the smoke fixture in the installed wheel or source checkout."""
+    # The native extension and its fixture must both be on disk. Resolve
+    # from this module so the check also works on Python 3.8.
+    bam = Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "smoke.bam"
+    if bam.is_file():
+        return bam
 
     raise FileNotFoundError(
         "smoke.bam fixture not found next to the installed rubam package. "

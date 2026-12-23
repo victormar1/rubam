@@ -25,6 +25,12 @@ jobs:
           # Python 3.8 is not in setup-python's hosted-tool cache for arm64 macOS.
           - os: macos-latest
             python-version: "3.8"
+          # The 3.8 installer can leave python.exe missing on Windows 2025.
+          - os: windows-latest
+            python-version: "3.8"
+        include:
+          - os: windows-2022
+            python-version: "3.8"
 
     steps:
       - name: Checkout repository

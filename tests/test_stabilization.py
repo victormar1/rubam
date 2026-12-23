@@ -467,6 +467,11 @@ c\t4\t.\tA\t<DEL>\t.\tPASS\tEND=bad
         next(iter(f))
 
 
+def test_installed_package_smoke_check():
+    from rubam import smoke_test
+    assert smoke_test.main() == 0
+
+
 def test_doctor_release_versions():
     from rubam.reports import _version_key
     assert rubam.__version__ == "0.4.0"
