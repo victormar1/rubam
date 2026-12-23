@@ -6,6 +6,33 @@ versioning follows [SemVer](https://semver.org/) starting at v0.3.0.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-23
+
+### Upgrading from 0.3.13
+
+- Use zero-based, end-exclusive coordinates for `AlignmentFile.fetch` and
+  `VariantFile.fetch`. For inclusive VCF coordinates use `fetch_1based`.
+  Depth coordinates remain one-based and inclusive.
+- Apply `subset_samples` and `drop_samples` before reading. Earlier versions
+  could retain all samples. Review existing exports before sharing them.
+- Check files written with `BGZFile.write` or `writelines` in 0.3.12 or
+  0.3.13 against the original input. Regenerate affected files and indexes.
+  A valid EOF marker cannot rule out a short write.
+
+### Highlights
+
+- Stream CRAM 3.0 and 3.1 with sequential or indexed access and calculate
+  depth, coverage and pileup. Supply the matching FASTA when required.
+- Decode VCF and BCF in parallel with ordered results. Read gzip VCF,
+  recover compatible text inputs with `repair_vcf` and report read errors
+  until a successful seek or reset.
+- Export depth and pileup to Arrow or Parquet in batches. Use NumPy,
+  pandas and Polars adapters with the optional dependencies.
+- Add native FASTA, FASTQ, reheader, split and quickcheck commands.
+  Protect merge and index output against input aliases and failed writes.
+
+[Migration guide](https://github.com/victormar1/rubam/blob/v0.4.0/docs/regressions.md) · [API and format limits](https://github.com/victormar1/rubam/blob/v0.4.0/docs/alpha.md) · [PyPI](https://pypi.org/project/rubam/0.4.0/)
+
 ## [0.4.0-rc.2] - pre-release
 
 - Stream indexed CRAM queries one container at a time. Check CRAI offsets,

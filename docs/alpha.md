@@ -1,12 +1,11 @@
-# rubam 0.4 RC 2
+# rubam 0.4.0
 
-This release candidate is intended for validation. Python package metadata
-uses `0.4.0rc2` and Rust uses the equivalent `0.4.0-rc.2`. The extension
-provides `rubam.__version__`. Use a separate environment for each build.
+The Python package, native extension and Rust crate use version `0.4.0`.
+Check the loaded extension with `rubam.__version__`.
 
 ## Coordinates and file lifetime
 
-See [0.3.14 migration](regressions.md). Numeric fetches are zero-based and
+See [Migration from 0.3.13](regressions.md). Numeric fetches are zero-based and
 end-exclusive. Use `fetch_1based` for inclusive VCF positions. Sequential
 iteration uses a cursor. Save positions with `tell()` and restore them with
 `seek(offset)` on the same input, or use `reset()`. Offsets are BGZF virtual

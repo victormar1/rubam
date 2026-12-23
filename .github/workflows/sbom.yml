@@ -27,8 +27,8 @@ jobs:
 
       - name: Generate SBOM (CycloneDX JSON + XML)
         run: |
-          cargo cyclonedx --format json --override-filename rubam-sbom
-          cargo cyclonedx --format xml  --override-filename rubam-sbom
+          cargo cyclonedx --format json --override-filename rubam-sbom.cdx
+          cargo cyclonedx --format xml  --override-filename rubam-sbom.cdx
 
       - name: Upload SBOM artifact
         uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3

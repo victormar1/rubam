@@ -1,6 +1,6 @@
 # rubam ↔ pysam compatibility matrix
 
-**0.4.0 RC 2** · See [verified behavior and limits](alpha.md).
+**0.4.0** · See [verified behavior and limits](alpha.md).
 The matrix describes the subset tested by this repository. Historical rows
 outside that subset are retained for context. Check the exact options before
 substituting rubam for another reader.

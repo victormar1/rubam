@@ -2,17 +2,17 @@
 
 [![CI](https://github.com/victormar1/rubam/actions/workflows/integration.yaml/badge.svg)](https://github.com/victormar1/rubam/actions/workflows/integration.yaml)
 [![Wheels](https://github.com/victormar1/rubam/actions/workflows/wheel-smoke-test.yml/badge.svg)](https://github.com/victormar1/rubam/actions/workflows/wheel-smoke-test.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/victormar1/rubam/blob/v0.4.0/LICENSE)
 ![Python](https://img.shields.io/badge/python-3.8%20–%203.13-blue)
 ![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-informational)
 
-`rubam` is a Rust BAM/VCF analysis library with Python bindings and native wheels for Windows, Linux and macOS. BAM depth and selected count and coverage operations are tested against samtools or pysam under the conditions below. Some compatibility wrappers require external tools. See the [API compatibility matrix](docs/pysam_compatibility_matrix.md) for limitations. CRAM supports sequential reading and indexed count, depth and pileup. Codec coverage is experimental.
+`rubam` is a Rust BAM/VCF analysis library with Python bindings and native wheels for Windows, Linux and macOS. BAM depth and selected count and coverage operations are tested against samtools or pysam under the conditions below. Some compatibility wrappers require external tools. See the [API compatibility matrix](https://github.com/victormar1/rubam/blob/v0.4.0/docs/pysam_compatibility_matrix.md) for limitations. CRAM supports sequential reading and indexed count, depth and pileup. Codec coverage is experimental.
 
 > **Before sharing variant data**
 >
-> `AlignmentFile.fetch` and `VariantFile.fetch` use **zero-based, end-exclusive** coordinates starting with 0.3.14. For inclusive VCF positions use `fetch_1based(contig, first, last)`. Depth functions remain one-based inclusive. See [migration notes](docs/regressions.md).
+> `AlignmentFile.fetch` and `VariantFile.fetch` use **zero-based, end-exclusive** coordinates in 0.4.0. For inclusive VCF positions use `fetch_1based(contig, first, last)`. Depth functions remain one-based inclusive. See [migration notes](https://github.com/victormar1/rubam/blob/v0.4.0/docs/regressions.md).
 >
-> Released versions through 0.3.13 silently retain all samples when calling `VariantFile.subset_samples()` or `drop_samples()`. Version 0.3.14 rejects these operations. The 0.4 release candidate implements selection before iteration and removes custom header records and INFO values other than END. Verify the header, sample columns and other identifying metadata independently before sharing any output.
+> Released versions through 0.3.13 silently retain all samples when calling `VariantFile.subset_samples()` or `drop_samples()`. Version 0.4.0 implements selection before iteration and removes custom header records and INFO values other than END. Verify the header, sample columns and other identifying metadata independently before sharing any output.
 
 > Originally forked from [`rustbam`](https://github.com/shahcompbio/rustbam) (Choi *et al.*). `rubam` is now an independent project: pure-Rust backend ([`noodles`](https://github.com/zaeleus/noodles)), expanded API, cross-platform CI and comparative benchmarks.
 
@@ -23,7 +23,7 @@
 | Native Windows wheel | ❌ | ❌ | ❌ | ✅ |
 | Multi-threaded depth | ❌ (GIL) | ⚠ partial | ❌ | ✅ |
 | Python API | ✅ | ❌ | ❌ | ✅ |
-| CRAM support | ✅ | ✅ | ✅ | ⚠ Read and coverage in 0.4 RC 2 |
+| CRAM support | ✅ | ✅ | ✅ | ⚠ Read and coverage in 0.4.0 |
 | Pure-Rust (no C dep) | ❌ | n/a | ❌ | ✅ |
 | `pip install` "just works" on Windows | ❌ | n/a | ❌ | ✅ |
 
@@ -80,7 +80,7 @@ All numbers are best-of-3 wall-clock on the datasets named in each table heading
 
 ```toml
 [dependencies]
-rubam = "0.3.12"
+rubam = { git = "https://github.com/victormar1/rubam.git", tag = "v0.4.0" }
 ```
 
 …and use the pure-Rust types directly (no Python, no pyo3):
@@ -189,15 +189,15 @@ rubam depth sample.bam chr1 1000000 1001000 -n 12 -Q 20 -q 20 > depth.tsv
 - `get_depths_numpy(...)` — zero-copy `np.uint64` / `np.uint32` return path
   (~4.5× lower peak RSS than the list path; needs `pip install rubam[numpy]`).
 
-### 0.4 RC 2
+### 0.4.0
 
 If you used `BGZFile.write` in 0.3.12, 0.3.13 or 0.4 RC 1, compare the
 decompressed output with its original input. A write crossing a block
 boundary could be short. Regenerate affected files and indexes from the
-original data with 0.3.14 or 0.4 RC 2. A valid EOF marker alone cannot
+original data with 0.4.0. A valid EOF marker alone cannot
 rule out missing bytes.
 
-See [tested behavior and limits](docs/alpha.md) and [native commands](docs/samtools_compatibility.md).
+See [tested behavior and limits](https://github.com/victormar1/rubam/blob/v0.4.0/docs/alpha.md) and [native commands](https://github.com/victormar1/rubam/blob/v0.4.0/docs/samtools_compatibility.md).
 Install the optional analytics dependencies with `pip install ".[analytics]"`
 from a checkout with the Rust toolchain installed.
 
@@ -217,7 +217,7 @@ with rubam.VariantFile("in.vcf.gz", threads=4) as variants:
   Export Arrow IPC or Parquet in batches without Python integer lists.
 - Parallel VCF/BCF decoding preserves file order and sample selection.
   VCF workers split at line boundaries within contigs. Read ordinary gzip
-  sequentially or use [`rubam.repair_vcf`](docs/alpha.md#recovering-text-vcf)
+  sequentially or use [`rubam.repair_vcf`](https://github.com/victormar1/rubam/blob/v0.4.0/docs/alpha.md#recovering-text-vcf)
   to stage and check a new BGZF copy before indexing.
 - CRAM 3.0 and 3.1 support sequential iteration, streaming indexed fetch,
   depth, counts and pileup.
@@ -241,8 +241,8 @@ with rubam.VariantFile("in.vcf.gz", threads=4) as variants:
 ### What's new in 0.2.1
 
 - `rubam::api::{AlignmentFile, AlignedSegment, Header, Cigar, Aux, Error}`
-  — pure-Rust public crate API. External Rust crates drop in
-  `rubam = "0.3.12"` and import these types directly without pulling
+  — pure-Rust public crate API. External Rust crates can
+  import these types directly without pulling
   in pyo3 — a drop-in for `rust-htslib::bam::Reader` for codebases
   that iterate linearly. The public surface is pinned by
   `tests/api_smoke.rs` and `tests/integration_test.rs`.

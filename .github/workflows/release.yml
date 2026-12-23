@@ -26,6 +26,7 @@ jobs:
     outputs:
       sha: ${{ steps.resolve.outputs.sha }}
       tag: ${{ steps.resolve.outputs.tag }}
+      publish_crates: ${{ steps.resolve.outputs.publish_crates }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -42,6 +43,14 @@ jobs:
           git merge-base --is-ancestor "$sha" origin/main
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          # A release commit can restrict registry publication to PyPI.
+          # Keep the existing two-registry default for unmarked releases.
+          target=$(git log -1 --format='%(trailers:key=Publish-To,valueonly)' "$sha")
+          case "$target" in
+            "") echo "publish_crates=true" >> "$GITHUB_OUTPUT" ;;
+            PyPI) echo "publish_crates=false" >> "$GITHUB_OUTPUT" ;;
+            *) echo "Unexpected Publish-To trailer" >&2; exit 1 ;;
+          esac
 
   wheels:
     needs: validate
@@ -197,6 +206,7 @@ jobs:
           packages-dir: dist
 
   publish-crates:
+    if: needs.validate.outputs.publish_crates == 'true'
     needs: [validate, wheels, sdist]
     name: publish to crates.io
     runs-on: ubuntu-latest

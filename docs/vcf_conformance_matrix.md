@@ -26,7 +26,7 @@ The full per-record comparison runs in `tests/vcf_conformance/test_conformance.p
 ## Aggregate
 
 - **8 fixtures**, total **850 records** (was 46 before the reviewer ask).
-- The alpha compares 19 cases with pysam, including three structural and
+- The conformance suite compares 19 cases with pysam, including three structural and
   polyploid cases. No case is marked as an expected failure.
 
 ## Recently closed in v0.3.2 (xfail → PASS)
