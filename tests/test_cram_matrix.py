@@ -90,6 +90,51 @@ def test_cram_matrix(tmp_path, monkeypatch, options):
                 assert [pile.get(p, 0) for p in range(start, stop)] == coverage
 
 
+def test_unmapped_reads_have_mapq_zero(tmp_path):
+    """CRAM stores no MAPQ for them. An absent MAPQ would pass every filter."""
+    ref = str(tmp_path / "ref.fa")
+    path = str(tmp_path / "placed.cram")
+    Path(ref).write_bytes(b">one\n" + b"ACGT" * 250 + b"\n")
+    pysam.faidx(ref)
+    header = pysam.AlignmentHeader.from_references(["one"], [1000])
+    with pysam.AlignmentFile(path, "wc", header=header, reference_filename=ref) as dest:
+        for flag in (0, 4):
+            row = pysam.AlignedSegment(header)
+            row.query_name = "read%d" % flag
+            row.query_sequence = "ACGT"
+            row.flag = flag
+            row.reference_id = 0
+            row.reference_start = 100
+            if not flag:
+                row.mapping_quality = 60
+                row.cigarstring = "4M"
+            dest.write(row)
+    pysam.index(path)
+    for min_mapq, expected in ((0, 2), (1, 1), (60, 1), (61, 0), (255, 0)):
+        assert rubam.count_reads(path, "one", 1, 1000, min_mapq=min_mapq, flag_filtered=0,
+                                 reference_filename=ref) == expected
+
+
+def test_cram_headers_are_read_like_bam_headers(tmp_path):
+    """htslib writes these lines back, although they break the specification."""
+    path = str(tmp_path / "odd.cram")
+    text = ("@HD\tVN:1.6.1\tSO:unsorted\n@SQ\tSN:one\tLN:1000\tUR:x\n"
+            "@PG\tID:p\tPN:p\tVN:\n@PG\tID:q\tPN:q\n")
+    header = pysam.AlignmentHeader.from_text(text)
+    with pysam.AlignmentFile(path, "wc", header=header, add_sam_header=True,
+                             format_options=[b"no_ref=1"]) as dest:
+        row = pysam.AlignedSegment(header)
+        row.query_name = "read"
+        row.query_sequence = "ACGT"
+        row.flag = 4
+        dest.write(row)
+    assert rubam.tools.quickcheck(path)
+    with rubam.AlignmentFile(path) as f:
+        assert f.references == ("one",)
+        assert "@PG\tID:p\tPN:p\n@PG\tID:q" in str(f.header)
+        assert [r.query_name for r in f] == ["read"]
+
+
 def test_invalid_cram_index_never_looks_like_zero_depth(tmp_path):
     path, ref = make_cram(tmp_path, [b"version=3.0"])
     index = Path(path + ".crai")

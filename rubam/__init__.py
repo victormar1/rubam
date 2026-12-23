@@ -122,6 +122,16 @@ def calmd(bam_path, reference, output=None):
     return output
 
 
+def _region_bounds(source, region):
+    """(contig, start, end) of a samtools region string, 1-based inclusive."""
+    tid, start, end = source.parse_region(region)
+    if tid < 0:
+        raise ValueError(f"unknown contig in region {region!r}")
+    contig = source.get_reference_name(tid)
+    length = source.get_reference_length(contig)
+    return contig, (start or 0) + 1, length if end is None else min(end, length)
+
+
 def view(bam_path, region=None, *, min_mapq=0, flag_required=0, flag_filtered=0,
          output=None, count_only=False):
     """pysam.view-compatible — return a list of SAM-record string
@@ -129,8 +139,7 @@ def view(bam_path, region=None, *, min_mapq=0, flag_required=0, flag_filtered=0,
 
     If `count_only=True` returns the count (int).
     If `output` is set, writes a filtered BAM and returns the count (int).
-    Otherwise returns a list of one entry per matching record, where each
-    entry is the str() of a `rubam.AlignedSegment`.
+    Otherwise returns one SAM line per matching record, without the header.
     """
     if _view_native is None:
         raise RuntimeError("rubam.view requires the v0.3.3+ compiled extension")
@@ -148,8 +157,8 @@ def view(bam_path, region=None, *, min_mapq=0, flag_required=0, flag_filtered=0,
         if region is None:
             it = af
         else:
-            # AlignmentFile.fetch accepts (contig, start, end) or region=...
-            it = af.fetch(region=region)
+            contig, start, end = _region_bounds(af, region)
+            it = af.fetch(contig, start - 1, end)
         for rec in it:
             if min_mapq and rec.mapping_quality < min_mapq:
                 continue
@@ -157,7 +166,7 @@ def view(bam_path, region=None, *, min_mapq=0, flag_required=0, flag_filtered=0,
                 continue
             if flag_filtered and (rec.flag & flag_filtered):
                 continue
-            out.append(str(rec))
+            out.append(rec.to_string())
     return out
 
 
@@ -171,20 +180,8 @@ def depth(bam_path, region=None, *, chromosome=None, start=None, end=None,
     import os
     bam = os.fspath(bam_path)
     if region is not None:
-        # Parse 'chr:start-end' or 'chr:start' or 'chr'.
-        if ":" in region:
-            chrom, rng = region.split(":", 1)
-            if "-" in rng:
-                a, b = rng.split("-", 1)
-                s = int(a.replace(",", "")) if a else 1
-                e = int(b.replace(",", "")) if b else s
-            else:
-                s = int(rng.replace(",", ""))
-                e = s
-        else:
-            with AlignmentFile(bam, reference_filename=reference_filename) as source:
-                chrom, s, e = region, 1, source.get_reference_length(region)
-        chromosome, start, end = chrom, s, e
+        with AlignmentFile(bam, reference_filename=reference_filename) as source:
+            chromosome, start, end = _region_bounds(source, region)
     if chromosome is None or start is None or end is None:
         raise ValueError("rubam.depth: must supply region=... or chromosome/start/end")
     positions, depths = get_depths(

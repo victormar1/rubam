@@ -2,11 +2,14 @@
 #![deny(clippy::unwrap_used)]
 //! `rubam samtools <subcommand>` shadow CLI.
 //!
-//! Mirrors a subset of the samtools CLI for drop-in replacement. Each
-//! subcommand dispatches to a function in `rubam::tools::<subcmd>`.
-//! The full subcommand wiring lands in tasks C2..C5; this skeleton
-//! just sets up the dispatcher and `--help`.
+//! Mirrors a subset of the samtools CLI. Each subcommand dispatches to a
+//! function in `rubam::tools::<subcmd>`. Unknown options and unreadable values
+//! are errors: a filter that is dropped would silently change the result.
 
+#[path = "support/args.rs"]
+mod args;
+
+use args::{exit_code, options, usage, Failure, Outcome};
 use std::env;
 
 fn print_top_help() {
@@ -17,7 +20,7 @@ fn print_top_help() {
            depth     Per-base depth, optionally filtered by BED or region\n  \
            sort      Coordinate-sort a BAM\n  \
            index     Write BAI or CSI (-c) for a sorted BAM\n  \
-           view      Region/flag/MAPQ filter and BAM output\n  \
+           view      Region/flag/MAPQ filter, SAM or BAM (-b) output\n  \
            merge     Merge multiple sorted BAMs into one\n  \
            flagstat  samtools flagstat\n  \
            idxstats  samtools idxstats\n  \
@@ -39,21 +42,9 @@ fn main() {
     }
     let sub = &args[0];
     let rest = &args[1..];
-    let rc = match sub.as_str() {
-        "fasta" | "fastq" | "reheader" | "quickcheck" | "split" => match transform(sub, rest) {
-            Ok(()) => 0,
-            Err(e) => {
-                eprintln!("{sub}: {e}");
-                1
-            }
-        },
-        "depth" => match sub_depth(rest) {
-            Ok(()) => 0,
-            Err(e) => {
-                eprintln!("depth: {e}");
-                2
-            }
-        },
+    let outcome = match sub.as_str() {
+        "fasta" | "fastq" | "reheader" | "quickcheck" | "split" => transform(sub, rest),
+        "depth" => sub_depth(rest).map_err(|e| Failure::Usage(e.to_string())),
         "sort" => sub_sort(rest),
         "index" => sub_index(rest),
         "view" => sub_view(rest),
@@ -63,301 +54,226 @@ fn main() {
         "calmd" => sub_calmd(rest),
         "faidx" => sub_faidx(rest),
         other => {
-            eprintln!("rubam-samtools: unknown subcommand {other:?}");
             print_top_help();
-            2
+            usage(format!("unknown subcommand {other:?}"))
         }
     };
-    std::process::exit(rc);
+    std::process::exit(exit_code(sub, outcome));
 }
 
-// Each sub_* below parses its own argv and calls the corresponding
-// rubam::tools::* function. Filled in by tasks C2-C5.
+const COMMON: [(&str, char); 2] = [("output", 'o'), ("threads", '@')];
 
-fn sub_sort(args: &[String]) -> i32 {
-    // Accepted forms:  sort [-o OUT] [-@ N] IN
-    let mut output: Option<String> = None;
-    let mut threads: usize = 1;
-    let mut input: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-o" => {
-                output = args.get(i + 1).cloned();
-                if output.is_none() {
-                    eprintln!("sort: -o needs an argument");
-                    return 2;
-                }
-                i += 2;
-            }
-            "-@" => {
-                threads = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(1);
-                i += 2;
-            }
-            x if !x.starts_with('-') => {
-                input = Some(x.to_string());
-                i += 1;
-            }
-            other => {
-                eprintln!("sort: unknown arg {other}");
-                return 2;
-            }
-        }
-    }
-    let Some(input) = input else {
-        eprintln!("sort: missing INPUT");
-        return 2;
-    };
-    let Some(output) = output else {
-        eprintln!("sort: missing -o OUTPUT");
-        return 2;
-    };
-    if let Err(e) = rubam::tools::sort::sort_with_options(&input, &output, threads, 64 << 20, None)
-    {
-        eprintln!("sort: {e}");
-        return 1;
-    }
-    0
+fn number<T: std::str::FromStr>(option: char, value: &str) -> Result<T, Failure> {
+    value
+        .parse()
+        .or_else(|_| usage(format!("invalid value {value:?} for -{option}")))
 }
 
-fn sub_index(args: &[String]) -> i32 {
-    let mut input: Option<String> = None;
-    let mut csi = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-c" | "--csi" => {
-                csi = true;
-                i += 1;
-            }
-            x if !x.starts_with('-') => {
-                input = Some(x.to_string());
-                i += 1;
-            }
-            other => {
-                eprintln!("index: unknown arg {other}");
-                return 2;
-            }
+fn file_output(value: &str) -> Result<String, Failure> {
+    if value == "-" {
+        return usage("standard output is not supported here, give a file name");
+    }
+    Ok(value.to_owned())
+}
+
+fn sub_sort(args: &[String]) -> Outcome {
+    let (opts, files) = options(args, "", "o@", &COMMON)?;
+    let (mut output, mut threads) = (None, 1usize);
+    for (c, v) in opts {
+        match c {
+            'o' => output = Some(file_output(v)?),
+            _ => threads = number::<usize>(c, v)?.max(1),
         }
     }
-    let Some(input) = input else {
-        eprintln!("index: missing INPUT");
-        return 2;
+    let ([input], Some(output)) = (files.as_slice(), output) else {
+        return usage("usage: sort [-@ N] -o OUTPUT INPUT");
     };
-    if let Err(e) = if csi {
-        rubam::tools::index::index_csi(&input)
+    rubam::tools::sort::sort_with_options(input, &output, threads, 64 << 20, None)?;
+    Ok(())
+}
+
+fn sub_index(args: &[String]) -> Outcome {
+    let (opts, files) = options(args, "bc", "@", &[("csi", 'c'), ("bai", 'b')])?;
+    let [input] = files.as_slice() else {
+        return usage("usage: index [-b | -c] INPUT");
+    };
+    if opts.iter().any(|(c, _)| *c == 'c') {
+        rubam::tools::index::index_csi(input)?;
     } else {
-        rubam::tools::index::index_native(&input)
-    } {
-        eprintln!("index: {e}");
-        return 1;
+        rubam::tools::index::index_native(input)?;
     }
-    0
+    Ok(())
 }
-fn sub_view(args: &[String]) -> i32 {
-    let mut input: Option<String> = None;
-    let mut output: Option<String> = None;
-    let mut region: Option<String> = None;
-    let mut count_only = false;
-    let mut want_bam_out = false;
-    let mut min_mapq: u8 = 0;
-    let mut flag_required: u16 = 0;
-    let mut flag_filtered: u16 = 0;
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-c" => {
-                count_only = true;
-                i += 1;
-            }
-            "-b" => {
-                want_bam_out = true;
-                i += 1;
-            }
-            "-o" => {
-                output = args.get(i + 1).cloned();
-                if output.is_none() {
-                    eprintln!("view: -o needs an argument");
-                    return 2;
-                }
-                i += 2;
-            }
-            "-q" => {
-                min_mapq = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(0);
-                i += 2;
-            }
-            "-f" => {
-                flag_required = args.get(i + 1).and_then(|s| parse_flag(s)).unwrap_or(0);
-                i += 2;
-            }
-            "-F" => {
-                flag_filtered = args.get(i + 1).and_then(|s| parse_flag(s)).unwrap_or(0);
-                i += 2;
-            }
-            x if !x.starts_with('-') => {
-                if input.is_none() {
-                    input = Some(x.to_string());
-                } else {
-                    region = Some(x.to_string());
-                }
-                i += 1;
-            }
-            other => {
-                eprintln!("view: unknown arg {other}");
-                return 2;
-            }
+fn sub_view(args: &[String]) -> Outcome {
+    use rubam::tools::view::{count, write_file, write_to, Filter, Format};
+    let (opts, files) = options(
+        args,
+        "cbhS",
+        "oqfF@",
+        &[
+            ("output", 'o'),
+            ("threads", '@'),
+            ("bam", 'b'),
+            ("count", 'c'),
+            ("with-header", 'h'),
+            ("min-MQ", 'q'),
+            ("require-flags", 'f'),
+            ("excl-flags", 'F'),
+            ("exclude-flags", 'F'),
+        ],
+    )?;
+    let mut filter = Filter::default();
+    let (mut output, mut count_only, mut bam, mut header) = (None, false, false, false);
+    for (c, v) in opts {
+        match c {
+            'c' => count_only = true,
+            'b' => bam = true,
+            'h' => header = true,
+            'o' => output = Some(v),
+            'q' => filter.min_mapq = number(c, v)?,
+            'f' => filter.flag_required |= parse_flag(c, v)?,
+            'F' => filter.flag_filtered |= parse_flag(c, v)?,
+            _ => {}
         }
     }
-    let _ = want_bam_out; // we always emit BAM when output is given.
-    let Some(input) = input else {
-        eprintln!("view: missing INPUT");
-        return 2;
+    let Some((input, regions)) = files.split_first() else {
+        return usage(
+            "usage: view [-c | -b | -h] [-q N] [-f FLAG] [-F FLAG] [-o OUT] INPUT [REGION ...]",
+        );
     };
-    match rubam::tools::view::view_native(
-        &input,
-        region.as_deref(),
-        output.as_deref(),
-        min_mapq,
-        flag_required,
-        flag_filtered,
-        count_only,
-    ) {
-        Ok(n) => {
-            if count_only {
-                println!("{n}");
-            }
-            0
+    if count_only {
+        println!("{}", count(input, regions, filter)?);
+        return Ok(());
+    }
+    let sam_name = output.is_some_and(|o| o.ends_with(".sam"));
+    match output.filter(|o| *o != "-") {
+        // A named output is BAM unless its extension says otherwise.
+        Some(out) => {
+            let format = if sam_name && !bam {
+                Format::Sam { header }
+            } else {
+                Format::Bam
+            };
+            write_file(input, regions, filter, format, out)?;
         }
-        Err(e) => {
-            eprintln!("view: {e}");
-            1
+        None => {
+            let format = if bam {
+                Format::Bam
+            } else {
+                Format::Sam { header }
+            };
+            write_to(input, regions, filter, format, std::io::stdout().lock())?;
         }
     }
+    Ok(())
 }
 
-/// Parse a SAM flag value: accepts decimal or 0x-prefixed hex.
-fn parse_flag(s: &str) -> Option<u16> {
-    if let Some(stripped) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u16::from_str_radix(stripped, 16).ok()
+/// Decimal, 0x hexadecimal, 0 octal, or comma-separated SAM flag names.
+fn parse_flag(option: char, s: &str) -> Result<u16, Failure> {
+    const NAMES: [&str; 12] = [
+        "PAIRED",
+        "PROPER_PAIR",
+        "UNMAP",
+        "MUNMAP",
+        "REVERSE",
+        "MREVERSE",
+        "READ1",
+        "READ2",
+        "SECONDARY",
+        "QCFAIL",
+        "DUP",
+        "SUPPLEMENTARY",
+    ];
+    let lower = s.to_ascii_lowercase();
+    let number = if let Some(hex) = lower.strip_prefix("0x") {
+        u16::from_str_radix(hex, 16).ok()
+    } else if s.len() > 1 && s.starts_with('0') {
+        u16::from_str_radix(s, 8).ok()
     } else {
         s.parse().ok()
+    };
+    if let Some(n) = number {
+        return Ok(n);
     }
+    s.split(',')
+        .map(|name| {
+            NAMES
+                .iter()
+                .position(|n| n.eq_ignore_ascii_case(name))
+                .map(|i| 1 << i)
+        })
+        .try_fold(0, |all, bit| bit.map(|b: u16| all | b))
+        .map_or_else(|| usage(format!("invalid value {s:?} for -{option}")), Ok)
 }
 
-fn sub_merge(args: &[String]) -> i32 {
-    if args.len() < 2 {
-        eprintln!("merge: usage: merge OUTPUT INPUT [INPUT ...]");
-        return 2;
-    }
-    let output = args[0].clone();
-    let inputs: Vec<&str> = args[1..].iter().map(|s| s.as_str()).collect();
-    if let Err(e) = rubam::tools::merge::merge_native(&inputs, &output, true) {
-        eprintln!("merge: {e}");
-        return 1;
-    }
-    0
-}
-fn sub_flagstat(args: &[String]) -> i32 {
-    let Some(input) = args.first() else {
-        eprintln!("flagstat: missing INPUT");
-        return 2;
+fn sub_merge(args: &[String]) -> Outcome {
+    let (opts, mut files) = options(args, "f", "o@", &COMMON)?;
+    let force = opts.iter().any(|(c, _)| *c == 'f');
+    let output = match opts.iter().rev().find(|(c, _)| *c == 'o') {
+        Some((_, v)) => *v,
+        None if files.is_empty() => "-",
+        None => files.remove(0),
     };
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
-    if let Err(e) = rubam::tools::flagstat::flagstat_native(input, &mut out) {
-        eprintln!("flagstat: {e}");
-        return 1;
+    if files.is_empty() {
+        return usage("usage: merge [-f] (-o OUTPUT | OUTPUT) INPUT [INPUT ...]");
     }
-    0
+    let output = file_output(output)?;
+    if !force && std::path::Path::new(&output).exists() {
+        return Err(Failure::Run(format!(
+            "{output} already exists, use -f to overwrite it"
+        )));
+    }
+    rubam::tools::merge::merge_native(&files, &output, force)?;
+    Ok(())
 }
 
-fn sub_idxstats(args: &[String]) -> i32 {
-    let Some(input) = args.first() else {
-        eprintln!("idxstats: missing INPUT");
-        return 2;
+fn sub_flagstat(args: &[String]) -> Outcome {
+    let (_, files) = options(args, "", "@", &COMMON[1..])?;
+    let [input] = files.as_slice() else {
+        return usage("usage: flagstat INPUT");
     };
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
-    if let Err(e) = rubam::tools::idxstats::idxstats_native(input, &mut out) {
-        eprintln!("idxstats: {e}");
-        return 1;
-    }
-    0
-}
-fn sub_calmd(args: &[String]) -> i32 {
-    // Accepted: calmd [-b] INPUT REFERENCE — output goes to stdout (BAM).
-    let mut input: Option<String> = None;
-    let mut reference: Option<String> = None;
-    let mut emit_bam = false;
-    for a in args {
-        match a.as_str() {
-            "-b" => emit_bam = true,
-            x if !x.starts_with('-') => {
-                if input.is_none() {
-                    input = Some(x.to_string());
-                } else if reference.is_none() {
-                    reference = Some(x.to_string());
-                } else {
-                    eprintln!("calmd: unexpected positional arg {x:?}");
-                    return 2;
-                }
-            }
-            other => {
-                eprintln!("calmd: unknown arg {other}");
-                return 2;
-            }
-        }
-    }
-    let _ = emit_bam; // we always emit BAM in v0.2
-    let Some(input) = input else {
-        eprintln!("calmd: missing INPUT");
-        return 2;
-    };
-    let Some(reference) = reference else {
-        eprintln!("calmd: missing REFERENCE");
-        return 2;
-    };
-
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
-    let mut writer = noodles::bam::io::Writer::new(&mut out);
-    if let Err(e) = rubam::tools::calmd::calmd_native_to(&input, &reference, &mut writer)
-        .and_then(|_| writer.into_inner().finish().map(|_| ()))
-    {
-        eprintln!("calmd: {e}");
-        return 1;
-    }
-    0
+    rubam::tools::flagstat::flagstat_native(input, &mut std::io::stdout().lock())?;
+    Ok(())
 }
 
-fn sub_faidx(args: &[String]) -> i32 {
-    // Accepted: faidx FASTA [REGION ...]
-    let Some(fasta) = args.first() else {
-        eprintln!("faidx: missing FASTA");
-        return 2;
+fn sub_idxstats(args: &[String]) -> Outcome {
+    let (_, files) = options(args, "", "@", &COMMON[1..])?;
+    let [input] = files.as_slice() else {
+        return usage("usage: idxstats INPUT");
     };
-    let regions = &args[1..];
+    rubam::tools::idxstats::idxstats_native(input, &mut std::io::stdout().lock())?;
+    Ok(())
+}
+
+fn sub_calmd(args: &[String]) -> Outcome {
+    let (_, files) = options(args, "b", "@", &COMMON[1..])?;
+    let [input, reference] = files.as_slice() else {
+        return usage("usage: calmd [-b] INPUT REFERENCE, writes BAM to standard output");
+    };
+    let mut writer = noodles::bam::io::Writer::new(std::io::stdout().lock());
+    rubam::tools::calmd::calmd_native_to(input, reference, &mut writer)?;
+    use std::io::Write;
+    writer.into_inner().finish()?.flush()?;
+    Ok(())
+}
+
+fn sub_faidx(args: &[String]) -> Outcome {
+    let (_, files) = options(args, "", "", &[])?;
+    let Some((fasta, regions)) = files.split_first() else {
+        return usage("usage: faidx FASTA [REGION ...]");
+    };
     if regions.is_empty() {
-        if let Err(e) = rubam::tools::faidx::faidx_index_only(fasta) {
-            eprintln!("faidx: {e}");
-            return 1;
-        }
-        return 0;
+        rubam::tools::faidx::faidx_index_only(fasta)?;
     }
     for r in regions {
-        match rubam::tools::faidx::faidx_subseq(fasta, r) {
-            Ok((header, seq)) => {
-                println!(">{header}");
-                println!("{seq}");
-            }
-            Err(e) => {
-                eprintln!("faidx: {e}");
-                return 1;
-            }
+        let (header, seq) = rubam::tools::faidx::faidx_subseq(fasta, r)?;
+        println!(">{header}");
+        for line in seq.as_bytes().chunks(60) {
+            println!("{}", String::from_utf8_lossy(line));
         }
     }
-    0
+    Ok(())
 }
 
 fn sub_depth(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -396,7 +312,7 @@ fn sub_depth(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let input = input.ok_or("missing BAM")?;
     let cram = rubam::cram::is_cram(input);
     let h = if cram {
-        rubam::cram::open(input, reference)?.read_header()?
+        rubam::cram::read_header(rubam::cram::open(input, reference)?.get_mut())?
     } else {
         rubam::common::read_header_indexed(&mut rubam::common::open_indexed(input)?)?
     };
@@ -428,14 +344,15 @@ fn sub_depth(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     } else if let Some(r) = region {
-        let (name, range) = r.rsplit_once(':').unwrap_or((r, ""));
-        let id = tid(name)?;
-        if range.is_empty() {
-            regions.push((id, 1, refs[id].length().get() as u64));
-        } else {
-            let (start, end) = range.split_once('-').ok_or("expected CHR:START-END")?;
-            regions.push((id, start.parse()?, end.parse()?));
-        }
+        let r = rubam::common::parse_region(r, |n| refs.contains_key(n))?;
+        let id = refs.get_index_of(r.name()).ok_or("unknown reference")?;
+        let length = refs[id].length().get();
+        let range = r.interval();
+        regions.push((
+            id,
+            range.start().map_or(1, usize::from) as u64,
+            range.end().map_or(length, |p| p.get().min(length)) as u64,
+        ));
     } else {
         regions.extend(
             refs.values()
@@ -457,69 +374,67 @@ fn sub_depth(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
         merged.push((id, a, b));
     }
-    let mut temp = None;
-    let sink: Box<dyn Write> = if let Some(path) = output.filter(|p| *p != "-") {
-        let path = Path::new(path);
-        if path.try_exists()? {
-            for p in [Some(input), bed, reference].into_iter().flatten() {
-                if same_file::is_same_file(path, p)? {
-                    return Err("output aliases input".into());
+    let print = |sink: &mut dyn Write| -> std::io::Result<()> {
+        let mut out = BufWriter::new(sink);
+        for (id, start, end) in merged {
+            let chrom = refs
+                .get_index(id)
+                .and_then(|(name, _)| std::str::from_utf8(name).ok())
+                .ok_or_else(|| std::io::Error::other("invalid reference name"))?;
+            for lo in (start..=end).step_by(1000000) {
+                let (pos, depth) = if cram {
+                    rubam::cram::depths(
+                        input,
+                        reference,
+                        chrom,
+                        lo,
+                        (lo + 999999).min(end),
+                        1,
+                        mapq,
+                        bq,
+                        if max == 0 { u32::MAX } else { max },
+                    )?
+                } else {
+                    rubam::depth::compute_depths_native(
+                        input,
+                        chrom,
+                        lo,
+                        (lo + 999999).min(end),
+                        1,
+                        mapq,
+                        bq,
+                        if max == 0 { u32::MAX } else { max },
+                        threads,
+                    )
+                    .map_err(std::io::Error::other)?
+                };
+                for (p, d) in pos.into_iter().zip(depth) {
+                    if zero || d > 0 {
+                        writeln!(out, "{chrom}\t{p}\t{d}")?;
+                    }
                 }
             }
         }
-        let f = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
-        let file = f.reopen()?;
-        temp = Some((f, path));
-        Box::new(file)
-    } else {
-        Box::new(std::io::stdout())
+        out.flush()
     };
-    let mut out = BufWriter::new(sink);
-    for (id, start, end) in merged {
-        let chrom =
-            std::str::from_utf8(refs.get_index(id).ok_or("invalid reference ID")?.0.as_ref())?;
-        for lo in (start..=end).step_by(1000000) {
-            let (pos, depth) = if cram {
-                rubam::cram::depths(
-                    input,
-                    reference,
-                    chrom,
-                    lo,
-                    (lo + 999999).min(end),
-                    1,
-                    mapq,
-                    bq,
-                    if max == 0 { u32::MAX } else { max },
-                )?
-            } else {
-                rubam::depth::compute_depths_native(
-                    input,
-                    chrom,
-                    lo,
-                    (lo + 999999).min(end),
-                    1,
-                    mapq,
-                    bq,
-                    if max == 0 { u32::MAX } else { max },
-                    threads,
-                )?
-            };
-            for (p, d) in pos.into_iter().zip(depth) {
-                if zero || d > 0 {
-                    writeln!(out, "{chrom}\t{p}\t{d}")?;
+    match output.filter(|p| *p != "-") {
+        None => print(&mut std::io::stdout())?,
+        Some(path) => {
+            let path = Path::new(path);
+            if path.try_exists()? {
+                for p in [Some(input), bed, reference].into_iter().flatten() {
+                    if same_file::is_same_file(path, p)? {
+                        return Err("output aliases input".into());
+                    }
                 }
             }
+            rubam::common::publish(path, |file| print(file))?;
         }
-    }
-    out.flush()?;
-    drop(out);
-    if let Some((f, path)) = temp {
-        f.persist(path)?;
     }
     Ok(())
 }
 
-fn transform(cmd: &str, args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+fn transform(cmd: &str, args: &[String]) -> Outcome {
     use rubam::tools::transforms::*;
     const HELP:&str="fastq [-1 R1.fq [-2 R2.fq] [-s single.fq]] input.bam\nfasta [-o output.fa] input.bam\nreheader -o output.bam header.sam input.bam\nsplit -f pattern input.bam\nquickcheck [-u] input ...";
     if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
@@ -531,7 +446,10 @@ fn transform(cmd: &str, args: &[String]) -> Result<(), Box<dyn std::error::Error
     let mut unmapped = false;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
-        let mut value = || it.next().map(String::as_str).ok_or("missing option value");
+        let mut value = || match it.next() {
+            Some(v) => Ok(v.as_str()),
+            None => usage(format!("option {arg} needs a value")),
+        };
         match (cmd, arg.as_str()) {
             ("fastq", "-1") | ("fastq" | "fasta" | "reheader", "-o") | ("split", "-f") => {
                 output = Some(value()?)
@@ -540,25 +458,28 @@ fn transform(cmd: &str, args: &[String]) -> Result<(), Box<dyn std::error::Error
             ("fastq", "-s") => single = Some(value()?),
             ("quickcheck", "-u") => unmapped = true,
             (_, s) if !s.starts_with('-') => files.push(s),
-            _ => return Err(HELP.into()),
+            _ => return usage(HELP),
         }
     }
     match (cmd, files.as_slice()) {
         ("quickcheck", [_, ..]) => {
             if files.iter().any(|p| !quickcheck(p, unmapped)) {
-                return Err("invalid or incomplete input".into());
+                return Err(Failure::Run("invalid or incomplete input".into()));
             }
         }
         ("fasta" | "fastq", [input]) => {
             export_reads(input, output, second, single, cmd == "fastq")?;
         }
         ("reheader", [header, input]) => {
-            reheader(input, header, output.ok_or(HELP)?)?;
+            let Some(output) = output else {
+                return usage(HELP);
+            };
+            reheader(input, header, output)?;
         }
         ("split", [input]) => {
             split(input, output.unwrap_or("%*_%#.bam"), "RG")?;
         }
-        _ => return Err(HELP.into()),
+        _ => return usage(HELP),
     }
     Ok(())
 }

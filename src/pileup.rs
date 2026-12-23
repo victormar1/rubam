@@ -9,7 +9,7 @@ use pyo3::exceptions::{PyIOError, PyValueError};
 use pyo3::prelude::*;
 use rayon::prelude::*;
 
-use crate::common::{open_indexed, read_header_indexed, validate_chrom};
+use crate::common::{open_indexed, read_header_indexed, validate_chrom, BaseFilter};
 
 /// Per-position counts for each nucleotide.
 ///
@@ -35,7 +35,7 @@ use crate::common::{open_indexed, read_header_indexed, validate_chrom};
     flag_filter = 0x704,
     *, reference_filename=None, max_memory=None,
 ))]
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::too_many_arguments)]
 pub fn pileup_bases(
     bam_path: &str,
     chromosome: &str,
@@ -49,7 +49,25 @@ pub fn pileup_bases(
     flag_filter: u16,
     reference_filename: Option<&str>,
     max_memory: Option<u64>,
-) -> PyResult<(
+) -> PyResult<BaseColumns> {
+    counts(
+        bam_path,
+        chromosome,
+        start,
+        end,
+        step,
+        min_mapq,
+        BaseFilter::samtools(min_bq),
+        max_depth,
+        num_threads,
+        flag_filter,
+        reference_filename,
+        max_memory,
+    )
+}
+
+/// `(positions, a, c, g, t, n, depth)`.
+type BaseColumns = (
     Vec<u64>,
     Vec<u32>,
     Vec<u32>,
@@ -57,7 +75,23 @@ pub fn pileup_bases(
     Vec<u32>,
     Vec<u32>,
     Vec<u32>,
-)> {
+);
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn counts(
+    bam_path: &str,
+    chromosome: &str,
+    start: u64,
+    end: u64,
+    step: u64,
+    min_mapq: u8,
+    bq: BaseFilter,
+    max_depth: usize,
+    num_threads: usize,
+    flag_filter: u16,
+    reference_filename: Option<&str>,
+    max_memory: Option<u64>,
+) -> PyResult<BaseColumns> {
     crate::common::check_budget(start, end, step, 56, max_memory)?;
     if start == 0 || end < start {
         return Err(PyValueError::new_err(format!(
@@ -81,7 +115,7 @@ pub fn pileup_bases(
             start,
             end,
             min_mapq,
-            min_bq,
+            bq,
             flag_filter,
             |p, b| {
                 if !(start..=end).contains(&p) || !(p - start).is_multiple_of(step) {
@@ -144,7 +178,7 @@ pub fn pileup_bases(
                 start,
                 step,
                 min_mapq,
-                min_bq,
+                bq,
                 max_depth,
                 hi - lo,
                 flag_filter,
@@ -190,7 +224,7 @@ fn process_pileup_chunk(
     sample_origin: u64,
     step: u64,
     min_mapq: u8,
-    min_bq: u8,
+    bq: BaseFilter,
     max_depth: u32,
     chunk_len: usize,
     flag_filter: u16,
@@ -223,7 +257,7 @@ fn process_pileup_chunk(
         if record.flags().bits() & flag_filter != 0 {
             continue;
         }
-        let mapq_val = record.mapping_quality().map(|q| q.get()).unwrap_or(0);
+        let mapq_val = crate::common::mapq(record.mapping_quality());
         if mapq_val < min_mapq {
             continue;
         }
@@ -242,6 +276,7 @@ fn process_pileup_chunk(
 
         let qbytes: Vec<u8> = record.quality_scores().iter().collect();
         let sequence = record.sequence();
+        let bq = bq.for_bases(sequence.len());
         let cigar = record.cigar();
 
         for op_result in cigar.iter() {
@@ -268,8 +303,7 @@ fn process_pileup_chunk(
                         if (p - sample_origin) % step != 0 {
                             continue;
                         }
-                        let bq = qbytes.get(query_pos + k).copied().unwrap_or(0);
-                        if bq < min_bq {
+                        if !bq.pass(qbytes.get(query_pos + k)) {
                             continue;
                         }
                         let local_idx = ((p - chunk_start_pos) / step) as usize;

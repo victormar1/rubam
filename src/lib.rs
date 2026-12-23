@@ -4,19 +4,15 @@
 //!
 //!   - [`api`] — pure-Rust types ([`api::AlignmentFile`], [`api::AlignedSegment`],
 //!     [`api::Header`], [`api::Cigar`], [`api::Aux`], [`api::Error`]). External
-//!     Rust crates (e.g. HARMOS) depend on these directly without pulling in
-//!     pyo3. Stable from v0.2.1.
+//!     Rust crates depend on these directly without pulling in pyo3.
 //!
 //!   - The `_rubam` Python extension module — pyo3-built classes for Python
 //!     (`rubam.AlignmentFile`, `rubam.AlignedSegment`, …) plus the original
 //!     batch helpers `get_depths`, `pileup_bases`, `count_reads`,
-//!     `flag_stats`. Stable from v0.2.0.
+//!     `flag_stats`, built with the `python` feature.
 //!
-//! Both surfaces produce identical output on the same input, validated by the
-//! existing pytest suite + the `tests/harmos_compat.rs` integration tests.
-//! v0.2.2 will refactor the pyo3 layer to delegate to [`api`] so the noodles
-//! call chain lives in one place; v0.2.1 keeps them as parallel implementations
-//! to minimize the change-set for the HARMOS integration window.
+//! [`tools`] holds the samtools and bcftools equivalents behind the
+//! `rubam-samtools` and `rubam-bcftools` executables.
 //!
 //! All BAM I/O goes through `noodles` — no `htslib`, no C dependency, builds
 //! natively on `x86_64-pc-windows-msvc` without WSL or vcpkg.

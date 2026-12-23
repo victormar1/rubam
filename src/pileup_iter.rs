@@ -61,6 +61,7 @@ pub(crate) fn overlapping_columns(
 ) -> PyResult<PileupIter> {
     use crate::common::{open_indexed, read_header_indexed, BamQuery, FLAG_FILTER_DEFAULT};
     use noodles::sam::alignment::record::cigar::op::Kind;
+    let bq = crate::common::BaseFilter::samtools(min_bq);
     let mut cols = std::collections::BTreeMap::new();
     let mut add = |p: usize, base: u8| {
         let c = cols.entry(p).or_insert_with(|| PileupColumn {
@@ -93,7 +94,7 @@ pub(crate) fn overlapping_columns(
             start as u64 + 1,
             end as u64,
             min_mapq,
-            min_bq,
+            bq,
             FLAG_FILTER_DEFAULT,
             |p, b| add(p as usize - 1, b),
         )?;
@@ -104,7 +105,7 @@ pub(crate) fn overlapping_columns(
 
         while let Some(record) = query.read()? {
             if record.flags().bits() & FLAG_FILTER_DEFAULT != 0
-                || record.mapping_quality().map_or(0, |m| m.get()) < min_mapq
+                || crate::common::mapq(record.mapping_quality()) < min_mapq
             {
                 continue;
             }
@@ -115,13 +116,14 @@ pub(crate) fn overlapping_columns(
             let mut q = 0;
             let qualities: Vec<_> = record.quality_scores().iter().collect();
             let sequence = record.sequence();
+            let bq = bq.for_bases(sequence.len());
             for op in record.cigar().iter() {
                 let op = op?;
                 let n = op.len();
                 match op.kind() {
                     Kind::Match | Kind::SequenceMatch | Kind::SequenceMismatch => {
                         for i in 0..n {
-                            if qualities.get(q + i).copied().unwrap_or(0) < min_bq {
+                            if !bq.pass(qualities.get(q + i)) {
                                 continue;
                             }
                             add(r + i, sequence.get(q + i).unwrap_or(b'N'));

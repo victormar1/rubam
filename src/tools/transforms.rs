@@ -1,7 +1,7 @@
 //! File conversions for the Python and standalone samtools surfaces.
 use super::merge::{check_eof, check_input, validate_record};
-use crate::common::open_streaming;
-use noodles::{bam, cram, sam};
+use crate::common::{open_streaming, read_header_streaming};
+use noodles::{bam, sam};
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
 use sam::alignment::{
@@ -27,10 +27,10 @@ pub fn quickcheck(input: &str, allow_unmapped: bool) -> bool {
         file.read_exact(&mut magic)?;
         if &magic == b"CRAM" {
             crate::cram::check_file(&mut file, true)?;
-            cram::io::Reader::new(file).read_header()
+            crate::cram::read_header(&mut file)
         } else {
             check_eof(input)?;
-            open_streaming(input)?.read_header()
+            read_header_streaming(&mut open_streaming(input)?)
         }
     }
     check(input).is_ok_and(|h| allow_unmapped || !h.reference_sequences().is_empty())
@@ -52,7 +52,7 @@ impl Staged {
         }
         Ok(Self {
             path: path.to_owned(),
-            file: NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?,
+            file: crate::common::staged(path)?,
         })
     }
     fn publish(self) -> io::Result<()> {
@@ -86,7 +86,7 @@ pub fn reheader(input: &str, header: &str, output: &str) -> io::Result<u64> {
     };
     let replacement: sam::Header = text.parse().map_err(|_| invalid("invalid SAM header"))?;
     let mut reader = open_streaming(input)?;
-    let old = reader.read_header()?;
+    let old = read_header_streaming(&mut reader)?;
     if !old
         .reference_sequences()
         .iter()
@@ -102,7 +102,7 @@ pub fn reheader(input: &str, header: &str, output: &str) -> io::Result<u64> {
     }
     let file = Staged::new(Path::new(output))?;
     let mut writer = bam::io::Writer::new(file.file.reopen()?);
-    writer.write_header(&replacement)?;
+    crate::common::write_bam_header(writer.get_mut(), &replacement)?;
     let mut count = 0;
     let mut rec = RecordBuf::default();
     while reader.read_record_buf(&old, &mut rec)? != 0 {
@@ -130,7 +130,7 @@ pub fn split(input: &str, output_pattern: &str, by: &str) -> io::Result<Vec<Stri
     }
     check_eof(input)?;
     let mut reader = open_streaming(input)?;
-    let header = reader.read_header()?;
+    let header = read_header_streaming(&mut reader)?;
     if header.read_groups().is_empty() {
         return Err(invalid("no read groups declared"));
     }
@@ -166,7 +166,7 @@ pub fn split(input: &str, output_pattern: &str, by: &str) -> io::Result<Vec<Stri
         let mut h = header.clone();
         h.read_groups_mut().retain(|k, _| k == key);
         let mut w = bam::io::Writer::new(stage.file.reopen()?);
-        w.write_header(&h)?;
+        crate::common::write_bam_header(w.get_mut(), &h)?;
         writers.push((w, h));
         paths.push(path);
         files.push(stage);
@@ -291,7 +291,7 @@ pub fn export_reads(
     }
     check_eof(input)?;
     let mut reader = open_streaming(input)?;
-    let header = reader.read_header()?;
+    let header = read_header_streaming(&mut reader)?;
     let mut files = vec![];
     let mut sinks = vec![];
     for path in [first, second, single].into_iter().flatten() {

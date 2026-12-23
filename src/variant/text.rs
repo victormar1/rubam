@@ -2,7 +2,7 @@
 //! A contig may span any number of blocks. No index or per-worker file open.
 use super::{
     parallel::{Batch, Recycle},
-    Source,
+    Percent, Source,
 };
 use noodles::vcf;
 use std::{
@@ -46,7 +46,7 @@ impl Worker {
         let (recycle, returned) = sync_channel::<RecordBuf>(2 * size);
         let handle = thread::Builder::new().spawn(move || {
             while let Ok(block) = blocks.recv() {
-                let mut parser = vcf::io::Reader::new(&block.bytes[..]);
+                let mut parser = vcf::io::Reader::new(Percent::new(&block.bytes[..]));
                 let mut batch = Vec::with_capacity(block.ends.len());
                 for end in block.ends {
                     let mut record = returned.try_recv().unwrap_or_default();
@@ -114,15 +114,19 @@ impl Text {
         let mut ends = Vec::with_capacity(self.size);
         while ends.len() < self.size && bytes.len() < 1024 * 1024 {
             let result = match source {
-                Source::Bgzf(r) => r
-                    .get_mut()
-                    .read_until(b'\n', &mut bytes)
-                    .map(|n| (n, u64::from(r.get_ref().virtual_position()))),
+                Source::Bgzf(r) => {
+                    let input = r.get_mut().get_mut();
+                    input
+                        .read_until(b'\n', &mut bytes)
+                        .map(|n| (n, u64::from(input.virtual_position())))
+                }
                 Source::Gzip(r) => r
+                    .get_mut()
                     .get_mut()
                     .read_until(b'\n', &mut bytes)
                     .map(|n| (n, self.offset + n as u64)),
                 Source::Plain(r) => r
+                    .get_mut()
                     .get_mut()
                     .read_until(b'\n', &mut bytes)
                     .map(|n| (n, self.offset + n as u64)),

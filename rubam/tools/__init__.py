@@ -66,7 +66,7 @@ def idxstats(input: str):
 
 
 def faidx(input: str, *, region: str | None = None):
-    """samtools faidx equivalent. Writes .fai if missing.
+    """samtools faidx equivalent. Without a region, rebuilds the .fai.
 
     If region (chr:start-end, 1-based inclusive) is given, returns the
     subsequence as a string. Otherwise returns None.
@@ -75,7 +75,7 @@ def faidx(input: str, *, region: str | None = None):
 
 
 def calmd(input: str, reference: str, *, output: str):
-    """samtools calmd port. v0.2 emits NM only; MD lands in v0.2.x."""
+    """Recompute NM and MD. Equivalent to `samtools calmd -b`."""
     _calmd(input, reference, output=output)
 
 

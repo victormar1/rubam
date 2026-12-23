@@ -2,14 +2,18 @@
 #![deny(clippy::unwrap_used)]
 //! `rubam bcftools <subcommand>` shadow CLI.
 //!
-//! Mirrors a subset of the bcftools CLI for drop-in replacement. Each
-//! subcommand dispatches to a function in `rubam::tools::bcftools::<subcmd>`.
-//! The 7 subcommands wired here cover Phase B of `paper/PLAN_v0.3.md`.
+//! Mirrors a subset of the bcftools CLI. Each subcommand dispatches to a
+//! function in `rubam::tools::bcftools::<subcmd>`. Unknown or incomplete
+//! options are errors.
 
 use std::env;
 use std::path::Path;
 
-use rubam::tools::bcftools;
+#[path = "support/args.rs"]
+mod args;
+
+use args::{exit_code, options, usage, Failure, Outcome};
+use rubam::tools::bcftools::{self, view::OutputFormat};
 
 fn print_top_help() {
     eprintln!(
@@ -34,7 +38,7 @@ fn main() {
     }
     let sub = &args[0];
     let rest = &args[1..];
-    let rc = match sub.as_str() {
+    let outcome = match sub.as_str() {
         "view" => sub_view(rest),
         "norm" => sub_norm(rest),
         "concat" => sub_concat(rest),
@@ -43,495 +47,212 @@ fn main() {
         "sort" => sub_sort(rest),
         "stats" => sub_stats(rest),
         other => {
-            eprintln!("rubam-bcftools: unknown subcommand {other:?}");
             print_top_help();
-            2
+            usage(format!("unknown subcommand {other:?}"))
         }
     };
-    std::process::exit(rc);
+    std::process::exit(exit_code(sub, outcome));
 }
 
-/// Tag-based representation of -O so the CLI is uncoupled from any tool's
-/// concrete `OutputFormat` enum (each subcommand defines its own copy).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FormatTag {
-    Vcf,
-    VcfGz,
-    Bcf,
+/// Destination given with `-o`, and its format from `-O` or its extension.
+#[derive(Default)]
+struct Output<'a> {
+    path: Option<&'a str>,
+    format: Option<OutputFormat>,
 }
 
-fn parse_format(s: &str) -> Result<FormatTag, i32> {
-    match s {
-        "v" | "vcf" => Ok(FormatTag::Vcf),
-        "z" | "vcf.gz" => Ok(FormatTag::VcfGz),
-        "b" | "bcf" => Ok(FormatTag::Bcf),
-        _ => {
-            eprintln!("unknown -O output type {s:?} (use v|z|b)");
-            Err(2)
+impl<'a> Output<'a> {
+    const LONG: [(&'static str, char); 2] = [("output", 'o'), ("output-type", 'O')];
+
+    fn set(&mut self, option: char, value: &'a str) -> Outcome {
+        if option == 'o' {
+            self.path = Some(value);
+            return Ok(());
+        }
+        // Compression levels are accepted and ignored
+        let kind = value.trim_end_matches(|c: char| c.is_ascii_digit());
+        self.format = Some(match OutputFormat::from_str(kind) {
+            Some(format) => format,
+            None if kind == "u" => OutputFormat::Bcf,
+            None => return usage(format!("unknown output type {value:?} (use v|z|b)")),
+        });
+        Ok(())
+    }
+
+    fn get(&self) -> Result<(&'a Path, OutputFormat), Failure> {
+        let Some(path) = self.path.filter(|p| *p != "-").map(Path::new) else {
+            return usage("an output file is required (-o OUTPUT)");
+        };
+        let format = self.format.unwrap_or_else(|| OutputFormat::from_path(path));
+        Ok((path, format))
+    }
+}
+
+fn with_output<'n>(names: &[(&'n str, char)]) -> Vec<(&'n str, char)> {
+    names.iter().copied().chain(Output::LONG).collect()
+}
+
+fn one<'a>(files: &[&'a str]) -> Result<&'a str, Failure> {
+    match files {
+        [input] => Ok(input),
+        [] => usage("missing INPUT"),
+        _ => usage("expected a single INPUT"),
+    }
+}
+
+fn sub_view(args: &[String]) -> Outcome {
+    let long = with_output(&[
+        ("region", 'r'),
+        ("regions", 'r'),
+        ("samples", 's'),
+        ("header-only", 'h'),
+        ("no-header", 'H'),
+    ]);
+    let (opts, files) = options(args, "hH", "rsoO", &long)?;
+    let mut output = Output::default();
+    let (mut region, mut samples) = (None, None);
+    let (mut header_only, mut no_header) = (false, false);
+    for (c, v) in opts {
+        match c {
+            'r' => region = Some(v),
+            's' => samples = Some(v.split(',').map(String::from).collect::<Vec<_>>()),
+            'h' => header_only = true,
+            'H' => no_header = true,
+            _ => output.set(c, v)?,
         }
     }
-}
-
-fn to_view_fmt(t: FormatTag) -> bcftools::view::OutputFormat {
-    match t {
-        FormatTag::Vcf => bcftools::view::OutputFormat::Vcf,
-        FormatTag::VcfGz => bcftools::view::OutputFormat::VcfGz,
-        FormatTag::Bcf => bcftools::view::OutputFormat::Bcf,
-    }
-}
-
-fn to_sort_fmt(t: FormatTag) -> bcftools::sort::OutputFormat {
-    match t {
-        FormatTag::Vcf => bcftools::sort::OutputFormat::Vcf,
-        FormatTag::VcfGz => bcftools::sort::OutputFormat::VcfGz,
-        FormatTag::Bcf => bcftools::sort::OutputFormat::Bcf,
-    }
-}
-
-fn to_concat_fmt(t: FormatTag) -> bcftools::concat::OutputFormat {
-    match t {
-        FormatTag::Vcf => bcftools::concat::OutputFormat::Vcf,
-        FormatTag::VcfGz => bcftools::concat::OutputFormat::VcfGz,
-        FormatTag::Bcf => bcftools::concat::OutputFormat::Bcf,
-    }
-}
-
-fn to_norm_fmt(t: FormatTag) -> bcftools::norm::OutputFormat {
-    match t {
-        FormatTag::Vcf => bcftools::norm::OutputFormat::Vcf,
-        FormatTag::VcfGz => bcftools::norm::OutputFormat::VcfGz,
-        FormatTag::Bcf => bcftools::norm::OutputFormat::Bcf,
-    }
-}
-
-fn sub_view(args: &[String]) -> i32 {
-    let mut input: Option<String> = None;
-    let mut region: Option<String> = None;
-    let mut samples: Option<Vec<String>> = None;
-    let mut output: Option<String> = None;
-    let mut format_str = String::from("v");
-    let mut header_only = false;
-    let mut no_header = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-r" | "--region" => {
-                region = args.get(i + 1).cloned();
-                if region.is_none() {
-                    eprintln!("view: -r needs an argument");
-                    return 2;
-                }
-                i += 2;
-            }
-            "-s" | "--samples" => {
-                let Some(s) = args.get(i + 1) else {
-                    eprintln!("view: -s needs an argument");
-                    return 2;
-                };
-                samples = Some(s.split(',').map(String::from).collect());
-                i += 2;
-            }
-            "-o" | "--output" => {
-                output = args.get(i + 1).cloned();
-                if output.is_none() {
-                    eprintln!("view: -o needs an argument");
-                    return 2;
-                }
-                i += 2;
-            }
-            "-O" | "--output-type" => {
-                format_str = args.get(i + 1).cloned().unwrap_or_default();
-                i += 2;
-            }
-            "-h" | "--header-only" => {
-                header_only = true;
-                i += 1;
-            }
-            "-H" | "--no-header" => {
-                no_header = true;
-                i += 1;
-            }
-            x if !x.starts_with('-') => {
-                input = Some(x.to_string());
-                i += 1;
-            }
-            other => {
-                eprintln!("view: unknown arg {other}");
-                return 2;
-            }
-        }
-    }
-    let Some(input) = input else {
-        eprintln!("view: missing INPUT");
-        return 2;
-    };
-    let Some(output) = output else {
-        eprintln!("view: -o OUTPUT is required in v0.3");
-        return 2;
-    };
-    let format = match parse_format(&format_str) {
-        Ok(f) => to_view_fmt(f),
-        Err(rc) => return rc,
-    };
-    let samples_slice = samples.as_deref();
-    let out_path = Path::new(&output);
-    match bcftools::view::view_native(
-        &input,
-        region.as_deref(),
-        samples_slice,
-        Some(out_path),
+    let input = one(&files)?;
+    let (path, format) = output.get()?;
+    bcftools::view::view_native(
+        input,
+        region,
+        samples.as_deref(),
+        Some(path),
         format,
         header_only,
         no_header,
-    ) {
-        Ok(_) => 0,
-        Err(e) => {
-            eprintln!("view: {e}");
-            1
-        }
-    }
+    )?;
+    Ok(())
 }
 
-fn sub_norm(args: &[String]) -> i32 {
-    let mut input: Option<String> = None;
-    let mut output: Option<String> = None;
-    let mut format_str = String::from("v");
-    let mut multiallelic = String::new();
-    let mut reference: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-o" | "--output" => {
-                output = args.get(i + 1).cloned();
-                if output.is_none() {
-                    eprintln!("norm: -o needs an argument");
-                    return 2;
-                }
-                i += 2;
-            }
-            "-O" | "--output-type" => {
-                format_str = args.get(i + 1).cloned().unwrap_or_default();
-                i += 2;
-            }
-            "-m" => {
-                multiallelic = args.get(i + 1).cloned().unwrap_or_default();
-                i += 2;
-            }
-            "-f" | "--reference" => {
-                reference = args.get(i + 1).cloned();
-                if reference.is_none() {
-                    eprintln!("norm: -f needs a path");
-                    return 2;
-                }
-                i += 2;
-            }
-            x if !x.starts_with('-') => {
-                input = Some(x.to_string());
-                i += 1;
-            }
-            other => {
-                eprintln!("norm: unknown arg {other}");
-                return 2;
-            }
+fn sub_norm(args: &[String]) -> Outcome {
+    let long = with_output(&[
+        ("multiallelics", 'm'),
+        ("reference", 'f'),
+        ("fasta-ref", 'f'),
+    ]);
+    let (opts, files) = options(args, "", "mfoO", &long)?;
+    let mut output = Output::default();
+    let (mut split, mut reference) = (false, None);
+    for (c, v) in opts {
+        match c {
+            'm' if v == "-" => split = true,
+            'm' if v == "+" => return usage("joining sites (-m +) is not supported"),
+            'm' => return usage(format!("unknown value {v:?} for -m")),
+            'f' => reference = Some(Path::new(v)),
+            _ => output.set(c, v)?,
         }
     }
-    let Some(input) = input else {
-        eprintln!("norm: missing INPUT");
-        return 2;
-    };
-    let Some(output) = output else {
-        eprintln!("norm: -o OUTPUT is required");
-        return 2;
-    };
-    let format = match parse_format(&format_str) {
-        Ok(f) => to_norm_fmt(f),
-        Err(rc) => return rc,
-    };
-    let split = match multiallelic.as_str() {
-        "" | "-" => multiallelic == "-",
-        "+" => {
-            eprintln!("norm: -m + (join) lands in v0.3.x");
-            return 2;
-        }
-        other => {
-            eprintln!("norm: unknown -m {other:?}");
-            return 2;
-        }
-    };
-    let ref_path = reference.as_deref().map(Path::new);
-    match bcftools::norm::norm_native(&input, Path::new(&output), format, split, ref_path) {
-        Ok((in_n, out_n, la_n)) => {
-            eprintln!("norm: {in_n} in -> {out_n} out, {la_n} left-aligned");
-            0
-        }
-        Err(e) => {
-            eprintln!("norm: {e}");
-            1
-        }
-    }
+    let input = one(&files)?;
+    let (path, format) = output.get()?;
+    let (total, written, aligned) =
+        bcftools::norm::norm_native(input, path, format, split, reference)?;
+    eprintln!("norm: {total} in -> {written} out, {aligned} left-aligned");
+    Ok(())
 }
 
-fn sub_concat(args: &[String]) -> i32 {
-    let mut inputs: Vec<String> = Vec::new();
-    let mut output: Option<String> = None;
-    let mut format_str = String::from("v");
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-o" | "--output" => {
-                output = args.get(i + 1).cloned();
-                if output.is_none() {
-                    eprintln!("concat: -o needs an argument");
-                    return 2;
-                }
-                i += 2;
-            }
-            "-O" | "--output-type" => {
-                format_str = args.get(i + 1).cloned().unwrap_or_default();
-                i += 2;
-            }
-            x if !x.starts_with('-') => {
-                inputs.push(x.to_string());
-                i += 1;
-            }
-            other => {
-                eprintln!("concat: unknown arg {other}");
-                return 2;
-            }
-        }
+fn sub_concat(args: &[String]) -> Outcome {
+    let (opts, files) = options(args, "", "oO", &Output::LONG)?;
+    let mut output = Output::default();
+    for (c, v) in opts {
+        output.set(c, v)?;
     }
-    if inputs.len() < 2 {
-        eprintln!("concat: needs at least 2 inputs");
-        return 2;
+    if files.len() < 2 {
+        return usage("needs at least 2 inputs");
     }
-    let Some(output) = output else {
-        eprintln!("concat: -o OUTPUT is required");
-        return 2;
-    };
-    let format = match parse_format(&format_str) {
-        Ok(f) => to_concat_fmt(f),
-        Err(rc) => return rc,
-    };
-    match bcftools::concat::concat_native(&inputs, Path::new(&output), format) {
-        Ok(n) => {
-            eprintln!("concat: wrote {n} records");
-            0
-        }
-        Err(e) => {
-            eprintln!("concat: {e}");
-            1
-        }
-    }
+    let (path, format) = output.get()?;
+    let inputs: Vec<String> = files.into_iter().map(String::from).collect();
+    let n = bcftools::concat::concat_native(&inputs, path, format)?;
+    eprintln!("concat: wrote {n} records");
+    Ok(())
 }
 
-fn sub_query(args: &[String]) -> i32 {
-    let mut input: Option<String> = None;
-    let mut format: Option<String> = None;
-    let mut output: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-f" | "--format" => {
-                format = args.get(i + 1).cloned();
-                if format.is_none() {
-                    eprintln!("query: -f needs an argument");
-                    return 2;
-                }
-                i += 2;
-            }
-            "-o" | "--output" => {
-                output = args.get(i + 1).cloned();
-                if output.is_none() {
-                    eprintln!("query: -o needs an argument");
-                    return 2;
-                }
-                i += 2;
-            }
-            x if !x.starts_with('-') => {
-                input = Some(x.to_string());
-                i += 1;
-            }
-            other => {
-                eprintln!("query: unknown arg {other}");
-                return 2;
-            }
+fn sub_query(args: &[String]) -> Outcome {
+    let long = [("format", 'f'), ("output", 'o')];
+    let (opts, files) = options(args, "", "fo", &long)?;
+    let mut output = Output::default();
+    let mut format = None;
+    for (c, v) in opts {
+        match c {
+            'f' => format = Some(v),
+            _ => output.set(c, v)?,
         }
     }
-    let Some(input) = input else {
-        eprintln!("query: missing INPUT");
-        return 2;
-    };
+    let input = one(&files)?;
     let Some(format) = format else {
-        eprintln!("query: -f FORMAT is required");
-        return 2;
+        return usage("-f FORMAT is required");
     };
-    let Some(output) = output else {
-        eprintln!("query: -o OUTPUT is required in v0.3");
-        return 2;
-    };
-    match bcftools::query::query_native(&input, &format, Path::new(&output)) {
-        Ok(n) => {
-            eprintln!("query: emitted {n} records");
-            0
-        }
-        Err(e) => {
-            eprintln!("query: {e}");
-            1
-        }
-    }
+    let n = bcftools::query::query_native(input, format, output.get()?.0)?;
+    eprintln!("query: emitted {n} records");
+    Ok(())
 }
 
-fn sub_index(args: &[String]) -> i32 {
-    let mut input: Option<String> = None;
-    let mut csi = false;
+fn sub_index(args: &[String]) -> Outcome {
+    let long = [("csi", 'c'), ("tbi", 't'), ("force", 'f')];
+    let (opts, files) = options(args, "ctf", "", &long)?;
+    let mut kind = bcftools::index::IndexKind::Tbi;
     let mut force = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-c" | "--csi" => {
-                csi = true;
-                i += 1;
-            }
-            "-t" | "--tbi" => {
-                csi = false;
-                i += 1;
-            }
-            "-f" | "--force" => {
-                force = true;
-                i += 1;
-            }
-            x if !x.starts_with('-') => {
-                input = Some(x.to_string());
-                i += 1;
-            }
-            other => {
-                eprintln!("index: unknown arg {other}");
-                return 2;
-            }
+    for (c, _) in opts {
+        match c {
+            'c' => kind = bcftools::index::IndexKind::Csi,
+            't' => kind = bcftools::index::IndexKind::Tbi,
+            _ => force = true,
         }
     }
-    let Some(input) = input else {
-        eprintln!("index: missing INPUT");
-        return 2;
-    };
-    let kind = if csi {
-        bcftools::index::IndexKind::Csi
+    let path = bcftools::index::index_native(one(&files)?, kind, force)?;
+    eprintln!("index: wrote {}", path.display());
+    Ok(())
+}
+
+fn sub_sort(args: &[String]) -> Outcome {
+    let (opts, files) = options(args, "", "oO", &Output::LONG)?;
+    let mut output = Output::default();
+    for (c, v) in opts {
+        output.set(c, v)?;
+    }
+    let input = one(&files)?;
+    let (path, format) = output.get()?;
+    let n = bcftools::sort::sort_native(input, path, format)?;
+    eprintln!("sort: wrote {n} records");
+    Ok(())
+}
+
+fn sub_stats(args: &[String]) -> Outcome {
+    let (_, files) = options(args, "", "", &[])?;
+    let input = one(&files)?;
+    let s = bcftools::stats::stats_native(input)?;
+    println!("# rubam-bcftools stats");
+    println!("# input: {input}");
+    println!("total_records\t{}", s.total_records);
+    println!("no_alts\t{}", s.no_alts);
+    println!("snps\t{}", s.snps);
+    println!("indels\t{}", s.indels);
+    println!("mnps\t{}", s.mnps);
+    println!("complex\t{}", s.complex);
+    println!("transitions\t{}", s.transitions);
+    println!("transversions\t{}", s.transversions);
+    let ratio = if s.transversions == 0 {
+        0.0
     } else {
-        bcftools::index::IndexKind::Tbi
+        s.transitions as f64 / s.transversions as f64
     };
-    match bcftools::index::index_native(&input, kind, force) {
-        Ok(p) => {
-            eprintln!("index: wrote {}", p.display());
-            0
-        }
-        Err(e) => {
-            eprintln!("index: {e}");
-            1
-        }
+    println!("ts_tv_ratio\t{ratio:.4}");
+    println!("# per-sample (sample, hom_ref, het, hom_alt, missing)");
+    for (name, ss) in &s.samples {
+        println!(
+            "sample\t{name}\t{}\t{}\t{}\t{}",
+            ss.hom_ref, ss.het, ss.hom_alt, ss.missing
+        );
     }
-}
-
-fn sub_sort(args: &[String]) -> i32 {
-    let mut input: Option<String> = None;
-    let mut output: Option<String> = None;
-    let mut format_str = String::from("v");
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-o" | "--output" => {
-                output = args.get(i + 1).cloned();
-                if output.is_none() {
-                    eprintln!("sort: -o needs an argument");
-                    return 2;
-                }
-                i += 2;
-            }
-            "-O" | "--output-type" => {
-                format_str = args.get(i + 1).cloned().unwrap_or_default();
-                i += 2;
-            }
-            x if !x.starts_with('-') => {
-                input = Some(x.to_string());
-                i += 1;
-            }
-            other => {
-                eprintln!("sort: unknown arg {other}");
-                return 2;
-            }
-        }
-    }
-    let Some(input) = input else {
-        eprintln!("sort: missing INPUT");
-        return 2;
-    };
-    let Some(output) = output else {
-        eprintln!("sort: -o OUTPUT is required");
-        return 2;
-    };
-    let format = match parse_format(&format_str) {
-        Ok(f) => to_sort_fmt(f),
-        Err(rc) => return rc,
-    };
-    match bcftools::sort::sort_native(&input, Path::new(&output), format) {
-        Ok(n) => {
-            eprintln!("sort: wrote {n} records");
-            0
-        }
-        Err(e) => {
-            eprintln!("sort: {e}");
-            1
-        }
-    }
-}
-
-fn sub_stats(args: &[String]) -> i32 {
-    let mut input: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            x if !x.starts_with('-') => {
-                input = Some(x.to_string());
-                i += 1;
-            }
-            other => {
-                eprintln!("stats: unknown arg {other}");
-                return 2;
-            }
-        }
-    }
-    let Some(input) = input else {
-        eprintln!("stats: missing INPUT");
-        return 2;
-    };
-    match bcftools::stats::stats_native(&input) {
-        Ok(s) => {
-            println!("# rubam-bcftools stats");
-            println!("# input: {input}");
-            println!("total_records\t{}", s.total_records);
-            println!("snps\t{}", s.snps);
-            println!("indels\t{}", s.indels);
-            println!("mnps\t{}", s.mnps);
-            println!("complex\t{}", s.complex);
-            println!("transitions\t{}", s.transitions);
-            println!("transversions\t{}", s.transversions);
-            let ratio = if s.transversions == 0 {
-                0.0
-            } else {
-                s.transitions as f64 / s.transversions as f64
-            };
-            println!("ts_tv_ratio\t{:.4}", ratio);
-            println!("# per-sample (sample, hom_ref, het, hom_alt, missing)");
-            for (name, ss) in &s.samples {
-                println!(
-                    "sample\t{name}\t{}\t{}\t{}\t{}",
-                    ss.hom_ref, ss.het, ss.hom_alt, ss.missing
-                );
-            }
-            0
-        }
-        Err(e) => {
-            eprintln!("stats: {e}");
-            1
-        }
-    }
+    Ok(())
 }

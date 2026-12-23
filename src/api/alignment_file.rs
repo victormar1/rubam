@@ -24,6 +24,7 @@ impl AlignmentFile {
     /// a `.bai` / `.csi` index — HARMOS iterates linearly, no random access.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref().to_owned();
+        crate::common::warn_if_truncated(&path);
         let f: Box<dyn BufRead + Send> = Box::new(BufReader::new(File::open(&path)?));
         // bam::io::Reader::new wraps the inner reader in bgzf::io::Reader internally.
         let mut reader = bam::io::Reader::new(f);
@@ -102,13 +103,14 @@ impl AlignmentFile {
         &self.header
     }
 
-    /// Iterator over alignment records. Each item is `Result<AlignedSegment>`
-    /// so HARMOS can choose to ignore parse errors per-record (`.flatten()`)
-    /// or fail fast (`.collect::<Result<Vec<_>, _>>()`).
+    /// Iterator over alignment records. A read error is returned once and ends
+    /// the iteration: the stream position is unknown past it. Handle it rather
+    /// than calling `.flatten()`, which would hide a truncated input.
     pub fn records(&mut self) -> Records<'_> {
         Records {
             reader: &mut self.reader,
             header: &self.header,
+            done: false,
         }
     }
 }
@@ -117,17 +119,27 @@ impl AlignmentFile {
 pub struct Records<'a> {
     reader: &'a mut bam::io::Reader<noodles::bgzf::io::Reader<Box<dyn BufRead + Send>>>,
     header: &'a Header,
+    done: bool,
 }
 
 impl<'a> Iterator for Records<'a> {
     type Item = Result<AlignedSegment>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
         let mut record = bam::Record::default();
         match self.reader.read_record(&mut record) {
-            Ok(0) => None,
+            Ok(0) => {
+                self.done = true;
+                None
+            }
             Ok(_) => Some(Ok(AlignedSegment::new(record, self.header.clone()))),
-            Err(e) => Some(Err(Error::Io(e))),
+            Err(e) => {
+                self.done = true;
+                Some(Err(Error::Io(e)))
+            }
         }
     }
 }

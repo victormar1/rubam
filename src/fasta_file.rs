@@ -163,9 +163,9 @@ impl FastaFile {
         // syntax, 1-based inclusive) or from (reference, start, end) (pysam-style,
         // 0-based half-open).
         let parsed_region: Region = if let Some(r) = region {
-            r.parse().map_err(|_| {
-                PyValueError::new_err(format!("invalid region {r:?}: must be 'chrom:start-end'"))
-            })?
+            let known = |name: &[u8]| self.refs.iter().any(|n| n.as_bytes() == name);
+            crate::common::parse_region(r, known)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?
         } else {
             let contig = reference.ok_or_else(|| {
                 PyValueError::new_err("fetch() requires either `region=...` or `reference=...`")

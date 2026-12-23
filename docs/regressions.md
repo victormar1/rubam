@@ -1,5 +1,27 @@
 # Migration and regression register
 
+## From 0.4.0 to 0.4.1
+
+The versions up to 0.4.0 are affected. Run these again with 0.4.1:
+
+| Result | When it was wrong |
+| --- | --- |
+| Depth, counts, pileup and filtered BAMs with a minimum MAPQ | Reads with MAPQ 255 were left out, including every unique STAR alignment |
+| Depth and pileup with a minimum base quality | Reads without base qualities were left out |
+| `query_alignment_*` on reads with hard clips | Positions were shifted by the clip |
+| SAM text from `to_string`, records built with `from_dict` | Mate reference and tag types could change |
+| BCF written from a BCF, unless its header lists INFO, FILTER then FORMAT | Filters, INFO and genotype keys could take the name of another one |
+| `norm` output | Multi-allelic sites were not aligned, and split genotypes or PL could be wrong |
+| `view -r` output on variants | Deletions and structural variants starting before the region were left out |
+| `sort` output with undeclared contigs | Their records were mixed together |
+| `faidx` with a contig named like another one followed by a colon | The sequence came from the other contig |
+| `rubam-samtools view` with a `-q`, `-f` or `-F` value that is not a number | The filter was 0 |
+
+`rubam.view` returned the text of Python objects instead of SAM lines. Use
+`AlignmentFile.fetch` to get the records themselves.
+
+## From 0.3.13 to 0.4.0
+
 | Affected through 0.3.13 | Change in 0.4.0 | Regression test |
 | --- | --- | --- |
 | An incompatible BAM could move reads to another reference | Require identical ordered dictionaries, RG and PG definitions and sorted inputs. Reject invalid mate IDs, dangling tags and missing EOF. Preserve ties in input order. | `tests/test_stabilization.py`, `tests/test_tools_merge.py` and `tools::merge::tests` |

@@ -1,227 +1,146 @@
 //! `bcftools query` — format-string extraction.
 
-use std::fs::File;
-use std::io::{self, BufRead, BufWriter, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
-use noodles::bcf;
-use noodles::vcf;
+use noodles::vcf::{
+    self,
+    variant::{
+        record::samples::series::value::genotype::Phasing,
+        record_buf::samples::sample::value::{Array, Genotype, Value},
+        RecordBuf,
+    },
+};
 #[cfg(feature = "python")]
 use pyo3::exceptions::{PyIOError, PyValueError};
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
 
+use super::io::{variant_end, Input};
+
+fn invalid(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
 // ---------------------------------------------------------------------------
-// Token types
+// Format string
 // ---------------------------------------------------------------------------
 
-/// Top-level token in the format string.
+/// Piece of the format string.
 #[derive(Debug)]
-enum FormatToken {
-    /// Raw literal bytes (escape sequences already resolved: `\t`, `\n`).
+enum Token {
     Literal(String),
     Chrom,
     Pos,
+    End,
     Id,
     Ref,
     Alt,
     Qual,
     Filter,
-    /// `%INFO/KEY` → `Info("KEY")`.
+    /// `%INFO/KEY`, or `%KEY` if it is no FORMAT key of a sample loop
     Info(String),
-    /// `[...]` block — repeated once per sample.
-    SampleLoop(Vec<SampleSubToken>),
-}
-
-/// Sub-token inside a `[...]` sample loop.
-#[derive(Debug)]
-enum SampleSubToken {
-    Literal(String),
-    /// `%SAMPLE` → sample name.
+    /// `%SAMPLE` in a sample loop
     Sample,
-    /// Any other `%KEY` inside a sample loop → FORMAT field lookup.
-    Field(String),
+    /// `%TGT` in a sample loop: genotype written with alleles
+    Alleles,
+    /// `%KEY` in a sample loop
+    Format(String),
+    /// `%KEY{n}`, one value of a list, from 0
+    Item(Box<Token>, usize),
+    /// `[...]`, repeated once per sample
+    Samples(Vec<Token>),
 }
 
-// ---------------------------------------------------------------------------
-// Format string parser
-// ---------------------------------------------------------------------------
-
-/// Resolve `\t` / `\n` escape sequences in a literal chunk (kept for potential future use).
-#[allow(dead_code)]
-fn resolve_escapes(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.peek() {
-                Some('t') => {
-                    chars.next();
-                    out.push('\t');
-                }
-                Some('n') => {
-                    chars.next();
-                    out.push('\n');
-                }
-                _ => out.push('\\'),
-            }
-        } else {
-            out.push(c);
+/// Parse a format string. `%INFO/KEY` and FORMAT keys can be undeclared, and are
+/// then written as `.` where absent.
+fn parse_format(format: &str, header: &vcf::Header) -> io::Result<Vec<Token>> {
+    let mut chars = format.chars().peekable();
+    let mut tokens: Vec<Token> = Vec::new();
+    let mut samples: Option<Vec<Token>> = None;
+    let mut literal = String::new();
+    loop {
+        let next = chars.next();
+        if matches!(next, None | Some('%' | '[' | ']')) && !literal.is_empty() {
+            let text = Token::Literal(std::mem::take(&mut literal));
+            samples.as_mut().unwrap_or(&mut tokens).push(text);
         }
-    }
-    out
-}
-
-/// Parse a format string into a `Vec<FormatToken>`.
-///
-/// Raises an `io::Error` when nested `[...]` blocks are detected or when the
-/// format contains a `[` without a matching `]`.
-fn parse_format(fmt: &str) -> io::Result<Vec<FormatToken>> {
-    let mut tokens: Vec<FormatToken> = Vec::new();
-    let mut chars = fmt.chars().peekable();
-    let mut lit = String::new();
-
-    while let Some(c) = chars.next() {
-        match c {
-            // Escape sequences in literal context
-            '\\' => match chars.peek() {
-                Some('t') => {
-                    chars.next();
-                    lit.push('\t');
-                }
-                Some('n') => {
-                    chars.next();
-                    lit.push('\n');
-                }
-                _ => lit.push('\\'),
+        match next {
+            None => break,
+            Some('\\') => literal.push(match chars.next_if(|c| matches!(c, 't' | 'n')) {
+                Some('t') => '\t',
+                Some(_) => '\n',
+                None => '\\',
+            }),
+            Some('[') if samples.is_some() => {
+                return Err(invalid("nested [ ] blocks are not supported".into()));
+            }
+            Some('[') => samples = Some(Vec::new()),
+            Some(']') => match samples.take() {
+                Some(block) => tokens.push(Token::Samples(block)),
+                None => return Err(invalid("unexpected ']' outside a sample loop".into())),
             },
-
-            '%' => {
-                // Flush pending literal.
-                if !lit.is_empty() {
-                    tokens.push(FormatToken::Literal(lit.drain(..).collect()));
+            Some('%') => {
+                let mut name = String::new();
+                while let Some(c) =
+                    chars.next_if(|c| c.is_alphanumeric() || matches!(c, '_' | '/' | '.'))
+                {
+                    name.push(c);
                 }
-                // Collect identifier (alphanumeric + underscore + '/').
-                let mut ident = String::new();
-                while let Some(&nc) = chars.peek() {
-                    if nc.is_alphanumeric() || nc == '_' || nc == '/' {
-                        ident.push(nc);
-                        chars.next();
-                    } else {
-                        break;
-                    }
+                // A key can hold dots, but "%CHROM.%POS" is valid as well
+                let key = name.rsplit('/').next().unwrap_or(&name);
+                let declared =
+                    header.infos().contains_key(key) || header.formats().contains_key(key);
+                if let (false, Some((tag, rest))) = (declared, name.split_once('.')) {
+                    literal = format!(".{rest}");
+                    name = tag.to_owned();
                 }
-                let tok = match ident.as_str() {
-                    "CHROM" => FormatToken::Chrom,
-                    "POS" => FormatToken::Pos,
-                    "ID" => FormatToken::Id,
-                    "REF" => FormatToken::Ref,
-                    "ALT" => FormatToken::Alt,
-                    "QUAL" => FormatToken::Qual,
-                    "FILTER" => FormatToken::Filter,
-                    _ if ident.starts_with("INFO/") => {
-                        FormatToken::Info(ident["INFO/".len()..].to_string())
+                let mut token = parse_tag(&name, samples.is_some(), header)?;
+                if literal.is_empty() && chars.next_if_eq(&'{').is_some() {
+                    let mut index = String::new();
+                    while let Some(c) = chars.next_if(char::is_ascii_digit) {
+                        index.push(c);
                     }
-                    other => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!("unknown top-level placeholder %{other}"),
-                        ))
-                    }
-                };
-                tokens.push(tok);
+                    let list = matches!(token, Token::Info(_) | Token::Format(_) | Token::Alt);
+                    token = match (chars.next(), index.parse()) {
+                        (Some('}'), Ok(n)) if list => Token::Item(Box::new(token), n),
+                        _ => return Err(invalid(format!("invalid subscript after %{name}"))),
+                    };
+                }
+                samples.as_mut().unwrap_or(&mut tokens).push(token);
             }
-
-            '[' => {
-                // Flush pending literal.
-                if !lit.is_empty() {
-                    tokens.push(FormatToken::Literal(lit.drain(..).collect()));
-                }
-                // Collect everything until matching `]`, then parse as sub-tokens.
-                let mut inner = String::new();
-                for nc in chars.by_ref() {
-                    if nc == ']' {
-                        break;
-                    }
-                    if nc == '[' {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "nested [ ] blocks are not supported",
-                        ));
-                    }
-                    inner.push(nc);
-                }
-                tokens.push(FormatToken::SampleLoop(parse_sample_loop(&inner)?));
-            }
-
-            ']' => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "unexpected ']' outside a sample loop",
-                ));
-            }
-
-            other => lit.push(other),
+            Some(c) => literal.push(c),
         }
     }
-
-    if !lit.is_empty() {
-        tokens.push(FormatToken::Literal(lit));
+    if samples.is_some() {
+        return Err(invalid("missing ']' after a sample loop".into()));
     }
-
     Ok(tokens)
 }
 
-/// Parse the inner content of a `[...]` block into `SampleSubToken`s.
-fn parse_sample_loop(inner: &str) -> io::Result<Vec<SampleSubToken>> {
-    let mut sub: Vec<SampleSubToken> = Vec::new();
-    let mut chars = inner.chars().peekable();
-    let mut lit = String::new();
-
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => match chars.peek() {
-                Some('t') => {
-                    chars.next();
-                    lit.push('\t');
-                }
-                Some('n') => {
-                    chars.next();
-                    lit.push('\n');
-                }
-                _ => lit.push('\\'),
-            },
-
-            '%' => {
-                if !lit.is_empty() {
-                    sub.push(SampleSubToken::Literal(lit.drain(..).collect()));
-                }
-                let mut ident = String::new();
-                while let Some(&nc) = chars.peek() {
-                    if nc.is_alphanumeric() || nc == '_' {
-                        ident.push(nc);
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                }
-                let tok = if ident == "SAMPLE" {
-                    SampleSubToken::Sample
-                } else {
-                    SampleSubToken::Field(ident)
-                };
-                sub.push(tok);
-            }
-
-            other => lit.push(other),
-        }
+fn parse_tag(name: &str, in_samples: bool, header: &vcf::Header) -> io::Result<Token> {
+    let unknown = || Err(invalid(format!("unknown placeholder %{name}")));
+    if let Some(key) = name.strip_prefix("INFO/") {
+        return Ok(Token::Info(key.into()));
     }
-
-    if !lit.is_empty() {
-        sub.push(SampleSubToken::Literal(lit));
-    }
-
-    Ok(sub)
+    let format = name.strip_prefix("FORMAT/").unwrap_or(name);
+    Ok(match name {
+        "SAMPLE" if in_samples => Token::Sample,
+        "TGT" if in_samples => Token::Alleles,
+        _ if in_samples && header.formats().contains_key(format) => Token::Format(format.into()),
+        "CHROM" => Token::Chrom,
+        "POS" => Token::Pos,
+        "END" => Token::End,
+        "ID" => Token::Id,
+        "REF" => Token::Ref,
+        "ALT" => Token::Alt,
+        "QUAL" => Token::Qual,
+        "FILTER" => Token::Filter,
+        "" => return unknown(),
+        _ if header.infos().contains_key(name) => Token::Info(name.into()),
+        _ if in_samples => Token::Format(format.into()),
+        _ => return unknown(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -263,228 +182,135 @@ fn render_info_value(v: &vcf::variant::record_buf::info::field::Value) -> String
     }
 }
 
-/// Render a `record::samples::series::Value` (live/borrowed) as text.
-fn render_sample_value<'a>(v: vcf::variant::record::samples::series::Value<'a>) -> String {
-    use vcf::variant::record::samples::series::value::Array;
-    use vcf::variant::record::samples::series::Value;
+/// Render a FORMAT value as text.
+fn render_sample_value(v: &Value) -> String {
+    fn list<T>(values: &[Option<T>], text: impl Fn(&T) -> String) -> String {
+        let items = values.iter().map(|v| v.as_ref().map_or(".".into(), &text));
+        items.collect::<Vec<_>>().join(",")
+    }
     match v {
         Value::Integer(n) => n.to_string(),
-        Value::Float(f) => f.to_string(),
+        Value::Float(n) => n.to_string(),
         Value::Character(c) => c.to_string(),
-        Value::String(s) => s.to_string(),
-        Value::Genotype(gt) => {
-            // Render as "0/1", "./.", "1|0", etc.
-            let mut out = String::new();
-            for (i, r) in gt.iter().enumerate() {
-                if let Ok((allele_idx, phasing)) = r {
-                    use vcf::variant::record::samples::series::value::genotype::Phasing;
-                    let sep = if i == 0 {
-                        ""
-                    } else {
-                        match phasing {
-                            Phasing::Phased => "|",
-                            Phasing::Unphased => "/",
-                        }
-                    };
-                    let a = match allele_idx {
-                        Some(idx) => idx.to_string(),
-                        None => ".".to_string(),
-                    };
-                    out.push_str(sep);
-                    out.push_str(&a);
-                }
-            }
-            out
-        }
-        Value::Array(arr) => match arr {
-            Array::Integer(vals) => vals
-                .iter()
-                .map(|r| r.ok().flatten().map_or(".".to_string(), |n| n.to_string()))
-                .collect::<Vec<_>>()
-                .join(","),
-            Array::Float(vals) => vals
-                .iter()
-                .map(|r| r.ok().flatten().map_or(".".to_string(), |f| f.to_string()))
-                .collect::<Vec<_>>()
-                .join(","),
-            Array::Character(vals) => vals
-                .iter()
-                .map(|r| r.ok().flatten().map_or(".".to_string(), |c| c.to_string()))
-                .collect::<Vec<_>>()
-                .join(","),
-            Array::String(vals) => vals
-                .iter()
-                .map(|r| r.ok().flatten().map_or(".".to_string(), |s| s.to_string()))
-                .collect::<Vec<_>>()
-                .join(","),
-        },
+        Value::String(s) => s.clone(),
+        Value::Genotype(gt) => render_genotype(gt, |i| i.to_string()),
+        Value::Array(Array::Integer(v)) => list(v, i32::to_string),
+        Value::Array(Array::Float(v)) => list(v, f32::to_string),
+        Value::Array(Array::Character(v)) => list(v, char::to_string),
+        Value::Array(Array::String(v)) => list(v, String::clone),
     }
+}
+
+/// Render "0/1", "./.", "1|0" and so on.
+fn render_genotype(genotype: &Genotype, allele: impl Fn(usize) -> String) -> String {
+    let mut out = String::new();
+    for (i, a) in genotype.as_ref().iter().enumerate() {
+        if i > 0 {
+            out.push(match a.phasing() {
+                Phasing::Phased => '|',
+                Phasing::Unphased => '/',
+            });
+        }
+        match a.position() {
+            Some(position) => out.push_str(&allele(position)),
+            None => out.push('.'),
+        }
+    }
+    out
+}
+
+fn or_missing(text: String) -> String {
+    if text.is_empty() {
+        ".".into()
+    } else {
+        text
+    }
+}
+
+fn alt_text(alt: &Option<String>) -> &str {
+    alt.as_deref().unwrap_or(".")
 }
 
 // ---------------------------------------------------------------------------
 // Record expansion
 // ---------------------------------------------------------------------------
 
-/// Expand one `RecordBuf` record to text using the pre-parsed token list,
-/// and write to `out`.
-fn expand_record<W: Write>(
-    out: &mut W,
-    tokens: &[FormatToken],
-    record: &vcf::variant::RecordBuf,
+/// Write one record, or its part for one sample inside a sample loop.
+fn expand(
+    out: &mut dyn Write,
+    tokens: &[Token],
+    record: &RecordBuf,
     header: &vcf::Header,
+    sample: Option<usize>,
 ) -> io::Result<()> {
-    use noodles::vcf::variant::record::samples::Sample as _;
-    use noodles::vcf::variant::record::AlternateBases as _;
-    use noodles::vcf::variant::record::Filters as _;
-    use noodles::vcf::variant::record::Ids as _;
-
-    for tok in tokens {
-        match tok {
-            FormatToken::Literal(s) => out.write_all(s.as_bytes())?,
-
-            FormatToken::Chrom => {
-                out.write_all(record.reference_sequence_name().as_bytes())?;
+    let field = |key: &str| {
+        let sample = record.samples().get_index(sample?)?;
+        let column = sample.keys().as_ref().get_index_of(key)?;
+        sample.values().get(column)?.as_ref()
+    };
+    for token in tokens {
+        let text = match token {
+            Token::Literal(s) => s.clone(),
+            Token::Chrom => record.reference_sequence_name().to_owned(),
+            Token::Pos => record.variant_start().map_or(0, usize::from).to_string(),
+            Token::End => variant_end(header, record)?
+                .map_or(0, usize::from)
+                .to_string(),
+            Token::Id => {
+                let ids: Vec<_> = record.ids().as_ref().iter().map(String::as_str).collect();
+                or_missing(ids.join(";"))
             }
-
-            FormatToken::Pos => {
-                let pos = record.variant_start().map(|p| p.get()).unwrap_or(0);
-                write!(out, "{pos}")?;
+            Token::Ref => record.reference_bases().to_owned(),
+            Token::Alt => {
+                let alts = record.alternate_bases().as_ref().iter().map(alt_text);
+                or_missing(alts.collect::<Vec<_>>().join(","))
             }
-
-            FormatToken::Id => {
-                let ids: Vec<String> = record.ids().iter().map(|s| s.to_string()).collect();
-                if ids.is_empty() {
-                    out.write_all(b".")?;
-                } else {
-                    out.write_all(ids.join(";").as_bytes())?;
-                }
+            Token::Qual => record.quality_score().map_or(".".into(), |q| q.to_string()),
+            Token::Filter => {
+                let filters = record.filters().as_ref().iter().map(String::as_str);
+                or_missing(filters.collect::<Vec<_>>().join(";"))
             }
-
-            FormatToken::Ref => {
-                out.write_all(record.reference_bases().as_bytes())?;
-            }
-
-            FormatToken::Alt => {
-                let mut alts: Vec<String> = Vec::new();
-                for r in record.alternate_bases().iter() {
-                    alts.push(r?.unwrap_or(".").to_string());
-                }
-                if alts.is_empty() {
-                    out.write_all(b".")?;
-                } else {
-                    out.write_all(alts.join(",").as_bytes())?;
-                }
-            }
-
-            FormatToken::Qual => match record.quality_score() {
-                Some(q) => write!(out, "{q}")?,
-                None => out.write_all(b".")?,
+            Token::Info(key) => match record.info().get(key.as_str()) {
+                Some(Some(v)) => render_info_value(v),
+                _ => ".".into(),
             },
-
-            FormatToken::Filter => {
-                let mut filters: Vec<String> = Vec::new();
-                for r in record.filters().iter(header) {
-                    let f =
-                        r.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-                    filters.push(f.to_string());
-                }
-                if filters.is_empty() {
-                    out.write_all(b".")?;
-                } else {
-                    out.write_all(filters.join(";").as_bytes())?;
-                }
-            }
-
-            FormatToken::Info(key) => match record.info().get(key.as_str()) {
-                Some(Some(v)) => out.write_all(render_info_value(v).as_bytes())?,
-                _ => out.write_all(b".")?,
-            },
-
-            FormatToken::SampleLoop(sub_tokens) => {
-                let sample_names: Vec<&str> =
-                    header.sample_names().iter().map(String::as_str).collect();
-                let samples_data = record.samples();
-
-                for (sample_idx, sample_name) in sample_names.iter().enumerate() {
-                    // Get the sample object for this index.
-                    let sample_opt = samples_data.get(header, sample_name);
-
-                    for sub in sub_tokens {
-                        match sub {
-                            SampleSubToken::Literal(s) => out.write_all(s.as_bytes())?,
-
-                            SampleSubToken::Sample => {
-                                out.write_all(sample_name.as_bytes())?;
-                            }
-
-                            SampleSubToken::Field(field_key) => {
-                                let rendered = match &sample_opt {
-                                    None => ".".to_string(),
-                                    Some(sample) => {
-                                        // Walk FORMAT fields for this sample.
-                                        let mut found: Option<String> = None;
-                                        for r in sample.iter(header) {
-                                            match r {
-                                                Ok((k, Some(v))) if k == field_key.as_str() => {
-                                                    found = Some(render_sample_value(v));
-                                                    break;
-                                                }
-                                                Ok((k, None)) if k == field_key.as_str() => {
-                                                    found = Some(".".to_string());
-                                                    break;
-                                                }
-                                                _ => {}
-                                            }
-                                        }
-                                        found.unwrap_or_else(|| ".".to_string())
-                                    }
-                                };
-                                let _ = sample_idx; // suppress unused warning
-                                out.write_all(rendered.as_bytes())?;
-                            }
-                        }
+            Token::Sample => sample
+                .and_then(|i| header.sample_names().get_index(i))
+                .cloned()
+                .unwrap_or_default(),
+            Token::Format(key) => field(key).map_or(".".into(), render_sample_value),
+            Token::Alleles => match field("GT") {
+                Some(Value::Genotype(gt)) => render_genotype(gt, |i| match i.checked_sub(1) {
+                    None => record.reference_bases().to_owned(),
+                    Some(i) => {
+                        let alt = record.alternate_bases().as_ref().get(i);
+                        alt.map_or(".", alt_text).to_owned()
                     }
-                }
+                }),
+                _ => ".".into(),
+            },
+            Token::Item(list, n) => {
+                let mut text = Vec::new();
+                expand(
+                    &mut text,
+                    std::slice::from_ref(list),
+                    record,
+                    header,
+                    sample,
+                )?;
+                out.write_all(text.split(|&b| b == b',').nth(*n).unwrap_or(b"."))?;
+                continue;
             }
-        }
+            Token::Samples(block) => {
+                for i in 0..header.sample_names().len() {
+                    expand(out, block, record, header, Some(i))?;
+                }
+                continue;
+            }
+        };
+        out.write_all(text.as_bytes())?;
     }
     Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Input reader (mirrors sort.rs)
-// ---------------------------------------------------------------------------
-
-fn read_all_records(input: &str) -> io::Result<(vcf::Header, Vec<vcf::variant::RecordBuf>)> {
-    if input.to_ascii_lowercase().ends_with(".bcf") {
-        let f = super::repair::open_bcf(input)?;
-        let mut reader = bcf::io::Reader::new(f);
-        let header = reader.read_header()?;
-        let mut buf = vcf::variant::RecordBuf::default();
-        let mut records: Vec<vcf::variant::RecordBuf> = Vec::new();
-        loop {
-            match reader.read_record_buf(&header, &mut buf) {
-                Ok(0) => break,
-                Ok(_) => records.push(buf.clone()),
-                Err(e) => return Err(e),
-            }
-        }
-        Ok((header, records))
-    } else {
-        let mut reader: vcf::io::Reader<Box<dyn BufRead>> =
-            vcf::io::Reader::new(super::repair::open(std::path::Path::new(input))?);
-        let header = super::repair::read_header(reader.header_reader())?;
-        let mut buf = vcf::variant::RecordBuf::default();
-        let mut records: Vec<vcf::variant::RecordBuf> = Vec::new();
-        loop {
-            match reader.read_record_buf(&header, &mut buf) {
-                Ok(0) => break,
-                Ok(_) => records.push(buf.clone()),
-                Err(e) => return Err(e),
-            }
-        }
-        Ok((header, records))
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -493,23 +319,21 @@ fn read_all_records(input: &str) -> io::Result<(vcf::Header, Vec<vcf::variant::R
 
 /// Native query. Returns the number of records emitted.
 pub fn query_native(input: &str, format: &str, output: &Path) -> io::Result<usize> {
-    // 1. Parse the format string into tokens once.
-    let tokens = parse_format(format)?;
-
-    // 2. Read all records.
-    let (header, records) = read_all_records(input)?;
-
-    // 3. Open output.
-    let f = File::create(output)?;
-    let mut out = BufWriter::new(f);
-
-    // 4. Expand each record.
-    for record in &records {
-        expand_record(&mut out, &tokens, record, &header)?;
-    }
-
-    out.flush()?;
-    Ok(records.len())
+    crate::common::check_alias(input, output)?;
+    let mut source = Input::open(input)?;
+    let tokens = parse_format(format, &source.header)?;
+    let header = source.header.clone();
+    crate::common::publish(output, |file| {
+        let mut out = BufWriter::new(file);
+        let mut count = 0;
+        let mut record = RecordBuf::default();
+        while source.read(&mut record)? {
+            expand(&mut out, &tokens, &record, &header, None)?;
+            count += 1;
+        }
+        out.flush()?;
+        Ok(count)
+    })
 }
 
 // ---------------------------------------------------------------------------

@@ -174,6 +174,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         e
     })?;
 
+    if args.read_len == 0 || args.intron_min > args.intron_max {
+        return Err("--read-length must be positive and --intron-min <= --intron-max".into());
+    }
     let n_reads = (args.chrom_len * args.coverage as u64) / args.read_len as u64;
     eprintln!(
         "[synth] generating {} single-end reads ({}x cov over {} bp, read length {})",
@@ -201,14 +204,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         args.read_len as u64
     };
-    let max_start = args.chrom_len.saturating_sub(span_per_read) + 1;
-    if max_start < 1 {
+    if span_per_read > args.chrom_len {
         return Err(format!(
             "read_length+intron ({}) > chrom length ({})",
             span_per_read, args.chrom_len
         )
         .into());
     }
+    let max_start = args.chrom_len - span_per_read + 1;
     let mut rng = Xor::new(args.seed);
     let mut starts: Vec<u64> = (0..n_reads).map(|_| rng.range(max_start) + 1).collect();
     starts.sort_unstable();

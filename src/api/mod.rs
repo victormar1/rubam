@@ -1,6 +1,4 @@
-//! Pure-Rust public API. The pyo3 wrappers in `src/alignment.rs` etc. are
-//! built on top of these. External Rust crates (HARMOS, etc.) depend on
-//! these types directly without pulling in pyo3.
+//! Pure-Rust public API, usable without pyo3.
 
 pub mod aligned_segment;
 pub mod alignment_file;

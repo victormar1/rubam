@@ -1,6 +1,6 @@
-# rubam 0.4.0
+# rubam 0.4.1
 
-The Python package, native extension and Rust crate use version `0.4.0`.
+The Python package, native extension and Rust crate use version `0.4.1`.
 Check the loaded extension with `rubam.__version__`.
 
 ## Coordinates and file lifetime

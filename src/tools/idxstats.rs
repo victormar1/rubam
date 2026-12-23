@@ -37,7 +37,7 @@ pub fn idxstats<'py>(py: Python<'py>, input: &str) -> PyResult<Bound<'py, PyList
 
 /// Pure-Rust entry point used by the rubam-samtools shadow CLI in Phase C.
 /// Writes one tab-separated line per contig to `out`:
-/// `chrom\tlength\tmapped\tunmapped\n`.
+/// `chrom\tlength\tmapped\tunmapped\n`, then `*` for reads without coordinates.
 pub fn idxstats_native<W: Write>(input: &str, out: &mut W) -> std::io::Result<()> {
     let mut reader = open_indexed(input)?;
     let header = read_header_indexed(&mut reader)?;
@@ -56,5 +56,9 @@ pub fn idxstats_native<W: Write>(input: &str, out: &mut W) -> std::io::Result<()
             unmapped,
         )?;
     }
-    Ok(())
+    writeln!(
+        out,
+        "*\t0\t0\t{}",
+        index.unplaced_unmapped_record_count().unwrap_or(0)
+    )
 }

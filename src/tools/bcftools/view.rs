@@ -1,86 +1,89 @@
 //! `bcftools view` — region/sample filter + output.
 
 use std::collections::HashSet;
-use std::fs::File;
-use std::io::{self, BufWriter, Write};
+use std::io;
 use std::path::Path;
 
-use noodles::bcf;
-use noodles::bgzf;
 use noodles::vcf;
 
+pub use super::io::OutputFormat;
+use super::io::{variant_end, write_file, Input};
 #[cfg(feature = "python")]
-use pyo3::exceptions::{PyIOError, PyValueError};
+use pyo3::exceptions::PyIOError;
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
 
 // ---------------------------------------------------------------------------
-// Output format
+// Regions
 // ---------------------------------------------------------------------------
 
-/// Output format selector.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OutputFormat {
-    Vcf,
-    VcfGz,
-    Bcf,
+/// One `chr`, `chr:pos`, `chr:start-` or `chr:start-end`, 1-based inclusive.
+struct Interval {
+    name: String,
+    start: usize,
+    end: usize,
+    found: bool,
 }
 
-impl OutputFormat {
-    pub fn from_str(s: &str) -> Option<Self> {
-        match s {
-            "v" | "vcf" => Some(Self::Vcf),
-            "z" | "vcf.gz" => Some(Self::VcfGz),
-            "b" | "bcf" => Some(Self::Bcf),
-            _ => None,
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Region parsing
-// ---------------------------------------------------------------------------
-
-/// Parse `"chr:start-end"` (1-based inclusive) or `"chr"` (full contig).
-fn parse_region(s: &str) -> io::Result<(String, Option<(usize, usize)>)> {
-    if let Some((chrom, range)) = s.split_once(':') {
-        let (start_str, end_str) = range.split_once('-').ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "region must be chr:start-end")
-        })?;
-        let start: usize = start_str.parse().map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "region start not a number")
-        })?;
-        let end: usize = end_str
-            .parse()
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "region end not a number"))?;
-        Ok((chrom.to_string(), Some((start, end))))
-    } else {
-        Ok((s.to_string(), None))
-    }
-}
-
-/// Returns `true` if the record overlaps the region.
-fn record_in_region(
-    rec: &vcf::variant::RecordBuf,
-    chrom: &str,
-    range: Option<(usize, usize)>,
-) -> bool {
-    if rec.reference_sequence_name() != chrom {
-        return false;
-    }
-    if let Some((start, end)) = range {
-        // VCF POS is 1-based.
-        match rec.variant_start() {
-            Some(pos) => {
-                let p = pos.get();
-                // The variant overlaps [start, end] when p <= end and p >= start.
-                p >= start && p <= end
+/// Parse a comma-separated list. Contig declarations are optional in VCF, so an
+/// undeclared name is only an error if no record uses it.
+fn parse_regions(text: &str, header: &vcf::Header) -> io::Result<Vec<Interval>> {
+    let declared = |name: &str| header.contigs().contains_key(name);
+    let is_range = |s: &str| {
+        s.starts_with(|c: char| c.is_ascii_digit())
+            && s.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+    };
+    let parse = |item: &str| {
+        // Position 0, the telomere, belongs to the contig but not to a range
+        let whole = (item, 0, usize::MAX);
+        let (name, start, end) = match item.rsplit_once(':') {
+            _ if declared(item) => whole,
+            Some((name, range)) if is_range(range) => {
+                let (start, end) = match range.split_once('-') {
+                    None => (range, range),
+                    Some((start, "")) => (start, "18446744073709551615"),
+                    Some(bounds) => bounds,
+                };
+                let start = start.parse().ok().filter(|n| *n > 0)?;
+                (name, start, end.parse().ok()?)
             }
-            None => false,
-        }
-    } else {
-        true
+            Some((name, _)) if declared(name) => return None,
+            _ => whole,
+        };
+        (!name.is_empty() && start <= end).then(|| Interval {
+            found: declared(name),
+            name: name.into(),
+            start,
+            end,
+        })
+    };
+    text.split(',')
+        .map(|item| {
+            parse(item).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid region {item:?}, expected chrom:start-end, 1-based"),
+                )
+            })
+        })
+        .collect()
+}
+
+/// Whether the reference span of a record overlaps one of the regions.
+fn overlaps(
+    regions: &mut [Interval],
+    header: &vcf::Header,
+    record: &vcf::variant::RecordBuf,
+) -> io::Result<bool> {
+    let name = record.reference_sequence_name();
+    let start = record.variant_start().map_or(0, usize::from);
+    let end = variant_end(header, record)?.map_or(start, usize::from);
+    let mut keep = false;
+    for region in regions.iter_mut().filter(|r| r.name == name) {
+        region.found = true;
+        keep |= start <= region.end && region.start <= end;
     }
+    Ok(keep)
 }
 
 // ---------------------------------------------------------------------------
@@ -157,52 +160,10 @@ impl Projection {
 }
 
 // ---------------------------------------------------------------------------
-// Writer enum — avoids boxing and keeps try_finish() accessible
-// ---------------------------------------------------------------------------
-
-enum Writer {
-    Plain(vcf::io::Writer<BufWriter<File>>),
-    Bgzf(vcf::io::Writer<bgzf::io::Writer<BufWriter<File>>>),
-    Bcf(bcf::io::Writer<bgzf::io::Writer<BufWriter<File>>>),
-}
-
-impl Writer {
-    fn write_header(&mut self, header: &vcf::Header) -> io::Result<()> {
-        match self {
-            Self::Plain(w) => w.write_header(header),
-            Self::Bgzf(w) => w.write_header(header),
-            Self::Bcf(w) => w.write_header(header),
-        }
-    }
-
-    fn write_record(
-        &mut self,
-        header: &vcf::Header,
-        record: &vcf::variant::RecordBuf,
-    ) -> io::Result<()> {
-        use noodles::vcf::variant::io::Write as _;
-        match self {
-            Self::Plain(w) => w.write_variant_record(header, record),
-            Self::Bgzf(w) => w.write_variant_record(header, record),
-            Self::Bcf(w) => w.write_variant_record(header, record),
-        }
-    }
-
-    fn finish(self) -> io::Result<()> {
-        match self {
-            Self::Plain(mut w) => w.get_mut().flush(),
-            Self::Bgzf(w) => w.into_inner().finish()?.flush(),
-            Self::Bcf(w) => w.into_inner().finish()?.flush(),
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Core native function
 // ---------------------------------------------------------------------------
 
-/// Native (Rust-side) view. Returns the number of records written
-/// (excluding header). `output` must be provided in v0.3 (stdout is deferred).
+/// Native view. Returns the number of records written, excluding the header.
 #[allow(clippy::too_many_arguments)]
 pub fn view_native(
     input: &str,
@@ -213,94 +174,44 @@ pub fn view_native(
     header_only: bool,
     no_header: bool,
 ) -> io::Result<usize> {
-    let (source, mut next): (
-        _,
-        Box<dyn FnMut(&vcf::Header, &mut vcf::variant::RecordBuf) -> io::Result<usize>>,
-    ) = if input.to_ascii_lowercase().ends_with(".bcf") {
-        let mut reader = bcf::io::Reader::new(super::repair::open_bcf(input)?);
-        (
-            reader.read_header()?,
-            Box::new(move |h, r| reader.read_record_buf(h, r)),
-        )
-    } else {
-        let mut reader = vcf::io::Reader::new(super::repair::open(std::path::Path::new(input))?);
-        (
-            super::repair::read_header(reader.header_reader())?,
-            Box::new(move |h, r| reader.read_record_buf(h, r)),
-        )
-    };
-    let mut header = source.clone();
-    let source = if input.to_ascii_lowercase().ends_with(".bcf") {
-        source
-    } else {
-        super::vcf_read_header(source)
-    };
-    // 2. Parse region filter.
-    let region_filter: Option<(String, Option<(usize, usize)>)> =
-        region.map(parse_region).transpose()?;
-
-    // 3. Build sample-subset info (indices + modified header).
+    let invalid = |message: String| io::Error::new(io::ErrorKind::InvalidInput, message);
+    let output = output.ok_or_else(|| invalid("an output path is required".into()))?;
+    if no_header && format == OutputFormat::Bcf {
+        return Err(invalid("BCF needs its header".into()));
+    }
+    let mut source = Input::open(input)?;
+    let mut header = source.header.clone();
+    let mut regions = region.map(|r| parse_regions(r, &header)).transpose()?;
     let projection = samples
         .map(|keep| Projection::new(&mut header, keep))
         .transpose()?;
 
-    // 4. Open output writer (requires header to be final before opening).
-    let out_path = output.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "output path is required in v0.3",
-        )
-    })?;
-
-    if out_path.try_exists()? && same_file::is_same_file(input, out_path)? {
-        return Err(io::Error::other("output aliases input"));
-    }
-    let tmp = tempfile::NamedTempFile::new_in(out_path.parent().unwrap_or(Path::new(".")))?;
-    let mut writer: Writer = {
-        let f = tmp.reopen()?;
-        let buf = BufWriter::new(f);
-        match format {
-            OutputFormat::Vcf => Writer::Plain(vcf::io::Writer::new(buf)),
-            OutputFormat::VcfGz => Writer::Bgzf(vcf::io::Writer::new(bgzf::io::Writer::new(buf))),
-            OutputFormat::Bcf => Writer::Bcf(bcf::io::Writer::new(buf)),
-        }
-    };
-
-    // 5. Write header unless --no-header.
-    if !no_header {
-        writer.write_header(&header)?;
-    }
-
-    // 6. Return early if --header-only.
-    if header_only {
-        writer.finish()?;
-        tmp.persist(out_path)?;
-        return Ok(0);
-    }
-
-    // 7. Iterate records, apply filters, write.
-    let mut count = 0usize;
-    let mut rec = vcf::variant::RecordBuf::default();
-    while next(&source, &mut rec)? != 0 {
-        // Region filter.
-        if let Some((ref chrom, range)) = region_filter {
-            if !record_in_region(&rec, chrom, range) {
-                continue;
+    write_file(
+        &[input],
+        output,
+        format,
+        (!no_header).then_some(&header),
+        |writer| {
+            let mut count = 0;
+            let mut record = vcf::variant::RecordBuf::default();
+            while !header_only && source.read(&mut record)? {
+                if let Some(regions) = &mut regions {
+                    if !overlaps(regions, &header, &record)? {
+                        continue;
+                    }
+                }
+                if let Some(p) = &projection {
+                    p.apply(&mut record)?;
+                }
+                writer.write_record(&header, &record)?;
+                count += 1;
             }
-        }
-
-        // Sample subset.
-        if let Some(p) = &projection {
-            p.apply(&mut rec)?;
-        }
-
-        writer.write_record(&header, &rec)?;
-        count += 1;
-    }
-
-    writer.finish()?;
-    tmp.persist(out_path)?;
-    Ok(count)
+            if let Some(region) = regions.iter().flatten().find(|r| !r.found && !header_only) {
+                return Err(invalid(format!("unknown contig {:?}", region.name)));
+            }
+            Ok(count)
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -316,7 +227,7 @@ pub fn view_native(
     region = None,
     samples = None,
     output = None,
-    output_type = "v",
+    output_type = None,
     header_only = false,
     no_header = false,
 ))]
@@ -325,12 +236,11 @@ pub fn bcftools_view(
     region: Option<&str>,
     samples: Option<Vec<String>>,
     output: Option<&str>,
-    output_type: &str,
+    output_type: Option<&str>,
     header_only: bool,
     no_header: bool,
 ) -> PyResult<usize> {
-    let format = OutputFormat::from_str(output_type)
-        .ok_or_else(|| PyValueError::new_err(format!("unknown output_type {output_type:?}")))?;
+    let format = super::io::output_format(output_type, output.unwrap_or_default())?;
     let out_path = output.map(Path::new);
     view_native(
         input,

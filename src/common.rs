@@ -3,9 +3,12 @@
 //! Pure-Rust: returns `std::io::Result<_>`. The pyo3 wrappers translate
 //! to `PyIOError` / `PyValueError` at the FFI boundary.
 
+use std::collections::HashSet;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::num::NonZero;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use noodles::bam;
 use noodles::bgzf;
@@ -46,7 +49,227 @@ const BAM_MAGIC: &[u8; 4] = b"BAM\x01";
 pub type IndexedBamReader = bam::io::IndexedReader<bgzf::io::Reader<File>>;
 pub type StreamingBamReader = bam::io::Reader<bgzf::io::Reader<File>>;
 
+/// `chr`, `chr:start`, `chr:start-` or `chr:start-end`, 1-based inclusive, with
+/// optional thousands separators. Contig names may hold colons (HLA alleles),
+/// so a string that is entirely a known name is never split.
+#[doc(hidden)]
+pub fn parse_region(
+    text: &str,
+    known: impl Fn(&[u8]) -> bool,
+) -> io::Result<noodles::core::Region> {
+    use noodles::core::Region;
+    let invalid = |why: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid region {text:?}: {why}"),
+        )
+    };
+    if known(text.as_bytes()) {
+        return Ok(Region::new(text, ..));
+    }
+    let (name, range) = text
+        .rsplit_once(':')
+        .ok_or_else(|| invalid("unknown reference"))?;
+    if !known(name.as_bytes()) {
+        return Err(invalid("unknown reference"));
+    }
+    let range = range.replace(',', "");
+    let (start, end) = range.split_once('-').unwrap_or((&range, ""));
+    let bound = |s: &str, default: usize| {
+        if s.is_empty() {
+            return Ok(default);
+        }
+        s.parse()
+            .map_err(|_| invalid("expected chrom:start-end, 1-based"))
+    };
+    let (start, end) = (bound(start, 1)?, bound(end, usize::MAX)?);
+    if start == 0 || end < start {
+        return Err(invalid("expected 1 <= start <= end"));
+    }
+    Ok(Region::new(name, position(start)?..=position(end)?))
+}
+
+/// Region ending at the end of its contig at the latest: an index query refuses
+/// a bound that the index cannot represent.
+pub(crate) fn within_contig(
+    region: noodles::core::Region,
+    header: &noodles::sam::Header,
+) -> noodles::core::Region {
+    use noodles::core::Position;
+    let interval = region.interval();
+    let length = header.reference_sequences().get(region.name());
+    let Some(last) = length.and_then(|r| Position::new(r.length().get())) else {
+        return region;
+    };
+    let start = interval.start().unwrap_or(Position::MIN);
+    let end = interval.end().map_or(last, |end| end.min(last.max(start)));
+    noodles::core::Region::new(region.name().to_vec(), start..=end)
+}
+
+/// Raw MAPQ byte. noodles reports 255 (unavailable) as `None`, but samtools and
+/// htslib compare the stored value, and STAR writes 255 for unique alignments.
+pub(crate) fn mapq(q: Option<noodles::sam::alignment::record::MappingQuality>) -> u8 {
+    q.map_or(u8::MAX, |q| q.get())
+}
+
+/// Base-quality threshold. Missing qualities are stored as 0xff and pass in
+/// samtools, while pysam `count_coverage` drops them once a threshold is set.
+#[derive(Clone, Copy)]
+pub(crate) struct BaseFilter {
+    pub min: u8,
+    pub keep_missing: bool,
+}
+
+impl BaseFilter {
+    pub(crate) fn samtools(min: u8) -> Self {
+        Self {
+            min,
+            keep_missing: true,
+        }
+    }
+
+    /// A read without bases (`*`) has no quality to keep either.
+    pub(crate) fn for_bases(self, bases: usize) -> Self {
+        Self {
+            keep_missing: self.keep_missing && bases != 0,
+            ..self
+        }
+    }
+
+    pub(crate) fn pass(self, quality: Option<&u8>) -> bool {
+        quality.map_or(self.keep_missing || self.min == 0, |&q| q >= self.min)
+    }
+}
+
+/// Temporary file next to its destination. `tempfile` creates private files
+/// (0600), which must not leak into published outputs. The umask still applies.
+#[doc(hidden)]
+pub fn staged(target: &Path) -> io::Result<tempfile::NamedTempFile> {
+    let dir = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    builder.tempfile_in(dir)
+}
+
+/// Write a complete file, then expose it under its final name. A link keeps
+/// pointing to the file it names. Devices and pipes are written in place, since
+/// a rename would replace them.
+#[doc(hidden)]
+pub fn publish<T>(target: &Path, write: impl FnOnce(&mut File) -> io::Result<T>) -> io::Result<T> {
+    use io::ErrorKind::{NotFound, PermissionDenied};
+    // `/dev/stdout` can lead to a file that the shell keeps writing to
+    let device = cfg!(unix) && target.starts_with("/dev");
+    let current = match std::fs::metadata(target) {
+        Ok(m) if m.is_file() && !device => Some(m),
+        Err(e) if e.kind() == NotFound && !target.is_symlink() => None,
+        // Includes the Windows device names, which have no metadata
+        _ => return write(&mut File::create(target)?),
+    };
+    let mut real = target.to_owned();
+    if current.is_some() {
+        // A rename would also replace a write-protected file
+        File::options().write(true).open(target)?;
+        if target.is_symlink() {
+            real = std::fs::canonicalize(target)?;
+        }
+    }
+    let mut tmp = match staged(&real) {
+        // An existing file can be writable in a read-only directory.
+        Err(e) if current.is_some() && e.kind() == PermissionDenied => {
+            return write(&mut File::create(real)?);
+        }
+        result => result?,
+    };
+    let value = write(tmp.as_file_mut())?;
+    if let Some(m) = &current {
+        #[cfg(unix)]
+        tmp.as_file().set_permissions(m.permissions())?;
+        #[cfg(not(unix))]
+        let _ = m;
+        // The previous content is lost once the name moves
+        tmp.as_file().sync_all()?;
+    }
+    match tmp.persist(&real) {
+        // Windows cannot rename over a file that another handle keeps open.
+        Err(e) if current.is_some() && e.error.kind() == PermissionDenied => {
+            let mut complete = e.file.reopen()?;
+            complete.rewind()?;
+            io::copy(&mut complete, &mut File::create(real)?)?;
+        }
+        result => {
+            result?;
+        }
+    }
+    Ok(value)
+}
+
+/// Refuse to write over an input, including through a link or another spelling.
+pub(crate) fn check_alias(input: &str, target: &Path) -> io::Result<()> {
+    // The comparison opens both files, which would block on a named pipe
+    let regular = |path: &Path| std::fs::metadata(path).is_ok_and(|m| m.is_file());
+    if regular(target) && regular(Path::new(input)) && same_file::is_same_file(input, target)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "output aliases an input file",
+        ));
+    }
+    Ok(())
+}
+
+/// Terminal empty block of every complete BGZF file.
+pub(crate) const BGZF_EOF: [u8; 28] = [
+    31, 139, 8, 4, 0, 0, 0, 0, 0, 255, 6, 0, 66, 67, 2, 0, 27, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+pub(crate) fn has_bgzf_eof(file: &mut File) -> io::Result<bool> {
+    let mut end = [0; BGZF_EOF.len()];
+    if file.metadata()?.len() < end.len() as u64 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::End(-(end.len() as i64)))?;
+    file.read_exact(&mut end)?;
+    Ok(end == BGZF_EOF)
+}
+
+/// A BAM cut on a block boundary reads like a complete one. Warn like samtools,
+/// once per file, since parallel queries open the same path many times.
+pub(crate) fn warn_if_truncated(path: &Path) {
+    static SEEN: Mutex<Vec<(PathBuf, u64)>> = Mutex::new(Vec::new());
+    // Opening a named pipe here would take the data away from the reader
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return;
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return;
+    };
+    if !matches!(has_bgzf_eof(&mut file), Ok(false)) {
+        return;
+    }
+    let Ok(mut seen) = SEEN.lock() else {
+        return;
+    };
+    if !seen.iter().any(|(p, n)| p == path && *n == len) {
+        seen.push((path.to_owned(), len));
+        let _ = writeln!(
+            io::stderr(),
+            "rubam: BGZF EOF marker is absent, the input is probably truncated"
+        );
+    }
+}
+
 pub fn open_indexed(path: &str) -> io::Result<IndexedBamReader> {
+    warn_if_truncated(Path::new(path));
     bam::io::indexed_reader::Builder::default()
         .build_from_path(path)
         .map_err(|e| {
@@ -58,6 +281,7 @@ pub fn open_indexed(path: &str) -> io::Result<IndexedBamReader> {
 }
 
 pub fn open_streaming(path: &str) -> io::Result<StreamingBamReader> {
+    warn_if_truncated(Path::new(path));
     bam::io::reader::Builder.build_from_path(path).map_err(|e| {
         io::Error::new(
             io::ErrorKind::Other,
@@ -177,38 +401,192 @@ pub fn read_bam_header_tolerant<R: Read>(reader: &mut R) -> io::Result<noodles::
         bin_refs.insert(name.into(), Map::<ReferenceSequence>::new(len));
     }
 
-    // ---- fast path: strict parse (no regression for valid files) ----
+    Ok(bind_references(parse_header_text(&text), bin_refs))
+}
+
+/// SAM header lines, strictly, or with the repairs described above.
+pub(crate) fn parse_header_text(text: &[u8]) -> noodles::sam::Header {
     let mut strict = Parser::default();
-    let mut strict_ok = true;
-    for line in header_lines(&text) {
-        if strict.parse_partial(line).is_err() {
-            strict_ok = false;
-            break;
-        }
-    }
-    if strict_ok {
-        let mut header = strict.finish();
-        if header.reference_sequences().is_empty() {
-            *header.reference_sequences_mut() = bin_refs;
-        }
-        return Ok(header);
+    if header_lines(text).all(|line| strict.parse_partial(line).is_ok()) {
+        return strict.finish();
     }
 
-    // ---- tolerant fallback ----
+    let ids = header_lines(text).flat_map(|line| line.split(|&b| b == b'\t'));
+    let mut ids: HashSet<Vec<u8>> = ids
+        .filter(|field| field.starts_with(b"ID:"))
+        .map(<[u8]>::to_vec)
+        .collect();
     let mut parser = Parser::default();
-    for line in header_lines(&text) {
-        if parser.parse_partial(line).is_err() && line.starts_with(b"@HD") {
-            // The only structurally recoverable failure is a bad/missing @HD
-            // version; everything else (dup IDs, exotic lines) is simply
-            // dropped — htslib keeps such records but we only need a usable,
-            // non-crashing header.
-            let _ = parser.parse_partial(&sanitize_hd_line(line));
+    let mut dropped = 0;
+    for line in header_lines(text) {
+        if parser.parse_partial(line).is_ok() {
+            continue;
+        }
+        // Keep what the line does say: a coerced @HD version, or the
+        // well-formed fields of a record broken by literal tabs.
+        let line = if line.starts_with(b"@HD") {
+            sanitize_hd_line(line)
+        } else {
+            sanitize_fields(line)
+        };
+        if parser.parse_partial(&line).is_ok() {
+            continue;
+        }
+        // IDs are unique here. A repeated program takes a new one, as in
+        // `samtools merge`, since dropping it would lose a processing step.
+        let renamed = line
+            .starts_with(b"@PG\t")
+            .then(|| free_id(&line, &mut ids))
+            .flatten()
+            .is_some_and(|line| parser.parse_partial(&line).is_ok());
+        dropped += usize::from(!renamed);
+    }
+    if dropped != 0 {
+        let _ = writeln!(
+            io::stderr(),
+            "rubam: ignored {dropped} header line(s), repeated or malformed"
+        );
+    }
+    parser.finish()
+}
+
+/// Record IDs index the binary dictionary, whatever the order of the `@SQ`
+/// lines. Text metadata is kept for the contigs both lists agree on.
+fn bind_references(
+    mut header: noodles::sam::Header,
+    mut binary: ReferenceSequences,
+) -> noodles::sam::Header {
+    let text = header.reference_sequences_mut();
+    let same = text.len() == binary.len()
+        && text
+            .iter()
+            .zip(&binary)
+            .all(|((a, x), (b, y))| a == b && x.length() == y.length());
+    if !same {
+        for (name, entry) in &mut binary {
+            if let Some(known) = text.get(name).filter(|r| r.length() == entry.length()) {
+                *entry = known.clone();
+            }
+        }
+        *text = binary;
+    }
+    header
+}
+
+/// The same line with the first numbered `ID` that the header does not use.
+fn free_id(line: &[u8], ids: &mut HashSet<Vec<u8>>) -> Option<Vec<u8>> {
+    let mut fields: Vec<_> = line.split(|&b| b == b'\t').collect();
+    let i = fields.iter().position(|field| field.starts_with(b"ID:"))?;
+    let id = (1..)
+        .map(|n| [fields[i], format!("-{n}").as_bytes()].concat())
+        .find(|id| !ids.contains(id))?;
+    ids.insert(id.clone());
+    fields[i] = &id;
+    Some(fields.join(&b'\t'))
+}
+
+/// SAM text of a header. noodles refuses the UTF-8 values that samtools keeps,
+/// so the lines are written here.
+pub(crate) fn header_text(header: &noodles::sam::Header) -> io::Result<Vec<u8>> {
+    // A separator would forge a field or a line, a NUL would end the text
+    fn field(out: &mut Vec<u8>, tag: &[u8], value: &[u8]) -> io::Result<()> {
+        if value.is_empty() || value.iter().any(|b| b"\t\n\r\0".contains(b)) {
+            let tag = String::from_utf8_lossy(tag);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid header value for {tag}"),
+            ));
+        }
+        out.push(b'\t');
+        out.extend_from_slice(tag);
+        out.push(b':');
+        out.extend_from_slice(value);
+        Ok(())
+    }
+    let mut out = Vec::new();
+    if let Some(hd) = header.header() {
+        let version = hd.version();
+        out.extend_from_slice(b"@HD");
+        let version = format!("{}.{}", version.major(), version.minor());
+        field(&mut out, b"VN", version.as_bytes())?;
+        for (tag, value) in hd.other_fields() {
+            field(&mut out, tag.as_ref(), value)?;
+        }
+        out.push(b'\n');
+    }
+    for (name, sq) in header.reference_sequences() {
+        out.extend_from_slice(b"@SQ");
+        field(&mut out, b"SN", name)?;
+        field(&mut out, b"LN", sq.length().to_string().as_bytes())?;
+        for (tag, value) in sq.other_fields() {
+            field(&mut out, tag.as_ref(), value)?;
+        }
+        out.push(b'\n');
+    }
+    for (id, rg) in header.read_groups() {
+        out.extend_from_slice(b"@RG");
+        field(&mut out, b"ID", id)?;
+        for (tag, value) in rg.other_fields() {
+            field(&mut out, tag.as_ref(), value)?;
+        }
+        out.push(b'\n');
+    }
+    for (id, pg) in header.programs().as_ref() {
+        out.extend_from_slice(b"@PG");
+        field(&mut out, b"ID", id)?;
+        for (tag, value) in pg.other_fields() {
+            field(&mut out, tag.as_ref(), value)?;
+        }
+        out.push(b'\n');
+    }
+    for comment in header.comments() {
+        out.extend_from_slice(b"@CO\t");
+        out.extend_from_slice(comment);
+        out.push(b'\n');
+    }
+    Ok(out)
+}
+
+/// BAM header: magic, SAM text, then the binary reference dictionary.
+#[doc(hidden)]
+pub fn write_bam_header<W: Write>(out: &mut W, header: &noodles::sam::Header) -> io::Result<()> {
+    let size = |n: usize| {
+        i32::try_from(n)
+            .map(i32::to_le_bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+    };
+    let text = header_text(header)?;
+    let references = header.reference_sequences();
+    out.write_all(BAM_MAGIC)?;
+    out.write_all(&size(text.len())?)?;
+    out.write_all(&text)?;
+    out.write_all(&size(references.len())?)?;
+    for (name, sq) in references {
+        out.write_all(&size(name.len() + 1)?)?;
+        out.write_all(name)?;
+        out.write_all(&[0])?;
+        out.write_all(&size(sq.length().get())?)?;
+    }
+    Ok(())
+}
+
+/// First occurrence of every well-formed `XX:value` field.
+fn sanitize_fields(line: &[u8]) -> Vec<u8> {
+    let mut fields = line.split(|&b| b == b'\t');
+    let mut out = fields.next().unwrap_or_default().to_vec();
+    let mut seen: Vec<&[u8]> = Vec::new();
+    for field in fields {
+        let valid = field.len() > 3
+            && field[2] == b':'
+            && field[0].is_ascii_alphabetic()
+            && field[1].is_ascii_alphanumeric();
+        if valid && !seen.contains(&&field[..2]) {
+            seen.push(&field[..2]);
+            out.push(b'\t');
+            out.extend_from_slice(field);
         }
     }
-    let mut header = parser.finish();
-    // The binary dictionary is the source of truth for contig names/lengths.
-    *header.reference_sequences_mut() = bin_refs;
-    Ok(header)
+    out
 }
 
 pub fn validate_chrom(header: &noodles::sam::Header, chrom: &str) -> io::Result<()> {
@@ -402,6 +780,36 @@ mod tests {
         assert_eq!(header.read_groups().len(), 1);
         assert_eq!(header.programs().as_ref().len(), 1);
         assert!(header.header().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn binary_dictionary_order_wins_over_text() -> io::Result<()> {
+        let txt = "@SQ\tSN:chr2\tLN:242193529\tM5:0123456789abcdef0123456789abcdef\n\
+                   @SQ\tSN:chr1\tLN:248956422\n@SQ\tSN:chrM\tLN:16569\n";
+        let bytes = raw_bam_header(txt, REFS);
+        let header = read_bam_header_tolerant(&mut &bytes[..])?;
+        let names: Vec<_> = header.reference_sequences().keys().collect();
+        assert_eq!(names, ["chr1", "chr2", "chrM"]);
+        // Metadata follows its contig rather than its line number.
+        assert!(!header.reference_sequences()[&b"chr2"[..]]
+            .other_fields()
+            .is_empty());
+        assert!(header.reference_sequences()[&b"chr1"[..]]
+            .other_fields()
+            .is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn literal_tabs_in_command_line_keep_the_program() -> io::Result<()> {
+        let txt = format!(
+            "@HD\tVN:1.6\n{}@PG\tID:bwa\tPN:bwa\tCL:bwa mem -R @RG\tID:x\tSM:y ref.fa\n",
+            sq_block()
+        );
+        let bytes = raw_bam_header(&txt, REFS);
+        let header = read_bam_header_tolerant(&mut &bytes[..])?;
+        assert!(header.programs().as_ref().contains_key(&b"bwa"[..]));
         Ok(())
     }
 

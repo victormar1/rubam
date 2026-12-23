@@ -1,80 +1,35 @@
-# rubam-bcftools ↔ system bcftools compatibility
+# Native bcftools commands in 0.4.1
 
-**Last updated: 2026-05-14 (against rubam v0.3.2 / bcftools 1.x)**
+`rubam-bcftools` and `rubam.tools.bcftools` implement the subset below. An
+unknown option or subcommand is an error with exit code 2, and a run that fails
+exits with 1 and leaves any previous output untouched.
 
-This matrix is the authoritative scope of the `rubam-bcftools` CLI wrapper.
-The manuscript must not say "full bcftools surface mirrored" because that
-is false. The accurate phrasing is *"a subset of bcftools subcommands
-covering the most common BAM/VCF inspection paths used by the benchmark
-scripts and downstream consumers"*.
+| Command | Options | Behavior |
+| --- | --- | --- |
+| `view` | `-r`, `-s`, `-h`, `-H` | `-r` takes a comma-separated list of `chr`, `chr:pos`, `chr:start-` or `chr:start-end`, one-based inclusive, and keeps records whose reference span overlaps. The input is read sequentially, without an index. `-s` keeps the header order and [removes INFO except END](alpha.md#selecting-and-checking-variants) |
+| `norm` | `-m -`, `-f` | `-m -` splits multi-allelic sites with their Number=A, R and G values. `-f` checks REF, trims, left-aligns and sorts again. Symbolic, `*` and breakend alleles are not aligned |
+| `concat` | | Merges the declarations of two or more sorted files with the same samples. Conflicting types and interleaved contigs are errors |
+| `query` | `-f` | `%CHROM`, `%POS`, `%END`, `%ID`, `%REF`, `%ALT`, `%QUAL`, `%FILTER`, `%INFO/KEY` or `%KEY`, and `[...]` loops with `%SAMPLE`, `%GT`, `%TGT` and FORMAT keys. `%KEY{0}` takes one value of a list |
+| `sort` | | In memory, by contig declaration then position. Ties keep the input order |
+| `index` | `-t`, `-c`, `-f` | TBI or CSI for a sorted BGZF VCF, CSI for a BCF |
+| `stats` | | Records, no-ALT, SNP, MNP, indel, complex, Ts/Tv and genotype counts per sample, in its own layout |
 
-Status legend:
+`-o` is required. `-O v`, `z` or `b` sets the format, which otherwise follows
+the extension of the output. Other bcftools commands and options, including
+filter expressions, `-R`, `-S` and `-m +`, are not implemented.
 
-| status | meaning |
-|---|---|
-| **full** | rubam-bcftools matches system bcftools on the tested option set |
-| **partial** | the subcommand exists but only a documented option subset works |
-| **partial+caveat** | works on most inputs, with a known semantic gap |
-| **none** | not implemented; the binary exits 2 with "subcommand not implemented" |
-| **roadmap** | scheduled for a future release |
+## Differences from bcftools
 
-## Subcommand status
+- `stats` counts a SNP whose first REF and ALT bases are equal (`AC>AT`) in
+  Ts/Tv. bcftools counts it among the SNPs only. Breakends count as complex.
+- `query` writes `.` for `%KEY{1}` on a single value. bcftools writes the value.
+- `norm` writes alleles added from a soft-masked reference in uppercase.
+- `view` and `norm` keep dropped trailing FORMAT fields dropped.
+- Ambiguous REF bases take the first base they stand for (`R` becomes `A`), as
+  the VCF specification asks.
+- A record without INFO/END spans its REF, whatever its SVLEN, before VCF 4.5.
+- Input must be a file. A pipe is refused.
 
-| bcftools subcommand | rubam status | tested records | output match | notes |
-|---|---|---|---|---|
-| `view` | partial | 1 279 | **100 %** field-equivalent | region filter `chr:start-end` works; `-O b` (BCF output) supported; `-O v` (VCF text) supported; sample filters (`-s`, `-S`) untested |
-| `query` | partial | 134 | **100 %** | format strings: `%CHROM`, `%POS`, `%REF`, `%ALT`, `%QUAL`, `%FILTER`, `%INFO/<TAG>` for scalar tags. Array tags (Number=A/R/G) and multi-sample format strings untested |
-| `sort` | partial | 1 000 | **100 %** | in-memory sort by chrom/pos; temp-file external sort for huge files is roadmap |
-| `index` | partial | n/a | byte-identical CSI | builds `.csi` index for bgzipped VCF; `.tbi` (tabix) emit untested |
-| `head` | full | n/a | byte-identical | first N records, mirrors system bcftools 1.18+ behaviour |
-| `norm` | partial+caveat | n/a | **diverges** on Number=G | left-align + split multi-allelics works on Number=A/R; the Number=G genotype-likelihood reshape uses a simplified rule and may differ from system bcftools — open issue, not yet a regression test |
-| `merge` | **none** | n/a | n/a | roadmap v0.5 |
-| `concat` | **none** | n/a | n/a | roadmap v0.5 |
-| `annotate` | **none** | n/a | n/a | not planned in v0.x; out-of-scope |
-| `stats` | **none** | n/a | n/a | roadmap v0.5 |
-| `isec` | **none** | n/a | n/a | not planned in v0.x |
-| `filter` | **none** | n/a | n/a | roadmap v0.5 |
-| `gtcheck` | **none** | n/a | n/a | not planned |
-| `mpileup` | **none** | n/a | n/a | covered by `rubam-samtools pileup` |
-| `call` | **none** | n/a | n/a | not planned (out of scope; rubam is not a variant caller) |
-| `roh` | **none** | n/a | n/a | not planned |
-| `csq` | **none** | n/a | n/a | not planned |
-| `convert` | **none** | n/a | n/a | partially covered by `view -O b` and `view -O v` |
-| `consensus` | **none** | n/a | n/a | not planned |
-| `cnv` | **none** | n/a | n/a | not planned |
+## Checks
 
-## Field-level coverage within supported subcommands
-
-The "100 %" numbers above refer to a canonical 7-tuple
-`(CHROM, POS, REF, ALT, ID, QUAL, FILTER)` plus the scalar INFO/FORMAT
-fields named in the `tests/test_bcftools_*.py` suite. For exhaustive field-level
-behaviour (Number=A/R/G, missing values, BND, phased GT), see
-`docs/vcf_conformance_matrix.md`, which is the authoritative source.
-
-## What rubam-bcftools does NOT do
-
-1. **Variant calling** (`bcftools call`, `bcftools mpileup --output-VCF`).
-   Out of scope. rubam is an I/O library, not a caller.
-2. **Set operations across multiple VCFs** (`isec`, `merge`, `concat`).
-   Roadmap v0.5.
-3. **Annotation engines** (`annotate`, `csq`). Not planned.
-4. **Consensus / haplotype** (`consensus`, `cnv`). Not planned.
-5. **Statistics & QC** (`stats`, `roh`, `gtcheck`). Roadmap v0.5.
-
-## Reproducing this matrix
-
-```bash
-# From the rubam repo root, with rubam installed in your venv and bcftools on PATH.
-# Python subcommand parity (view/norm/concat/query/index/sort/stats):
-python -m pytest tests/test_bcftools_*.py -v
-# Rust-side shadow-CLI cross-check against system bcftools:
-cargo test --release --no-default-features --test cargo_bcftools_cli
-```
-
-## Maintenance rule
-
-If a row's `rubam status` changes from `none` → `partial` → `full`, a
-corresponding test in the `tests/test_bcftools_*.py` suite must be added or
-updated **in the same PR**. The manuscript figure that quotes any
-bcftools-equivalence numbers must reference this matrix and cite the
-exact commit hash.
+`tests/test_variant_correctness.py` holds values obtained with bcftools 1.13.

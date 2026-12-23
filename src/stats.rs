@@ -6,20 +6,7 @@ use pyo3::exceptions::{PyIOError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use crate::common::{
-    open_indexed, open_streaming, read_header_indexed, read_header_streaming, validate_chrom,
-};
-
-const FLAG_PAIRED: u16 = 0x1;
-const FLAG_PROPER: u16 = 0x2;
-const FLAG_UNMAP: u16 = 0x4;
-const FLAG_MUNMAP: u16 = 0x8;
-const FLAG_READ1: u16 = 0x40;
-const FLAG_READ2: u16 = 0x80;
-const FLAG_SECONDARY: u16 = 0x100;
-const FLAG_QCFAIL: u16 = 0x200;
-const FLAG_DUP: u16 = 0x400;
-const FLAG_SUPPLEMENTARY: u16 = 0x800;
+use crate::common::{open_indexed, read_header_indexed, validate_chrom};
 
 /// Count records in a region matching the given filters.
 ///
@@ -81,7 +68,7 @@ pub fn count_reads(
                 let flags = r.flags().bits();
                 if flags & flag_required == flag_required
                     && flags & flag_filtered == 0
-                    && r.mapping_quality().map_or(0, |v| v.get()) >= min_mapq
+                    && crate::common::mapq(r.mapping_quality()) >= min_mapq
                 {
                     n += 1;
                 }
@@ -100,6 +87,7 @@ pub fn count_reads(
             ..=Position::new(end as usize)
                 .ok_or_else(|| PyValueError::new_err("end must be >= 1"))?,
     );
+    let region = crate::common::within_contig(region, &header);
 
     let query = reader
         .query(&header, &region)
@@ -115,7 +103,7 @@ pub fn count_reads(
         if (flags & flag_filtered) != 0 {
             continue;
         }
-        let mapq_val = record.mapping_quality().map(|q| q.get()).unwrap_or(0);
+        let mapq_val = crate::common::mapq(record.mapping_quality());
         if mapq_val < min_mapq {
             continue;
         }
@@ -125,125 +113,32 @@ pub fn count_reads(
 }
 
 /// `samtools flagstat` equivalent: returns a `dict` with the per-category counts
-/// (QC-passed only — QC-failed reads are reported separately under `qcfail`).
+/// (QC-passed only; QC-failed reads are reported separately under `qcfail`).
 #[pyfunction]
 pub fn flag_stats(py: Python<'_>, bam_path: &str) -> PyResult<Py<PyDict>> {
-    let mut reader = open_streaming(bam_path)?;
-    read_header_streaming(&mut reader)?;
-
-    let mut total: u64 = 0;
-    let mut qcfail: u64 = 0;
-    let mut secondary: u64 = 0;
-    let mut supplementary: u64 = 0;
-    let mut duplicates: u64 = 0;
-    let mut primary: u64 = 0;
-    let mut primary_duplicates: u64 = 0;
-    let mut mapped: u64 = 0;
-    let mut primary_mapped: u64 = 0;
-    let mut paired: u64 = 0;
-    let mut read_1: u64 = 0;
-    let mut read_2: u64 = 0;
-    let mut properly_paired: u64 = 0;
-    let mut with_mate_mapped: u64 = 0;
-    let mut singletons: u64 = 0;
-    let mut mate_diff_chr: u64 = 0;
-    let mut mate_diff_chr_mapq5: u64 = 0;
-
-    for result in reader.records() {
-        let record = result.map_err(|e| PyIOError::new_err(format!("record read failed: {e}")))?;
-        let flags = record.flags().bits();
-
-        if flags & FLAG_QCFAIL != 0 {
-            qcfail += 1;
-            continue;
-        }
-        total += 1;
-
-        let is_secondary = flags & FLAG_SECONDARY != 0;
-        let is_supplementary = flags & FLAG_SUPPLEMENTARY != 0;
-        let is_unmapped = flags & FLAG_UNMAP != 0;
-        let is_dup = flags & FLAG_DUP != 0;
-        let is_paired = flags & FLAG_PAIRED != 0;
-        let is_read1 = flags & FLAG_READ1 != 0;
-        let is_read2 = flags & FLAG_READ2 != 0;
-        let is_proper = flags & FLAG_PROPER != 0;
-        let mate_unmapped = flags & FLAG_MUNMAP != 0;
-
-        if is_dup {
-            duplicates += 1;
-        }
-        if !is_unmapped {
-            mapped += 1;
-        }
-
-        if is_secondary {
-            secondary += 1;
-        } else if is_supplementary {
-            supplementary += 1;
-        } else {
-            primary += 1;
-            if is_dup {
-                primary_duplicates += 1;
-            }
-            if !is_unmapped {
-                primary_mapped += 1;
-            }
-            if is_paired {
-                paired += 1;
-                if is_read1 {
-                    read_1 += 1;
-                }
-                if is_read2 {
-                    read_2 += 1;
-                }
-                if is_proper && !is_unmapped {
-                    properly_paired += 1;
-                }
-                if !is_unmapped && !mate_unmapped {
-                    with_mate_mapped += 1;
-                    let rid = record
-                        .reference_sequence_id()
-                        .transpose()
-                        .map_err(|e| PyIOError::new_err(format!("rid: {e}")))?;
-                    let mrid = record
-                        .mate_reference_sequence_id()
-                        .transpose()
-                        .map_err(|e| PyIOError::new_err(format!("mrid: {e}")))?;
-                    if let (Some(rid), Some(mrid)) = (rid, mrid) {
-                        if rid != mrid {
-                            mate_diff_chr += 1;
-                            if let Some(mq) = record.mapping_quality() {
-                                if mq.get() >= 5 {
-                                    mate_diff_chr_mapq5 += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-                if !is_unmapped && mate_unmapped {
-                    singletons += 1;
-                }
-            }
-        }
-    }
-
+    let c = crate::tools::flagstat::count(bam_path)
+        .map_err(|e| PyIOError::new_err(format!("flag_stats: {e}")))?;
     let dict = PyDict::new(py);
-    dict.set_item("total", total)?;
-    dict.set_item("qcfail", qcfail)?;
-    dict.set_item("primary", primary)?;
-    dict.set_item("secondary", secondary)?;
-    dict.set_item("supplementary", supplementary)?;
-    dict.set_item("duplicates", duplicates)?;
-    dict.set_item("primary_duplicates", primary_duplicates)?;
-    dict.set_item("mapped", mapped)?;
-    dict.set_item("primary_mapped", primary_mapped)?;
-    dict.set_item("paired", paired)?;
-    dict.set_item("read_1", read_1)?;
-    dict.set_item("read_2", read_2)?;
-    dict.set_item("properly_paired", properly_paired)?;
-    dict.set_item("with_itself_and_mate_mapped", with_mate_mapped)?;
-    dict.set_item("singletons", singletons)?;
-    dict.set_item("mate_mapped_to_different_chr", mate_diff_chr)?;
-    dict.set_item("mate_mapped_to_different_chr_mapq_5", mate_diff_chr_mapq5)?;
+    dict.set_item("total", c.total[0])?;
+    dict.set_item("qcfail", c.total[1])?;
+    for (key, [passed, _]) in [
+        ("primary", c.primary),
+        ("secondary", c.secondary),
+        ("supplementary", c.supplementary),
+        ("duplicates", c.duplicates),
+        ("primary_duplicates", c.primary_duplicates),
+        ("mapped", c.mapped),
+        ("primary_mapped", c.primary_mapped),
+        ("paired", c.paired),
+        ("read_1", c.read_1),
+        ("read_2", c.read_2),
+        ("properly_paired", c.properly_paired),
+        ("with_itself_and_mate_mapped", c.with_mate_mapped),
+        ("singletons", c.singletons),
+        ("mate_mapped_to_different_chr", c.mate_diff_chr),
+        ("mate_mapped_to_different_chr_mapq_5", c.mate_diff_chr_mapq5),
+    ] {
+        dict.set_item(key, passed)?;
+    }
     Ok(dict.into())
 }

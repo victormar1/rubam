@@ -315,7 +315,7 @@ pub fn repair_native(input: &Path, output: &Path, latin1_metadata: bool) -> io::
     }
     let text = prepare_header(&raw, &mut counts, widen);
     let header = parse(&text)?;
-    let tmp = tempfile::NamedTempFile::new_in(output.parent().unwrap_or(Path::new(".")))?;
+    let tmp = crate::common::staged(output)?;
     let mut writer = bgzf::io::Writer::new(BufWriter::new(tmp.as_file()));
     writer.write_all(text.as_bytes())?;
     let mut n = 0;

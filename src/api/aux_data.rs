@@ -52,12 +52,6 @@ pub enum AuxError {
 /// borrows from the parent record. No allocation, no arena, no leak.
 ///
 /// Array variants own their decoded vectors.
-///
-/// **v0.3.2 (Wave 3 of the major revision)**: the previous signature took
-/// `_arena: &'a AuxArena` and forced callers to leak a `Box<AuxArena>` to
-/// obtain a `'static` lifetime. That added ~24 bytes of heap garbage per
-/// `aux()` call and was the reviewer's M1 finding. The arena parameter is
-/// gone now; lifetimes flow purely from the noodles value.
 pub(crate) fn aux_from_noodles<'a>(
     tag_name: [u8; 2],
     value: noodles::sam::alignment::record::data::field::Value<'a>,
@@ -96,12 +90,7 @@ pub(crate) fn aux_from_noodles<'a>(
     })
 }
 
-/// Reserved storage for owned-vector array tags. Currently zero-sized; the
-/// type is preserved across the v0.3.2 refactor for forward-compatibility so
-/// that v0.4 can introduce array-tag support without breaking the public API
-/// surface of `aux_data`.
-///
-/// **No allocation, no leak**: an `AuxArena::default()` is a zero-byte struct.
+/// Unused zero-sized type, kept so that existing imports still compile.
 #[derive(Default, Debug)]
 pub struct AuxArena {
     _placeholder: (),

@@ -1,17 +1,22 @@
 //! Header — TID-indexed access to BAM reference sequences.
 
+use std::sync::Arc;
+
 use noodles::sam;
 
-/// Owned wrapper around `noodles::sam::Header` with HARMOS-shaped helpers.
+/// Shared wrapper around `noodles::sam::Header`. Every record holds one, so a
+/// clone must not copy the reference dictionary.
 #[derive(Clone, Debug)]
 pub struct Header {
-    inner: sam::Header,
+    inner: Arc<sam::Header>,
 }
 
 impl Header {
     /// Build a `Header` from a parsed `noodles::sam::Header`.
     pub fn from_noodles(inner: sam::Header) -> Self {
-        Self { inner }
+        Self {
+            inner: Arc::new(inner),
+        }
     }
 
     /// The underlying `noodles::sam::Header`. Useful when calling deeper APIs.

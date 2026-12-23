@@ -13,9 +13,9 @@ use pyo3::exceptions::{PyIOError, PyValueError};
 use pyo3::prelude::*;
 use rayon::prelude::*;
 
-use crate::common::FLAG_FILTER_DEFAULT;
 #[cfg(feature = "python")]
 use crate::common::{open_indexed, read_header_indexed, validate_chrom};
+use crate::common::{BaseFilter, FLAG_FILTER_DEFAULT};
 
 /// Memory-vs-throughput tradeoff hint for `get_depths`.
 ///
@@ -413,9 +413,7 @@ pub fn compute_depths_native(
         return Err("step must be >= 1".into());
     }
 
-    let mut probe = noodles::bam::io::indexed_reader::Builder::default()
-        .build_from_path(bam_path)
-        .map_err(|e| format!("failed to open indexed BAM at {bam_path}: {e}"))?;
+    let mut probe = crate::common::open_indexed(bam_path).map_err(|e| e.to_string())?;
     let header =
         crate::common::read_header_indexed(&mut probe).map_err(|e| format!("read header: {e}"))?;
     if !header
@@ -505,7 +503,7 @@ fn process_depth_chunk_native(
         if record.flags().bits() & FLAG_FILTER_DEFAULT != 0 {
             continue;
         }
-        let mapq_val = record.mapping_quality().map(|q| q.get()).unwrap_or(0);
+        let mapq_val = crate::common::mapq(record.mapping_quality());
         if mapq_val < min_mapq {
             continue;
         }
@@ -517,6 +515,7 @@ fn process_depth_chunk_native(
         let mut ref_pos: u64 = aln_start_pos.get() as u64;
         let mut query_pos: usize = 0;
         let qbytes: Vec<u8> = record.quality_scores().iter().collect();
+        let filter = BaseFilter::samtools(min_bq).for_bases(record.sequence().len());
         let cigar = record.cigar();
         for op_result in cigar.iter() {
             let op = op_result.map_err(|e| format!("cigar: {e}"))?;
@@ -539,8 +538,7 @@ fn process_depth_chunk_native(
                         if (p - sample_origin) % step != 0 {
                             continue;
                         }
-                        let bq = qbytes.get(query_pos + k).copied().unwrap_or(0);
-                        if bq < min_bq {
+                        if !filter.pass(qbytes.get(query_pos + k)) {
                             continue;
                         }
                         let local_idx = ((p - chunk_start_pos) / step) as usize;
@@ -602,7 +600,7 @@ fn process_depth_chunk(
         if record.flags().bits() & FLAG_FILTER_DEFAULT != 0 {
             continue;
         }
-        let mapq_val = record.mapping_quality().map(|q| q.get()).unwrap_or(0);
+        let mapq_val = crate::common::mapq(record.mapping_quality());
         if mapq_val < min_mapq {
             continue;
         }
@@ -620,6 +618,7 @@ fn process_depth_chunk(
         let mut query_pos: usize = 0;
 
         let qbytes: Vec<u8> = record.quality_scores().iter().collect();
+        let filter = BaseFilter::samtools(min_bq).for_bases(record.sequence().len());
         let cigar = record.cigar();
 
         for op_result in cigar.iter() {
@@ -646,8 +645,7 @@ fn process_depth_chunk(
                         if (p - sample_origin) % step != 0 {
                             continue;
                         }
-                        let bq = qbytes.get(query_pos + k).copied().unwrap_or(0);
-                        if bq < min_bq {
+                        if !filter.pass(qbytes.get(query_pos + k)) {
                             continue;
                         }
                         let local_idx = ((p - chunk_start_pos) / step) as usize;

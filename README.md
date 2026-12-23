@@ -2,15 +2,15 @@
 
 [![CI](https://github.com/victormar1/rubam/actions/workflows/integration.yaml/badge.svg)](https://github.com/victormar1/rubam/actions/workflows/integration.yaml)
 [![Wheels](https://github.com/victormar1/rubam/actions/workflows/wheel-smoke-test.yml/badge.svg)](https://github.com/victormar1/rubam/actions/workflows/wheel-smoke-test.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/victormar1/rubam/blob/v0.4.0/LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/victormar1/rubam/blob/main/LICENSE)
 ![Python](https://img.shields.io/badge/python-3.8%20–%203.13-blue)
 ![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-informational)
 
-`rubam` is a Rust BAM/VCF analysis library with Python bindings and native wheels for Windows, Linux and macOS. BAM depth and selected count and coverage operations are tested against samtools or pysam under the conditions below. Some compatibility wrappers require external tools. See the [API compatibility matrix](https://github.com/victormar1/rubam/blob/v0.4.0/docs/pysam_compatibility_matrix.md) for limitations. CRAM supports sequential reading and indexed count, depth and pileup. Codec coverage is experimental.
+`rubam` is a Rust BAM/VCF analysis library with Python bindings and native wheels for Windows, Linux and macOS. BAM depth and selected count and coverage operations are tested against samtools or pysam under the conditions below. Some compatibility wrappers require external tools. See the [API compatibility matrix](https://github.com/victormar1/rubam/blob/main/docs/pysam_compatibility_matrix.md) for limitations. CRAM supports sequential reading and indexed count, depth and pileup. Codec coverage is experimental.
 
 > **Before sharing variant data**
 >
-> `AlignmentFile.fetch` and `VariantFile.fetch` use **zero-based, end-exclusive** coordinates in 0.4.0. For inclusive VCF positions use `fetch_1based(contig, first, last)`. Depth functions remain one-based inclusive. See [migration notes](https://github.com/victormar1/rubam/blob/v0.4.0/docs/regressions.md).
+> `AlignmentFile.fetch` and `VariantFile.fetch` use **zero-based, end-exclusive** coordinates since 0.4.0. For inclusive VCF positions use `fetch_1based(contig, first, last)`. Depth functions remain one-based inclusive. See [migration notes](https://github.com/victormar1/rubam/blob/main/docs/regressions.md).
 >
 > Released versions through 0.3.13 silently retain all samples when calling `VariantFile.subset_samples()` or `drop_samples()`. Version 0.4.0 implements selection before iteration and removes custom header records and INFO values other than END. Verify the header, sample columns and other identifying metadata independently before sharing any output.
 
@@ -23,7 +23,7 @@
 | Native Windows wheel | ❌ | ❌ | ❌ | ✅ |
 | Multi-threaded depth | ❌ (GIL) | ⚠ partial | ❌ | ✅ |
 | Python API | ✅ | ❌ | ❌ | ✅ |
-| CRAM support | ✅ | ✅ | ✅ | ⚠ Read and coverage in 0.4.0 |
+| CRAM support | ✅ | ✅ | ✅ | ⚠ Read and coverage |
 | Pure-Rust (no C dep) | ❌ | n/a | ❌ | ✅ |
 | `pip install` "just works" on Windows | ❌ | n/a | ❌ | ✅ |
 
@@ -76,11 +76,11 @@ All numbers are best-of-3 wall-clock on the datasets named in each table heading
 
 ## Rust API (for downstream crates)
 
-`rubam` is also a publishable Cargo crate. Add it to your `Cargo.toml`:
+`rubam` is also a [crate](https://crates.io/crates/rubam) (Rust 1.91 or later). Add it to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-rubam = { git = "https://github.com/victormar1/rubam.git", tag = "v0.4.0" }
+rubam = "0.4.1"
 ```
 
 …and use the pure-Rust types directly (no Python, no pyo3):
@@ -112,17 +112,17 @@ fn extract_split_reads(bam_path: &str) -> rubam::api::Result<Vec<String>> {
 }
 ```
 
-API surface (v0.2.1, stable):
+API surface:
 
 | Type | Methods |
 |---|---|
-| `AlignmentFile` | `open(path)`, `header()`, `records()` |
+| `AlignmentFile` | `open(path)`, `header()`, `records()`, `fetch(contig, start, end)`, `fetch_with_index(contig, start, end, index)` |
 | `Header` | `target_count`, `tid2name(tid)`, `target_len(tid)`, `target_names()` |
 | `AlignedSegment` | `qname`, `tid`, `pos`, `mapq`, `seq`, `qual` (raw phred), `seq_len`, 12 flag accessors, `cigar()`, `aux(tag)` |
 | `Cigar` | enum with `Match/Ins/Del/RefSkip/Equal/Diff/SoftClip/HardClip/Pad`, each `(u32)` |
 | `Aux<'a>` | enum with 18 variants (`Char`, `I8`/`U8`/.../`U32`, `Float`/`Double`, `String`, `HexByteArray`, 8 `Array*`) |
 
-Drop-in replacement for `rust_htslib::bam::Reader::from_path` for codebases that iterate linearly. Indexed query (`fetch`) lands in v0.3.x. The pyo3 wrapper classes (`rubam.AlignmentFile` etc.) coexist with `api::*` and share the same `noodles` backend; v0.2.2 will refactor them to delegate to `api::*` directly.
+Drop-in replacement for `rust_htslib::bam::Reader::from_path` for codebases that iterate linearly.
 
 ## Correctness
 
@@ -189,15 +189,19 @@ rubam depth sample.bam chr1 1000000 1001000 -n 12 -Q 20 -q 20 > depth.tsv
 - `get_depths_numpy(...)` — zero-copy `np.uint64` / `np.uint32` return path
   (~4.5× lower peak RSS than the list path; needs `pip install rubam[numpy]`).
 
-### 0.4.0
+### 0.4
+
+Version 0.4.1 corrects results of 0.4.0 that could be wrong without an error,
+such as reads with MAPQ 255 left out by a mapping quality filter. See
+[what to check](https://github.com/victormar1/rubam/blob/main/docs/regressions.md#from-040-to-041).
 
 If you used `BGZFile.write` in 0.3.12, 0.3.13 or 0.4 RC 1, compare the
 decompressed output with its original input. A write crossing a block
 boundary could be short. Regenerate affected files and indexes from the
-original data with 0.4.0. A valid EOF marker alone cannot
+original data with 0.4.0 or later. A valid EOF marker alone cannot
 rule out missing bytes.
 
-See [tested behavior and limits](https://github.com/victormar1/rubam/blob/v0.4.0/docs/alpha.md) and [native commands](https://github.com/victormar1/rubam/blob/v0.4.0/docs/samtools_compatibility.md).
+See [tested behavior and limits](https://github.com/victormar1/rubam/blob/main/docs/alpha.md) and [native commands](https://github.com/victormar1/rubam/blob/main/docs/samtools_compatibility.md).
 Install the optional analytics dependencies with `pip install ".[analytics]"`
 from a checkout with the Rust toolchain installed.
 
@@ -217,7 +221,7 @@ with rubam.VariantFile("in.vcf.gz", threads=4) as variants:
   Export Arrow IPC or Parquet in batches without Python integer lists.
 - Parallel VCF/BCF decoding preserves file order and sample selection.
   VCF workers split at line boundaries within contigs. Read ordinary gzip
-  sequentially or use [`rubam.repair_vcf`](https://github.com/victormar1/rubam/blob/v0.4.0/docs/alpha.md#recovering-text-vcf)
+  sequentially or use [`rubam.repair_vcf`](https://github.com/victormar1/rubam/blob/main/docs/alpha.md#recovering-text-vcf)
   to stage and check a new BGZF copy before indexing.
 - CRAM 3.0 and 3.1 support sequential iteration, streaming indexed fetch,
   depth, counts and pileup.

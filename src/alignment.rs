@@ -19,7 +19,6 @@ use noodles::sam::alignment::record::data::field::Value as TagValue;
 use noodles::sam::alignment::RecordBuf;
 
 use crate::common::{open_indexed, open_streaming, read_header_indexed, read_header_streaming};
-use crate::pileup::pileup_bases;
 use crate::stats::count_reads;
 
 fn tag_value_to_py<'py>(py: Python<'py>, v: TagValue<'_>) -> PyResult<Bound<'py, PyAny>> {
@@ -205,14 +204,61 @@ fn parse_cigar_string(s: &str) -> PyResult<Vec<noodles::sam::alignment::record::
     Ok(out)
 }
 
-/// Convert a Python tag value (int / float / str / bytes) into a
-/// `record_buf::data::field::Value`. Used by `AlignedSegment.set_tag`.
+/// SAM type letters of a BAM tag value, as pysam reports them.
+fn tag_type(v: &noodles::sam::alignment::record_buf::data::field::Value) -> char {
+    use noodles::sam::alignment::record_buf::data::field::Value as BufV;
+    match v {
+        BufV::Character(_) => 'A',
+        BufV::Int8(_) => 'c',
+        BufV::UInt8(_) => 'C',
+        BufV::Int16(_) => 's',
+        BufV::UInt16(_) => 'S',
+        BufV::Int32(_) => 'i',
+        BufV::UInt32(_) => 'I',
+        BufV::Float(_) => 'f',
+        BufV::String(_) => 'Z',
+        BufV::Hex(_) => 'H',
+        BufV::Array(_) => 'B',
+    }
+}
+
+/// Narrowest BAM integer type holding both bounds, unsigned unless negative.
+fn integer_type(min: i64, max: i64) -> PyResult<char> {
+    Ok(match (min, max) {
+        (0.., ..=0xff) => 'C',
+        (0.., ..=0xffff) => 'S',
+        (0.., ..=0xffff_ffff) => 'I',
+        (-0x80.., ..=0x7f) => 'c',
+        (-0x8000.., ..=0x7fff) => 's',
+        (-0x8000_0000.., ..=0x7fff_ffff) => 'i',
+        _ => {
+            return Err(PyValueError::new_err(
+                "tag integer does not fit in any SAM integer width",
+            ))
+        }
+    })
+}
+
+/// Convert a Python tag value into a BAM one. Lists and tuples become typed
+/// arrays. `kind` is an optional SAM type letter, as in `pysam.set_tag`.
 fn py_to_tag_value(
     obj: &Bound<'_, PyAny>,
+    kind: Option<&str>,
 ) -> PyResult<noodles::sam::alignment::record_buf::data::field::Value> {
+    use noodles::sam::alignment::record_buf::data::field::value::Array;
     use noodles::sam::alignment::record_buf::data::field::Value as BufV;
+    let kind = match kind {
+        None => None,
+        Some(k) => match k.as_bytes() {
+            [c] if b"AcCsSiIfdZHB".contains(c) => Some(*c as char),
+            _ => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown tag value type {k:?}"
+                )))
+            }
+        },
+    };
     if let Ok(code) = obj.getattr("typecode") {
-        use noodles::sam::alignment::record_buf::data::field::value::Array;
         return Ok(BufV::Array(match code.extract::<String>()?.as_str() {
             "b" => Array::Int8(obj.extract()?),
             "B" => Array::UInt8(obj.extract()?),
@@ -224,48 +270,113 @@ fn py_to_tag_value(
             _ => return Err(PyValueError::new_err("unsupported BAM array typecode")),
         }));
     }
-    // bool must be checked before int because bool is a subclass of int in Python.
-    if obj.is_instance_of::<pyo3::types::PyBool>() {
-        let b: bool = obj.extract()?;
-        return Ok(BufV::Int8(if b { 1 } else { 0 }));
+    if obj.is_instance_of::<PyList>() || obj.is_instance_of::<pyo3::types::PyTuple>() {
+        let kind = kind.filter(|k| *k != 'B');
+        let values = obj.extract::<Vec<i64>>();
+        let kind = match (kind, &values) {
+            (Some(k), _) => k,
+            (None, Err(_)) => 'f',
+            (None, Ok(v)) => match (v.iter().min(), v.iter().max()) {
+                (Some(&min), Some(&max)) => integer_type(min, max)?,
+                _ => {
+                    return Err(PyValueError::new_err(
+                        "an empty list has no element type, use array.array",
+                    ))
+                }
+            },
+        };
+        return Ok(BufV::Array(match kind {
+            'c' => Array::Int8(obj.extract()?),
+            'C' => Array::UInt8(obj.extract()?),
+            's' => Array::Int16(obj.extract()?),
+            'S' => Array::UInt16(obj.extract()?),
+            'i' => Array::Int32(obj.extract()?),
+            'I' => Array::UInt32(obj.extract()?),
+            'f' | 'd' => Array::Float(obj.extract()?),
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "tag type {other:?} is not an array element type"
+                )))
+            }
+        }));
     }
-    if let Ok(n) = obj.extract::<i64>() {
-        // Pick the narrowest representable integer type per SAM spec semantics.
-        if let Ok(v) = i8::try_from(n) {
-            return Ok(BufV::Int8(v));
+    let text = || -> PyResult<Vec<u8>> {
+        if let Ok(s) = obj.extract::<String>() {
+            return Ok(s.into_bytes());
         }
-        if let Ok(v) = u8::try_from(n) {
-            return Ok(BufV::UInt8(v));
+        if obj.is_instance_of::<pyo3::types::PyBytes>()
+            || obj.is_instance_of::<pyo3::types::PyByteArray>()
+        {
+            return obj.extract();
         }
-        if let Ok(v) = i16::try_from(n) {
-            return Ok(BufV::Int16(v));
+        Err(PyTypeError::new_err(format!(
+            "set_tag: unsupported Python type for tag value: {}",
+            obj.get_type().name()?
+        )))
+    };
+    Ok(match kind {
+        Some('c') => BufV::Int8(obj.extract()?),
+        Some('C') => BufV::UInt8(obj.extract()?),
+        Some('s') => BufV::Int16(obj.extract()?),
+        Some('S') => BufV::UInt16(obj.extract()?),
+        Some('i') => BufV::Int32(obj.extract()?),
+        Some('I') => BufV::UInt32(obj.extract()?),
+        Some('f' | 'd') => BufV::Float(obj.extract()?),
+        Some('A') => match text()?.as_slice() {
+            [c] if c.is_ascii_graphic() => BufV::Character(*c),
+            _ => {
+                return Err(PyValueError::new_err(
+                    "tag type 'A' takes one printable character",
+                ))
+            }
+        },
+        Some('H') => {
+            let v = text()?;
+            if v.len() % 2 != 0 || !v.iter().all(u8::is_ascii_hexdigit) {
+                return Err(PyValueError::new_err("tag type 'H' takes hex digit pairs"));
+            }
+            BufV::Hex(v.into())
         }
-        if let Ok(v) = u16::try_from(n) {
-            return Ok(BufV::UInt16(v));
+        Some('B') => return Err(PyTypeError::new_err("tag type 'B' takes a list or array")),
+        Some(_) => BufV::String(text()?.into()),
+        None => {
+            if let Ok(n) = obj.extract::<i64>() {
+                match integer_type(n, n)? {
+                    'c' => BufV::Int8(n as i8),
+                    'C' => BufV::UInt8(n as u8),
+                    's' => BufV::Int16(n as i16),
+                    'S' => BufV::UInt16(n as u16),
+                    'i' => BufV::Int32(n as i32),
+                    _ => BufV::UInt32(n as u32),
+                }
+            } else if let Ok(f) = obj.extract::<f32>() {
+                BufV::Float(f)
+            } else {
+                BufV::String(text()?.into())
+            }
         }
-        if let Ok(v) = i32::try_from(n) {
-            return Ok(BufV::Int32(v));
-        }
-        if let Ok(v) = u32::try_from(n) {
-            return Ok(BufV::UInt32(v));
-        }
-        return Err(PyValueError::new_err(format!(
-            "tag integer {n} does not fit in any SAM integer width (i8/u8/i16/u16/i32/u32)"
-        )));
+    })
+}
+
+fn parse_tag_name(name: &str) -> PyResult<noodles::sam::alignment::record::data::field::Tag> {
+    match name.as_bytes() {
+        &[a, b] => Ok(noodles::sam::alignment::record::data::field::Tag::new(a, b)),
+        _ => Err(PyValueError::new_err("tag name must be 2 chars")),
     }
-    if let Ok(f) = obj.extract::<f32>() {
-        return Ok(BufV::Float(f));
-    }
-    if let Ok(s) = obj.extract::<String>() {
-        return Ok(BufV::String(s.into_bytes().into()));
-    }
-    if let Ok(b) = obj.extract::<Vec<u8>>() {
-        return Ok(BufV::String(b.into()));
-    }
-    Err(PyTypeError::new_err(format!(
-        "set_tag: unsupported Python type for tag value: {}",
-        obj.get_type().name()?
-    )))
+}
+
+/// SAM text of a header, with every field of every line.
+fn header_text(header: &noodles::sam::Header) -> PyResult<String> {
+    let text = crate::common::header_text(header)?;
+    Ok(String::from_utf8_lossy(&text).into_owned())
+}
+
+/// Phred+33 text.
+fn quality_text(scores: Vec<u8>) -> String {
+    scores
+        .into_iter()
+        .map(|q| char::from(q.saturating_add(33)))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -425,11 +536,14 @@ impl AlignmentFile {
                     "mode='wb' requires either template=AlignmentFile or header=Header",
                 ));
             };
+            // Truncating the template would destroy the reads being copied.
+            if let Some(t) = template {
+                crate::common::check_alias(&t.path, std::path::Path::new(path))?;
+            }
             let file = std::fs::File::create(path)
                 .map_err(|e| PyIOError::new_err(format!("create {path}: {e}")))?;
             let mut writer: BamFileWriter = noodles::bam::io::Writer::new(file);
-            writer
-                .write_header(&hdr)
+            crate::common::write_bam_header(writer.get_mut(), &hdr)
                 .map_err(|e| PyIOError::new_err(format!("write BAM header: {e}")))?;
             return Ok(Self {
                 path: path.to_string(),
@@ -802,7 +916,7 @@ impl AlignmentFile {
         }
         let mut reader = open_streaming(&self.path)?;
         let header = std::sync::Arc::new(read_header_streaming(&mut reader)?);
-        let mut out = Vec::with_capacity(n);
+        let mut out = Vec::new();
         let mut record = noodles::bam::Record::default();
         for _ in 0..n {
             match reader.read_record(&mut record) {
@@ -981,14 +1095,18 @@ impl AlignmentFile {
         let (first, end) = crate::common::interval(start, end, Some(length))?
             .ok_or_else(|| PyValueError::new_err("empty coverage interval"))?;
         let flag_filter = read_callback_mask(read_callback)?;
-        let (_pos, a, c, g, t, _n, _depth) = pileup_bases(
+        let (_pos, a, c, g, t, _n, _depth) = crate::pileup::counts(
             &self.path,
             contig,
             first as u64,
             end as u64,
             1,
             0,
-            quality_threshold,
+            // pysam drops bases without a quality as soon as a threshold is set.
+            crate::common::BaseFilter {
+                min: quality_threshold,
+                keep_missing: false,
+            },
             usize::MAX,
             num_threads,
             flag_filter,
@@ -1113,13 +1231,19 @@ impl AlignmentFile {
     /// pysam `version` — backend identification string.
     #[getter]
     fn version(&self) -> &'static str {
-        "noodles 0.107 (via rubam)"
+        "noodles 0.122 (via rubam)"
     }
-    /// pysam `nocoordinate` — always 0 (rubam does not separately track
-    /// unmapped-without-coordinate records).
+    /// pysam `nocoordinate`: unmapped reads without coordinates, from the index.
     #[getter]
-    fn nocoordinate(&self) -> u64 {
-        0
+    fn nocoordinate(&self) -> PyResult<u64> {
+        self.ensure_reader()?;
+        if is_cram(&self.path) {
+            return Err(PyIOError::new_err(
+                "nocoordinate is not yet implemented for CRAM files",
+            ));
+        }
+        let reader = open_indexed(&self.path)?;
+        Ok(reader.index().unplaced_unmapped_record_count().unwrap_or(0))
     }
     /// pysam `index_filename` — `.bai` / `.csi` if present, else None.
     #[getter]
@@ -1140,12 +1264,10 @@ impl AlignmentFile {
     /// pysam `text` — raw SAM-format header string.
     #[getter]
     fn text(&self) -> PyResult<String> {
-        // We delegate to noodles' debug repr of the header — full SAM
-        // serialization with @HD/@SQ/@PG/@CO sections lands in a follow-up.
-        Ok(match &self.header {
-            Some(h) => format!("{h:?}"),
-            None => String::new(),
-        })
+        match &self.header {
+            Some(h) => header_text(h),
+            None => Ok(String::new()),
+        }
     }
 
     /// pysam `get_tid(name)` / `gettid(name)` — contig name → index.
@@ -1205,7 +1327,7 @@ impl AlignmentFile {
     #[getter]
     fn unmapped(&self, py: Python<'_>) -> PyResult<u64> {
         let stats = self.get_index_statistics(py)?;
-        let mut total = 0u64;
+        let mut total = self.nocoordinate()?;
         for item in stats.iter() {
             let d: &Bound<pyo3::types::PyDict> = item.cast()?;
             if let Some(u) = d.get_item("unmapped")? {
@@ -1271,13 +1393,17 @@ impl AlignmentFile {
         end: Option<usize>,
     ) -> PyResult<(i64, Option<usize>, Option<usize>)> {
         if let Some(r) = region {
-            let mut parts = r.splitn(2, ':');
+            // HLA contig names hold colons.
+            if self.is_valid_reference_name(r) {
+                return Ok((self.get_tid(r), None, None));
+            }
+            let mut parts = r.rsplitn(2, ':').collect::<Vec<_>>().into_iter().rev();
             let chr = parts.next().unwrap_or("");
             let coords = parts.next();
             let (s, e) = if let Some(c) = coords {
                 let c_clean = c.replace(',', "");
                 let mut se = c_clean.splitn(2, '-');
-                let s_str = se.next().unwrap_or("1");
+                let s_str = se.next().filter(|s| !s.is_empty()).unwrap_or("1");
                 let s: usize = s_str
                     .parse()
                     .map_err(|_| PyValueError::new_err(format!("bad start in region: {r:?}")))?;
@@ -1324,25 +1450,47 @@ impl AlignedSegment {
     /// All write-side setters route through here so the BAM-fetched and
     /// CRAM-fetched paths share the same mutation code.
     fn ensure_record_buf(&mut self) -> PyResult<&mut RecordBuf> {
-        // Two-phase to satisfy the borrow checker: convert (consuming the
-        // old enum variant) first, then return a mutable ref to the new one.
-        if let AnyRecord::Bam(_) = &self.record {
-            let owned = std::mem::replace(&mut self.record, AnyRecord::Cram(RecordBuf::default()));
-            let bam_rec = match owned {
-                AnyRecord::Bam(r) => r,
-                _ => unreachable!(),
-            };
-            let buf =
-                RecordBuf::try_from_alignment_record(&self.header, &bam_rec).map_err(|e| {
-                    PyIOError::new_err(format!(
-                        "failed to materialise BAM record into a mutable RecordBuf: {e}"
-                    ))
-                })?;
+        // Two-phase to satisfy the borrow checker. The read is left as it was
+        // when it cannot be converted.
+        if let AnyRecord::Bam(bam_rec) = &self.record {
+            let buf = RecordBuf::try_from_alignment_record(&self.header, bam_rec).map_err(|e| {
+                PyIOError::new_err(format!(
+                    "failed to materialise BAM record into a mutable RecordBuf: {e}"
+                ))
+            })?;
             self.record = AnyRecord::Cram(buf);
         }
         match &mut self.record {
             AnyRecord::Cram(r) => Ok(r),
             AnyRecord::Bam(_) => unreachable!("materialisation above turned this into Cram"),
+        }
+    }
+
+    /// Every tag with its BAM type.
+    fn tag_values(
+        &self,
+    ) -> PyResult<
+        Vec<(
+            String,
+            noodles::sam::alignment::record_buf::data::field::Value,
+        )>,
+    > {
+        let name = |tag: &[u8]| String::from_utf8_lossy(tag).into_owned();
+        match &self.record {
+            AnyRecord::Bam(r) => r
+                .data()
+                .iter()
+                .map(|entry| {
+                    let (tag, value) = entry?;
+                    Ok((name(tag.as_ref()), value.try_into()?))
+                })
+                .collect::<std::io::Result<_>>()
+                .map_err(|e| PyIOError::new_err(format!("tags: {e}"))),
+            AnyRecord::Cram(r) => Ok(r
+                .data()
+                .iter()
+                .map(|(tag, value)| (name(tag.as_ref()), value.clone()))
+                .collect()),
         }
     }
 
@@ -1378,9 +1526,13 @@ impl AlignedSegment {
     #[new]
     #[pyo3(signature = (header = None))]
     fn py_new(header: Option<&Header>) -> PyResult<Self> {
+        use noodles::sam::alignment::record::{Flags, MappingQuality};
         let hdr = header.map(|h| h.inner.clone()).unwrap_or_default();
+        let mut record = RecordBuf::default();
+        *record.flags_mut() = Flags::empty();
+        *record.mapping_quality_mut() = MappingQuality::new(0);
         Ok(Self {
-            record: AnyRecord::Cram(RecordBuf::default()),
+            record: AnyRecord::Cram(record),
             header: hdr,
         })
     }
@@ -1396,7 +1548,7 @@ impl AlignedSegment {
     #[setter(query_name)]
     fn set_query_name(&mut self, v: &str) -> PyResult<()> {
         let rec = self.ensure_record_buf()?;
-        *rec.name_mut() = Some(v.as_bytes().to_vec().into());
+        *rec.name_mut() = (!matches!(v, "" | "*")).then(|| v.as_bytes().to_vec().into());
         Ok(())
     }
 
@@ -1518,37 +1670,29 @@ impl AlignedSegment {
         Ok(())
     }
 
-    /// Set or replace a 2-char auxiliary tag. Value may be int/float/str/bytes
-    /// (pysam's documented set for `set_tag`). Existing array (`B`) tags are
-    /// not supported on the write path yet (mirrors the read-side gap).
-    fn set_tag(&mut self, name: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
-        use noodles::sam::alignment::record::data::field::Tag;
-        if name.len() != 2 {
-            return Err(PyValueError::new_err("tag name must be 2 chars"));
+    /// Set or replace a 2-char auxiliary tag. The value may be an int, float,
+    /// str, bytes, list, tuple or `array.array`; `None` deletes the tag.
+    /// `value_type` forces a SAM type letter, as in pysam.
+    #[pyo3(signature = (name, value, value_type = None))]
+    fn set_tag(
+        &mut self,
+        name: &str,
+        value: &Bound<'_, PyAny>,
+        value_type: Option<&str>,
+    ) -> PyResult<()> {
+        let tag = parse_tag_name(name)?;
+        if value.is_none() {
+            return self.remove_tag(name);
         }
-        let bytes: [u8; 2] = name
-            .as_bytes()
-            .try_into()
-            .map_err(|_| PyValueError::new_err("tag name must be 2 chars"))?;
-        let tag = Tag::new(bytes[0], bytes[1]);
-        let value = py_to_tag_value(value)?;
-        let rec = self.ensure_record_buf()?;
-        rec.data_mut().insert(tag, value);
+        let value = py_to_tag_value(value, value_type)?;
+        self.ensure_record_buf()?.data_mut().insert(tag, value);
         Ok(())
     }
 
     /// Remove a 2-char auxiliary tag if present. Silently no-ops on a missing
     /// tag (matches pysam, which does not raise).
     fn remove_tag(&mut self, name: &str) -> PyResult<()> {
-        use noodles::sam::alignment::record::data::field::Tag;
-        if name.len() != 2 {
-            return Err(PyValueError::new_err("tag name must be 2 chars"));
-        }
-        let bytes: [u8; 2] = name
-            .as_bytes()
-            .try_into()
-            .map_err(|_| PyValueError::new_err("tag name must be 2 chars"))?;
-        let tag = Tag::new(bytes[0], bytes[1]);
+        let tag = parse_tag_name(name)?;
         let rec = self.ensure_record_buf()?;
         rec.data_mut().remove(&tag);
         Ok(())
@@ -1557,28 +1701,28 @@ impl AlignedSegment {
     /// Bulk-replace the tag set. Existing tags are cleared first; matches
     /// pysam's `seg.tags = [(name, value), ...]` property assignment.
     ///
-    /// Each entry must be a `(str, value)` tuple where value is one of
-    /// int/float/str/bytes (the same set `set_tag` accepts).
+    /// Each entry is `(name, value)` or `(name, value, value_type)`, with the
+    /// values `set_tag` accepts.
     #[setter(tags)]
-    fn set_tags(&mut self, tags: &Bound<'_, pyo3::types::PyList>) -> PyResult<()> {
-        use noodles::sam::alignment::record::data::field::Tag;
+    fn set_tags(&mut self, tags: &Bound<'_, PyAny>) -> PyResult<()> {
         // Build the new table eagerly so a failure leaves the record untouched.
-        let mut staged: Vec<(Tag, _)> = Vec::with_capacity(tags.len());
-        for item in tags.iter() {
-            let tup: (String, Bound<'_, PyAny>) = item.extract().map_err(|e| {
-                PyTypeError::new_err(format!(
-                    "set_tags: each entry must be a (str, value) tuple: {e}"
-                ))
-            })?;
-            let (name, val) = tup;
-            if name.len() != 2 {
-                return Err(PyValueError::new_err("tag name must be 2 chars"));
-            }
-            let bytes: [u8; 2] = name
-                .as_bytes()
-                .try_into()
-                .map_err(|_| PyValueError::new_err("tag name must be 2 chars"))?;
-            staged.push((Tag::new(bytes[0], bytes[1]), py_to_tag_value(&val)?));
+        let mut staged = Vec::new();
+        for item in tags.try_iter()? {
+            let item = item?;
+            let fields: Vec<Bound<'_, PyAny>> = item.extract().unwrap_or_default();
+            let (name, value, kind) = match fields.as_slice() {
+                [name, value] => (name, value, None),
+                [name, value, kind] => (name, value, Some(kind.extract::<String>()?)),
+                _ => {
+                    return Err(PyTypeError::new_err(
+                        "set_tags: each entry must be a (name, value[, type]) tuple",
+                    ))
+                }
+            };
+            staged.push((
+                parse_tag_name(&name.extract::<String>()?)?,
+                py_to_tag_value(value, kind.as_deref())?,
+            ));
         }
         let rec = self.ensure_record_buf()?;
         rec.data_mut().clear();
@@ -1594,7 +1738,8 @@ impl AlignedSegment {
     /// Key set mirrors pysam.AlignedSegment.to_dict (subset that rubam
     /// already supports on the read side): `name`, `flag`, `ref_name`,
     /// `ref_pos`, `map_quality`, `cigar`, `next_ref_name`, `next_ref_pos`,
-    /// `length`, `seq`, `qual`, `tags`.
+    /// `length`, `seq`, `qual`, `tags`, plus `tag_types` for the types that
+    /// a Python value alone does not carry (`A` and `H`).
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
         use pyo3::types::PyDict;
         let d = PyDict::new(py);
@@ -1631,6 +1776,14 @@ impl AlignedSegment {
         d.set_item("seq", self.query_sequence()?)?;
         d.set_item("qual", self.query_qualities()?)?;
         d.set_item("tags", self.tags(py)?)?;
+        let types = PyDict::new(py);
+        for (name, value) in self.tag_values()? {
+            let kind = tag_type(&value);
+            if matches!(kind, 'A' | 'H') {
+                types.set_item(name, kind)?;
+            }
+        }
+        d.set_item("tag_types", types)?;
         Ok(d)
     }
 
@@ -1646,10 +1799,7 @@ impl AlignedSegment {
         d: &Bound<'_, pyo3::types::PyDict>,
     ) -> PyResult<Self> {
         // Construct an empty buffer bound to the header.
-        let mut seg = Self {
-            record: AnyRecord::Cram(RecordBuf::default()),
-            header: header.inner.clone(),
-        };
+        let mut seg = Self::py_new(Some(header))?;
 
         // Resolve a reference name to its 0-based index in the header.
         let resolve_ref = |name_opt: Option<String>| -> PyResult<Option<usize>> {
@@ -1732,7 +1882,14 @@ impl AlignedSegment {
                 let list = v.cast::<pyo3::types::PyList>().map_err(|_| {
                     PyTypeError::new_err("from_dict: 'tags' must be a list of (name, value) tuples")
                 })?;
-                seg.set_tags(list)?;
+                seg.set_tags(list.as_any())?;
+                if let Some(types) = d.get_item("tag_types")? {
+                    for (name, kind) in types.cast::<pyo3::types::PyDict>()?.iter() {
+                        let (name, kind): (String, String) = (name.extract()?, kind.extract()?);
+                        let value = seg.get_tag(d.py(), &name)?;
+                        seg.set_tag(&name, &value, Some(&kind))?;
+                    }
+                }
             }
         }
 
@@ -1833,6 +1990,14 @@ impl AlignedSegment {
 
     #[getter]
     fn reference_end(&self) -> PyResult<Option<usize>> {
+        // A placed read without alignment has a position but no span
+        let aligned = match &self.record {
+            AnyRecord::Bam(r) => !r.cigar().is_empty(),
+            AnyRecord::Cram(r) => !r.cigar().as_ref().is_empty(),
+        };
+        if self.is_unmapped() || !aligned {
+            return Ok(None);
+        }
         match &self.record {
             AnyRecord::Bam(r) => match r.alignment_end() {
                 Some(Ok(p)) => Ok(Some(p.get())),
@@ -2338,16 +2503,12 @@ impl AlignedSegment {
     /// pysam `query_qualities_str` — ASCII-encoded full-length quality string.
     #[getter]
     fn query_qualities_str(&self) -> PyResult<Option<String>> {
-        Ok(self
-            .query_qualities()?
-            .map(|v| v.iter().map(|&q| char::from(q + 33)).collect()))
+        Ok(self.query_qualities()?.map(quality_text))
     }
     /// pysam `query_alignment_qualities_str` — ASCII-encoded alignment-region quality string.
     #[getter]
     fn query_alignment_qualities_str(&self) -> PyResult<Option<String>> {
-        Ok(self
-            .query_alignment_qualities()?
-            .map(|v| v.iter().map(|&q| char::from(q + 33)).collect()))
+        Ok(self.query_alignment_qualities()?.map(quality_text))
     }
     #[getter]
     fn seq(&self) -> PyResult<Option<String>> {
@@ -2368,17 +2529,19 @@ impl AlignedSegment {
             _ => Ok(None),
         }
     }
+    /// pysam `rlen`: alias of `query_length`, not of the reference span.
     #[getter]
-    fn rlen(&self) -> PyResult<Option<usize>> {
-        self.alen()
+    fn rlen(&self) -> usize {
+        self.query_length()
     }
     #[getter]
     fn reference_length(&self) -> PyResult<Option<usize>> {
         self.alen()
     }
+    /// pysam `qlen`: alias of `query_alignment_length`, soft clips excluded.
     #[getter]
     fn qlen(&self) -> PyResult<usize> {
-        Ok(self.query_length())
+        self.query_alignment_length()
     }
 
     /// pysam `is_forward` — opposite of `is_reverse`.
@@ -2422,24 +2585,33 @@ impl AlignedSegment {
     /// pysam `setTag(name, value)` — camelCase alias of `set_tag`.
     #[pyo3(name = "setTag")]
     fn set_tag_camel(&mut self, name: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
-        self.set_tag(name, value)
+        self.set_tag(name, value, None)
     }
 
-    /// pysam `infer_query_length(always=True)` — sequence length derived
-    /// from CIGAR M/I/=/X/S operations, ignoring N/D/H/P.
+    /// Sum of the CIGAR lengths of the operations in `kinds`, None without CIGAR.
+    fn cigar_length(&self, kinds: &[u8]) -> PyResult<Option<usize>> {
+        Ok(self.cigartuples()?.map(|ops| {
+            ops.iter()
+                .filter(|(op, _)| kinds.contains(op))
+                .map(|(_, len)| len)
+                .sum()
+        }))
+    }
+    /// pysam `infer_query_length(always=True)`: read length from the CIGAR
+    /// M/I/S/=/X operations. None without a CIGAR.
     #[pyo3(signature = (always = true))]
-    fn infer_query_length(&self, always: bool) -> PyResult<usize> {
+    fn infer_query_length(&self, always: bool) -> PyResult<Option<usize>> {
         let _ = always;
-        Ok(self.query_length())
+        self.cigar_length(&[0, 1, 4, 7, 8])
     }
-    /// pysam `infer_read_length` — alias.
-    fn infer_read_length(&self) -> PyResult<usize> {
-        Ok(self.query_length())
+    /// pysam `infer_read_length`: same, with the hard-clipped bases.
+    fn infer_read_length(&self) -> PyResult<Option<usize>> {
+        self.cigar_length(&[0, 1, 4, 5, 7, 8])
     }
-    /// pysam `inferred_length` property — same as `infer_read_length`.
+    /// pysam `inferred_length` property: same as `infer_query_length`.
     #[getter]
-    fn inferred_length(&self) -> PyResult<usize> {
-        Ok(self.query_length())
+    fn inferred_length(&self) -> PyResult<Option<usize>> {
+        self.infer_query_length(true)
     }
 
     /// pysam `compare(other)` — returns 0 if records are equal on the
@@ -2473,29 +2645,19 @@ impl AlignedSegment {
         self.get_overlap(start, end)
     }
 
-    /// pysam `tostring(header=None)` — return a SAM-format text line.
-    /// Minimal: `qname\tflag\trname\tpos\tmapq\tcigar\trnext\tpnext\ttlen\tseq\tqual\ttags...`
+    /// pysam `tostring(header=None)`: the complete SAM line, tags included.
     #[pyo3(signature = (header = None))]
     fn tostring(&self, header: Option<&Header>) -> PyResult<String> {
-        let _ = header;
-        let qname = self.query_name()?;
-        let flag = self.flag();
-        let rname = self.reference_name()?.unwrap_or_else(|| "*".to_string());
-        let pos = self.reference_start()?.map(|p| p + 1).unwrap_or(0);
-        let mapq = self.mapping_quality();
-        let cigar = self.cigarstring()?.unwrap_or_else(|| "*".to_string());
-        let rnext = "*";
-        let pnext = self.mate_reference_start()?.map(|p| p + 1).unwrap_or(0);
-        let tlen = self.template_length();
-        let seq = self.query_sequence()?.unwrap_or_else(|| "*".to_string());
-        let qual_str: String = match self.query_qualities()? {
-            None => "*".to_string(),
-            Some(v) if v.is_empty() => "*".to_string(),
-            Some(v) => v.iter().map(|&q| char::from(q + 33)).collect(),
-        };
-        Ok(format!(
-            "{qname}\t{flag}\t{rname}\t{pos}\t{mapq}\t{cigar}\t{rnext}\t{pnext}\t{tlen}\t{seq}\t{qual_str}"
-        ))
+        use noodles::sam::alignment::io::Write as _;
+        let header = header.map_or(&self.header, |h| &h.inner);
+        let mut writer = noodles::sam::io::Writer::new(Vec::new());
+        match &self.record {
+            AnyRecord::Bam(r) => writer.write_alignment_record(header, r),
+            AnyRecord::Cram(r) => writer.write_alignment_record(header, r),
+        }
+        .map_err(|e| PyValueError::new_err(format!("SAM record: {e}")))?;
+        let line = String::from_utf8_lossy(writer.get_ref());
+        Ok(line.trim_end_matches('\n').to_owned())
     }
     /// pysam `to_string()` — alias (snake_case + camelCase variants).
     fn to_string(&self) -> PyResult<String> {
@@ -2505,165 +2667,30 @@ impl AlignedSegment {
     /// pysam `fromstring(sam_line, header)` — parse a SAM-format text
     /// record into a fresh AlignedSegment.
     ///
-    /// Returns a synthesized `AlignedSegment` bound to `header` with
-    /// the canonical fields (qname/flag/rname/pos/mapq/cigar/rnext/
-    /// pnext/tlen/seq/qual) populated. Tag fields after the canonical
-    /// 11 columns are parsed in best-effort fashion: scalar `i`, `f`,
-    /// `Z`, `A` types are set via `set_tag`; `B`/array tags currently
-    /// raise a clear error.
+    /// Every field and tag keeps its SAM type. A malformed line, or a reference
+    /// missing from `header`, raises ValueError.
     #[classmethod]
     fn fromstring(
         _cls: &Bound<'_, pyo3::types::PyType>,
         line: &str,
         header: &Header,
     ) -> PyResult<AlignedSegment> {
-        let mut fields = line.trim_end_matches('\n').split('\t');
-        let qname = fields
-            .next()
-            .ok_or_else(|| PyValueError::new_err("missing qname"))?;
-        let flag: u16 = fields
-            .next()
-            .ok_or_else(|| PyValueError::new_err("missing flag"))?
-            .parse()
-            .map_err(|e| PyValueError::new_err(format!("bad flag: {e}")))?;
-        let rname = fields
-            .next()
-            .ok_or_else(|| PyValueError::new_err("missing rname"))?;
-        let pos: usize = fields
-            .next()
-            .ok_or_else(|| PyValueError::new_err("missing pos"))?
-            .parse()
-            .map_err(|e| PyValueError::new_err(format!("bad pos: {e}")))?;
-        let mapq: u8 = fields
-            .next()
-            .ok_or_else(|| PyValueError::new_err("missing mapq"))?
-            .parse()
-            .map_err(|e| PyValueError::new_err(format!("bad mapq: {e}")))?;
-        let cigar = fields
-            .next()
-            .ok_or_else(|| PyValueError::new_err("missing cigar"))?;
-        let rnext = fields
-            .next()
-            .ok_or_else(|| PyValueError::new_err("missing rnext"))?;
-        let pnext: usize = fields
-            .next()
-            .ok_or_else(|| PyValueError::new_err("missing pnext"))?
-            .parse()
-            .map_err(|e| PyValueError::new_err(format!("bad pnext: {e}")))?;
-        let tlen: i32 = fields
-            .next()
-            .ok_or_else(|| PyValueError::new_err("missing tlen"))?
-            .parse()
-            .map_err(|e| PyValueError::new_err(format!("bad tlen: {e}")))?;
-        let seq = fields
-            .next()
-            .ok_or_else(|| PyValueError::new_err("missing seq"))?;
-        let qual = fields
-            .next()
-            .ok_or_else(|| PyValueError::new_err("missing qual"))?;
-
-        // Construct using the existing `#[new]` constructor on AlignedSegment.
-        // This requires a synthesized RecordBuf inside AnyRecord::Cram.
-        let mut seg = Self::py_new(Some(header))?;
-        seg.set_query_name(qname)?;
-        seg.set_flag(flag)?;
-        if rname != "*" {
-            let tid = header
-                .inner
-                .reference_sequences()
-                .get_index_of(rname.as_bytes());
-            seg.set_reference_id(tid)?;
+        let line = line.trim_end_matches(['\r', '\n']);
+        let mut record = RecordBuf::default();
+        let bad = |e: String| PyValueError::new_err(format!("invalid SAM record: {e}"));
+        if line.is_empty() || line.contains(['\r', '\n']) {
+            return Err(bad("expected one line".into()));
         }
-        if pos != 0 {
-            seg.set_reference_start(Some(pos - 1))?;
+        noodles::sam::io::Reader::new(line.as_bytes())
+            .read_record_buf(&header.inner, &mut record)
+            .map_err(|e| bad(e.to_string()))?;
+        let (spanned, bases) = (record.cigar().read_length(), record.sequence().len());
+        if !record.cigar().as_ref().is_empty() && bases != 0 && spanned != bases {
+            return Err(bad(format!(
+                "CIGAR covers {spanned} bases but SEQ has {bases}"
+            )));
         }
-        seg.set_mapping_quality(mapq)?;
-        if cigar != "*" {
-            seg.set_cigarstring(cigar)?;
-        }
-        if rnext != "*" {
-            let rid = if rnext == "=" {
-                seg.reference_id()?
-            } else {
-                header
-                    .inner
-                    .reference_sequences()
-                    .get_index_of(rnext.as_bytes())
-            };
-            seg.set_mate_reference_id(rid)?;
-        }
-        if pnext != 0 {
-            seg.set_mate_reference_start(Some(pnext - 1))?;
-        }
-        seg.set_template_length(tlen)?;
-        if seq != "*" {
-            seg.set_query_sequence(seq)?;
-        }
-        if qual != "*" {
-            let qvec: Vec<u8> = qual.bytes().map(|b| b.saturating_sub(33)).collect();
-            seg.set_query_qualities(qvec)?;
-        }
-        // Tags: TAG:TYPE:VALUE
-        Python::attach(|py| -> PyResult<()> {
-            for tag in fields {
-                let mut tparts = tag.splitn(3, ':');
-                let name = tparts.next().unwrap_or("");
-                let ty = tparts.next().unwrap_or("");
-                let val = tparts.next().unwrap_or("");
-                if name.len() != 2 {
-                    continue;
-                }
-                let value: Bound<'_, PyAny> = match ty {
-                    "i" => {
-                        let n: i64 = val.parse().map_err(|e| {
-                            PyValueError::new_err(format!("bad int tag {tag}: {e}"))
-                        })?;
-                        n.into_pyobject(py)?.into_any()
-                    }
-                    "f" => {
-                        let f: f64 = val.parse().map_err(|e| {
-                            PyValueError::new_err(format!("bad float tag {tag}: {e}"))
-                        })?;
-                        f.into_pyobject(py)?.into_any()
-                    }
-                    "Z" | "H" | "A" => val.into_pyobject(py)?.into_any(),
-                    "B" => {
-                        let mut parts = val.split(',');
-                        let kind = match parts.next().unwrap_or("") {
-                            "c" => "b",
-                            "C" => "B",
-                            "s" => "h",
-                            "S" => "H",
-                            "i" => "i",
-                            "I" => "I",
-                            "f" => "f",
-                            _ => return Err(PyValueError::new_err("invalid BAM array type")),
-                        };
-                        let values = PyList::empty(py);
-                        for part in parts {
-                            if kind == "f" {
-                                values.append(
-                                    part.parse::<f32>()
-                                        .map_err(|_| PyValueError::new_err("invalid float"))?,
-                                )?;
-                            } else {
-                                values.append(
-                                    part.parse::<i64>()
-                                        .map_err(|_| PyValueError::new_err("invalid integer"))?,
-                                )?;
-                            }
-                        }
-                        py.import("array")?
-                            .getattr("array")?
-                            .call1((kind, values))?
-                    }
-                    _ => continue,
-                };
-                seg.set_tag(name, &value)?;
-            }
-            Ok(())
-        })?;
-        Ok(seg)
+        Ok(Self::new(AnyRecord::Cram(record), header.inner.clone()))
     }
 }
 
@@ -2802,6 +2829,12 @@ impl Header {
             let entry = PyDict::new(py);
             entry.set_item("SN", String::from_utf8_lossy(name).into_owned())?;
             entry.set_item("LN", ref_seq.length().get())?;
+            for (tag, val) in ref_seq.other_fields().iter() {
+                entry.set_item(
+                    String::from_utf8_lossy(tag.as_ref()).into_owned(),
+                    String::from_utf8_lossy(val).into_owned(),
+                )?;
+            }
             sq.append(entry)?;
         }
         d.set_item("SQ", sq)?;
@@ -2892,56 +2925,13 @@ impl Header {
     }
 
     /// pysam `tostring()` / `to_string()` / `__str__` — SAM-format header text.
-    fn tostring(&self) -> String {
-        use std::fmt::Write;
-        let mut out = String::new();
-        // Best-effort SAM text. Full noodles SAM-header serializer needs
-        // a writer; we hand-roll the basics here so the round-trip is
-        // pysam-shaped.
-        if let Some(hd) = self.inner.header() {
-            let _ = writeln!(out, "@HD\tVN:{}", hd.version());
-        }
-        for (name, rs) in self.inner.reference_sequences().iter() {
-            let _ = writeln!(
-                out,
-                "@SQ\tSN:{}\tLN:{}",
-                String::from_utf8_lossy(name),
-                rs.length().get()
-            );
-        }
-        for (id, group) in self.inner.read_groups().iter() {
-            let _ = write!(out, "@RG\tID:{}", String::from_utf8_lossy(id));
-            for (tag, val) in group.other_fields().iter() {
-                let _ = write!(
-                    out,
-                    "\t{}:{}",
-                    String::from_utf8_lossy(tag.as_ref()),
-                    String::from_utf8_lossy(val)
-                );
-            }
-            let _ = writeln!(out);
-        }
-        for (id, program) in self.inner.programs().as_ref().iter() {
-            let _ = write!(out, "@PG\tID:{}", String::from_utf8_lossy(id));
-            for (tag, val) in program.other_fields().iter() {
-                let _ = write!(
-                    out,
-                    "\t{}:{}",
-                    String::from_utf8_lossy(tag.as_ref()),
-                    String::from_utf8_lossy(val)
-                );
-            }
-            let _ = writeln!(out);
-        }
-        for c in self.inner.comments().iter() {
-            let _ = writeln!(out, "@CO\t{}", String::from_utf8_lossy(c));
-        }
-        out
+    fn tostring(&self) -> PyResult<String> {
+        header_text(&self.inner)
     }
-    fn to_string(&self) -> String {
+    fn to_string(&self) -> PyResult<String> {
         self.tostring()
     }
-    fn __str__(&self) -> String {
+    fn __str__(&self) -> PyResult<String> {
         self.tostring()
     }
 }
@@ -3103,112 +3093,58 @@ impl AlignedSegment {
         }
     }
 
+    /// Query bounds inside the soft clips. Hard clips are not in the sequence.
+    fn query_span(&self) -> PyResult<(usize, usize)> {
+        let ops = self.cigartuples()?.unwrap_or_default();
+        let clip = |ops: &mut dyn Iterator<Item = &(u8, usize)>| {
+            ops.take_while(|(op, _)| matches!(op, 4 | 5))
+                .filter(|(op, _)| *op == 4)
+                .map(|(_, len)| len)
+                .sum::<usize>()
+        };
+        let length = match self.query_length() {
+            0 => self.infer_query_length(true)?.unwrap_or(0),
+            n => n,
+        };
+        let start = clip(&mut ops.iter());
+        Ok((start, length.saturating_sub(clip(&mut ops.iter().rev()))))
+    }
+
     /// pysam `query_alignment_sequence` — sequence WITHOUT soft-clipped bases.
     #[getter]
     fn query_alignment_sequence(&self) -> PyResult<Option<String>> {
-        let Some(seq) = self.query_sequence()? else {
-            return Ok(None);
-        };
-        let Some(cig) = self.cigartuples()? else {
-            return Ok(Some(seq));
-        };
-        let mut q: usize = 0;
-        let mut out = String::with_capacity(seq.len());
-        for (op, len) in cig {
-            match op {
-                4 => {
-                    q += len;
-                } // S: skip
-                5 | 6 => {} // H, P: no consume
-                0 | 1 | 7 | 8 => {
-                    // M, I, =, X: consume query
-                    for _ in 0..len {
-                        if let Some(c) = seq.chars().nth(q) {
-                            out.push(c);
-                        }
-                        q += 1;
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(Some(out))
+        let (start, end) = self.query_span()?;
+        Ok(self
+            .query_sequence()?
+            .map(|s| s.get(start..end).unwrap_or_default().to_owned()))
     }
 
     /// pysam `query_alignment_qualities` — qualities WITHOUT soft-clipped bases.
     #[getter]
     fn query_alignment_qualities(&self) -> PyResult<Option<Vec<u8>>> {
-        let Some(qual) = self.query_qualities()? else {
-            return Ok(None);
-        };
-        let Some(cig) = self.cigartuples()? else {
-            return Ok(Some(qual));
-        };
-        let mut q: usize = 0;
-        let mut out: Vec<u8> = Vec::with_capacity(qual.len());
-        for (op, len) in cig {
-            match op {
-                4 => {
-                    q += len;
-                }
-                5 | 6 => {}
-                0 | 1 | 7 | 8 => {
-                    for _ in 0..len {
-                        if q < qual.len() {
-                            out.push(qual[q]);
-                        }
-                        q += 1;
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(Some(out))
+        let (start, end) = self.query_span()?;
+        Ok(self
+            .query_qualities()?
+            .map(|q| q.get(start..end).unwrap_or_default().to_vec()))
     }
 
-    /// pysam `query_alignment_start` — first non-soft-clip query position.
+    /// pysam `query_alignment_start` — first non-clipped query position.
     #[getter]
     fn query_alignment_start(&self) -> PyResult<usize> {
-        let Some(cig) = self.cigartuples()? else {
-            return Ok(0);
-        };
-        let mut q = 0usize;
-        for (op, len) in cig {
-            if op == 4 {
-                q += len;
-            } else {
-                break;
-            }
-        }
-        Ok(q)
+        Ok(self.query_span()?.0)
     }
 
-    /// pysam `query_alignment_end` — last non-soft-clip query position (exclusive).
+    /// pysam `query_alignment_end` — last non-clipped query position (exclusive).
     #[getter]
     fn query_alignment_end(&self) -> PyResult<usize> {
-        let Some(seq) = self.query_sequence()? else {
-            return Ok(0);
-        };
-        let Some(cig) = self.cigartuples()? else {
-            return Ok(seq.len());
-        };
-        let mut tail_clip = 0usize;
-        for (op, len) in cig.iter().rev() {
-            if *op == 4 {
-                tail_clip += *len;
-            } else {
-                break;
-            }
-        }
-        Ok(seq.len().saturating_sub(tail_clip))
+        Ok(self.query_span()?.1)
     }
 
     /// pysam `query_alignment_length`.
     #[getter]
     fn query_alignment_length(&self) -> PyResult<usize> {
-        Ok(self
-            .query_alignment_end()?
-            .saturating_sub(self.query_alignment_start()?))
+        let (start, end) = self.query_span()?;
+        Ok(end.saturating_sub(start))
     }
 
     /// pysam `modified_bases` — parse MM/ML tags into
@@ -3498,42 +3434,26 @@ impl AlignedSegment {
             inner: self.header.clone(),
         }
     }
-    /// pysam `get_tags(with_value_type=False)` — method form of `tags`.
+    /// pysam `get_tags(with_value_type=False)`: method form of `tags`, with an
+    /// optional third item holding the BAM type letter.
     #[pyo3(signature = (with_value_type = false))]
     fn pysam_get_tags<'py>(
         &self,
         py: Python<'py>,
         with_value_type: bool,
     ) -> PyResult<Bound<'py, pyo3::types::PyList>> {
-        let _ = with_value_type;
-        self.tags(py)
+        if !with_value_type {
+            return self.tags(py);
+        }
+        let out = PyList::empty(py);
+        for (name, value) in self.tag_values()? {
+            out.append((name, record_buf_value_to_py(py, &value)?, tag_type(&value)))?;
+        }
+        Ok(out)
     }
-    /// pysam `set_tags(tags)` — bulk replacement (kept as a fresh wrapper).
-    fn pysam_set_tags(
-        &mut self,
-        py: Python<'_>,
-        tags: Vec<Bound<'_, pyo3::types::PyAny>>,
-    ) -> PyResult<()> {
-        // Snapshot existing tag names, then remove them.
-        let names: Vec<String> = {
-            let cur = self.tags(py)?;
-            let mut out = Vec::new();
-            for entry in cur.iter() {
-                let t: &Bound<pyo3::types::PyTuple> = entry.cast()?;
-                out.push(t.get_item(0)?.extract::<String>()?);
-            }
-            out
-        };
-        for n in names {
-            let _ = self.remove_tag(&n);
-        }
-        for tup_any in tags {
-            let tup: &Bound<pyo3::types::PyTuple> = tup_any.cast()?;
-            let name: String = tup.get_item(0)?.extract()?;
-            let value = tup.get_item(1)?;
-            self.set_tag(&name, &value)?;
-        }
-        Ok(())
+    /// pysam `set_tags(tags)`: method form of the `tags` setter.
+    fn pysam_set_tags(&mut self, tags: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.set_tags(tags)
     }
     /// pysam `qstart` — alias of `query_alignment_start`.
     #[getter]
@@ -3548,9 +3468,7 @@ impl AlignedSegment {
     /// pysam `qual` — phred-encoded ASCII string (`!`+score).
     #[getter]
     fn qual(&self) -> PyResult<Option<String>> {
-        Ok(self
-            .query_qualities()?
-            .map(|v| v.iter().map(|&q| char::from(q + 33)).collect()))
+        Ok(self.query_qualities()?.map(quality_text))
     }
     /// pysam `qqual` — alias of `query_alignment_qualities` (ints).
     #[getter]

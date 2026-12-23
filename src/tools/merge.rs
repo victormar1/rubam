@@ -8,10 +8,10 @@ use pyo3::prelude::*;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Write};
 use std::path::Path;
 
-use crate::common::open_streaming;
+use crate::common::{open_streaming, read_header_streaming};
 
 /// Concatenate multiple coordinate-sorted BAMs into a single output BAM.
 /// Equivalent to `samtools merge -f OUTPUT INPUTS...` (force=true by default).
@@ -31,9 +31,7 @@ fn invalid(message: &str) -> io::Error {
 }
 
 pub(crate) fn check_input(input: &str, output: &Path) -> io::Result<()> {
-    if output.try_exists()? && same_file::is_same_file(input, output)? {
-        return Err(invalid("output aliases an input file"));
-    }
+    crate::common::check_alias(input, output)?;
     check_eof(input)
 }
 
@@ -43,16 +41,7 @@ pub(super) fn check_eof(input: impl AsRef<Path>) -> io::Result<()> {
 
 pub(crate) fn check_eof_file(f: &mut File) -> io::Result<()> {
     // A block-aligned truncation can otherwise look like a normal end of stream.
-    const EOF: [u8; 28] = [
-        31, 139, 8, 4, 0, 0, 0, 0, 0, 255, 6, 0, 66, 67, 2, 0, 27, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    if f.metadata()?.len() < EOF.len() as u64 {
-        return Err(invalid("missing BGZF EOF marker"));
-    }
-    f.seek(SeekFrom::End(-28))?;
-    let mut end = [0; 28];
-    f.read_exact(&mut end)?;
-    if end != EOF {
+    if !crate::common::has_bgzf_eof(f)? {
         return Err(invalid("missing BGZF EOF marker"));
     }
     Ok(())
@@ -132,7 +121,7 @@ pub(super) fn merge_sorted(
     for input in inputs {
         check_input(input, target)?;
         let mut reader = open_streaming(input)?;
-        let h = reader.read_header()?;
+        let h = read_header_streaming(&mut reader)?;
         if let Some(first) = &common {
             compatible(first, &h)?;
         } else {
@@ -141,23 +130,38 @@ pub(super) fn merge_sorted(
         readers.push(reader);
     }
     let header = common.ok_or_else(|| invalid("merge needs at least one input"))?;
-    let mut tmp = tempfile::NamedTempFile::new_in(target.parent().unwrap_or(Path::new(".")))?;
-    let mut writer = bam::io::Writer::new(tmp.as_file_mut());
-    writer.write_header(&header)?;
+    let mut encode = |file: &mut File| write_merged(&mut readers, &header, check_tags, file);
+    if force {
+        return crate::common::publish(target, encode);
+    }
+    let mut tmp = crate::common::staged(target)?;
+    encode(tmp.as_file_mut())?;
+    tmp.persist_noclobber(target)?;
+    Ok(())
+}
+
+fn write_merged(
+    readers: &mut [crate::common::StreamingBamReader],
+    header: &sam::Header,
+    check_tags: bool,
+    file: &mut File,
+) -> io::Result<()> {
+    let mut writer = bam::io::Writer::new(&mut *file);
+    crate::common::write_bam_header(writer.get_mut(), header)?;
     let mut records = vec![RecordBuf::default(); readers.len()];
     let mut queue = BinaryHeap::new();
     for (i, reader) in readers.iter_mut().enumerate() {
-        if reader.read_record_buf(&header, &mut records[i])? != 0 {
+        if reader.read_record_buf(header, &mut records[i])? != 0 {
             queue.push(Reverse((key(&records[i]), i)));
         }
     }
     while let Some(Reverse((prev, i))) = queue.pop() {
         let r = &mut records[i];
         if check_tags {
-            validate_record(r, &header)?;
+            validate_record(r, header)?;
         }
-        writer.write_alignment_record(&header, r)?;
-        if readers[i].read_record_buf(&header, r)? != 0 {
+        writer.write_alignment_record(header, r)?;
+        if readers[i].read_record_buf(header, r)? != 0 {
             let k = key(r);
             if k < prev {
                 return Err(invalid("input is not coordinate sorted"));
@@ -165,14 +169,7 @@ pub(super) fn merge_sorted(
             queue.push(Reverse((k, i)));
         }
     }
-    writer.into_inner().finish()?.flush()?;
-    tmp.as_file().sync_all()?;
-    if force {
-        tmp.persist(target)?;
-    } else {
-        tmp.persist_noclobber(target)?;
-    }
-    Ok(())
+    writer.into_inner().finish()?.flush()
 }
 
 #[cfg(test)]

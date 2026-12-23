@@ -1,6 +1,6 @@
 //! Stable external coordinate sort. Spill runs by decoded byte budget.
 use super::merge::{check_input, merge_sorted};
-use crate::common::open_streaming;
+use crate::common::{open_streaming, read_header_streaming};
 use noodles::{
     bam,
     sam::{
@@ -49,7 +49,7 @@ fn spill(
     use rayon::prelude::*;
     pool.install(|| rows.par_sort_by_key(|r| r.0));
     let mut writer = bam::io::Writer::new(std::fs::File::create(path)?);
-    writer.write_header(h)?;
+    crate::common::write_bam_header(writer.get_mut(), h)?;
     for (_, r) in rows.drain(..) {
         writer.write_record(h, &r)?;
     }
@@ -88,13 +88,14 @@ pub fn sort_with_options(
     }
     let target = Path::new(output);
     check_input(input, target)?;
-    let dir = tempfile::tempdir_in(temp_dir.or(target.parent()).unwrap_or(Path::new(".")))?;
+    let parent = target.parent().filter(|p| !p.as_os_str().is_empty());
+    let dir = tempfile::tempdir_in(temp_dir.or(parent).unwrap_or(Path::new(".")))?;
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .build()
         .map_err(io::Error::other)?;
     let mut reader = open_streaming(input)?;
-    let mut h = reader.read_header()?;
+    let mut h = read_header_streaming(&mut reader)?;
     h.header_mut()
         .get_or_insert_with(Default::default)
         .other_fields_mut()

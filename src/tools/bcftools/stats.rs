@@ -1,15 +1,16 @@
 //! `bcftools stats` — per-sample summary (Ts/Tv, het/hom, totals).
 
-use std::io::{self, BufRead};
+use std::io;
 
-use noodles::bcf;
-use noodles::vcf;
+use noodles::vcf::variant::{record_buf::samples::sample::Value, RecordBuf};
 #[cfg(feature = "python")]
 use pyo3::exceptions::PyIOError;
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
 #[cfg(feature = "python")]
 use pyo3::types::PyDict;
+
+use super::io::Input;
 
 // ---------------------------------------------------------------------------
 // Result types
@@ -18,9 +19,12 @@ use pyo3::types::PyDict;
 #[derive(Default, Debug)]
 pub struct StatsResult {
     pub total_records: usize,
+    /// Records without ALT allele, `<*>` and `<NON_REF>` set aside
+    pub no_alts: usize,
     pub snps: usize,
     pub indels: usize,
     pub mnps: usize,
+    /// Records with a symbolic, breakend or complex allele
     pub complex: usize,
     pub transitions: usize,
     pub transversions: usize,
@@ -39,32 +43,45 @@ pub struct SampleStats {
 // Variant classification
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Class {
-    Snp,
-    Indel,
+    /// Not a variant of its own: `*`, `<*>`, `<NON_REF>` or a copy of REF
+    Reference,
+    /// The two bases that differ
+    Snp(u8, u8),
     Mnp,
-    Complex,
+    Indel,
+    Other,
 }
 
-fn classify_record(ref_bases: &str, alt_bases: &[String]) -> Class {
-    if alt_bases.is_empty() {
-        return Class::Complex;
+/// Classify one ALT allele by the part that differs from REF, like htslib.
+fn classify(reference: &str, alt: &str) -> Class {
+    if matches!(alt, "*" | "." | "<*>" | "<X>" | "<NON_REF>") {
+        return Class::Reference;
     }
-    let ref_len = ref_bases.len();
-    let all_one = ref_len == 1 && alt_bases.iter().all(|a| a.len() == 1);
-    if all_one {
-        return Class::Snp;
+    if alt.contains(['<', '[', ']']) {
+        return Class::Other;
     }
-    let any_indel = alt_bases.iter().any(|a| a.len() != ref_len);
-    if any_indel {
-        return Class::Indel;
+    let (mut r, mut a) = (reference.as_bytes(), alt.as_bytes());
+    while let ([x, r_rest @ ..], [y, a_rest @ ..]) = (r, a) {
+        if !x.eq_ignore_ascii_case(y) {
+            break;
+        }
+        (r, a) = (r_rest, a_rest);
     }
-    let all_same_len = alt_bases.iter().all(|a| a.len() == ref_len);
-    if ref_len > 1 && all_same_len {
-        return Class::Mnp;
+    while let ([r_rest @ .., x], [a_rest @ .., y]) = (r, a) {
+        if !x.eq_ignore_ascii_case(y) {
+            break;
+        }
+        (r, a) = (r_rest, a_rest);
     }
-    Class::Complex
+    match (r, a) {
+        ([], []) => Class::Reference,
+        ([], _) | (_, []) => Class::Indel,
+        ([x], [y]) => Class::Snp(x.to_ascii_uppercase(), y.to_ascii_uppercase()),
+        _ if r.len() == a.len() => Class::Mnp,
+        _ => Class::Other,
+    }
 }
 
 fn is_transition(r: u8, a: u8) -> bool {
@@ -74,190 +91,79 @@ fn is_transition(r: u8, a: u8) -> bool {
     )
 }
 
-// ---------------------------------------------------------------------------
-// Sample GT counting
-// ---------------------------------------------------------------------------
-
-/// Classify a GT from an iterator of `(Option<usize>, Phasing)` results.
-/// Returns (hom_ref_delta, het_delta, hom_alt_delta, missing_delta).
-fn classify_gt<I>(mut allele_iter: I) -> (usize, usize, usize, usize)
-where
-    I: Iterator<
-        Item = io::Result<(
-            Option<usize>,
-            vcf::variant::record::samples::series::value::genotype::Phasing,
-        )>,
-    >,
-{
-    let mut indices: Vec<Option<usize>> = Vec::new();
-    for result in &mut allele_iter {
-        match result {
-            Ok((idx, _phasing)) => indices.push(idx),
-            Err(_) => {
-                // Malformed genotype — treat as missing.
-                return (0, 0, 0, 1);
-            }
-        }
-    }
-
-    if indices.is_empty() {
-        return (0, 0, 0, 1);
-    }
-
-    // If any allele is None → missing
-    if indices.iter().any(|i| i.is_none()) {
-        return (0, 0, 0, 1);
-    }
-
-    let vals: Vec<usize> = indices.into_iter().flatten().collect();
-
-    // All zero → hom_ref
-    if vals.iter().all(|&v| v == 0) {
-        return (1, 0, 0, 0);
-    }
-    // All same non-zero → hom_alt
-    if vals.iter().all(|&v| v == vals[0]) && vals[0] != 0 {
-        return (0, 0, 1, 0);
-    }
-    // Otherwise → het
-    (0, 1, 0, 0)
-}
-
-// ---------------------------------------------------------------------------
-// Input reader
-// ---------------------------------------------------------------------------
-
-fn read_all_records(input: &str) -> io::Result<(vcf::Header, Vec<vcf::variant::RecordBuf>)> {
-    if input.to_ascii_lowercase().ends_with(".bcf") {
-        let f = super::repair::open_bcf(input)?;
-        let mut reader = bcf::io::Reader::new(f);
-        let header = reader.read_header()?;
-        let mut buf = vcf::variant::RecordBuf::default();
-        let mut records: Vec<vcf::variant::RecordBuf> = Vec::new();
-        loop {
-            match reader.read_record_buf(&header, &mut buf) {
-                Ok(0) => break,
-                Ok(_) => records.push(buf.clone()),
-                Err(e) => return Err(e),
-            }
-        }
-        Ok((header, records))
-    } else {
-        let mut reader: vcf::io::Reader<Box<dyn BufRead>> =
-            vcf::io::Reader::new(super::repair::open(std::path::Path::new(input))?);
-        let header = super::repair::read_header(reader.header_reader())?;
-        let mut buf = vcf::variant::RecordBuf::default();
-        let mut records: Vec<vcf::variant::RecordBuf> = Vec::new();
-        loop {
-            match reader.read_record_buf(&header, &mut buf) {
-                Ok(0) => break,
-                Ok(_) => records.push(buf.clone()),
-                Err(e) => return Err(e),
-            }
-        }
-        Ok((header, records))
-    }
+fn is_base(b: u8) -> bool {
+    matches!(b, b'A' | b'C' | b'G' | b'T')
 }
 
 // ---------------------------------------------------------------------------
 // Native stats
 // ---------------------------------------------------------------------------
 
-/// Native stats. Streams the input.
+fn count_sample(genotype: Option<&Value>, stats: &mut SampleStats) {
+    let Some(Value::Genotype(genotype)) = genotype else {
+        stats.missing += 1;
+        return;
+    };
+    let alleles: Option<Vec<usize>> = genotype.as_ref().iter().map(|a| a.position()).collect();
+    match alleles.as_deref() {
+        None | Some([]) => stats.missing += 1,
+        Some([first, rest @ ..]) if rest.iter().all(|a| a == first) => match first {
+            0 => stats.hom_ref += 1,
+            _ => stats.hom_alt += 1,
+        },
+        Some(_) => stats.het += 1,
+    }
+}
+
+/// Native stats. Like bcftools, a record counts once in each class found among
+/// its ALT alleles, and every SNP allele counts for Ts/Tv.
 pub fn stats_native(input: &str) -> io::Result<StatsResult> {
-    use noodles::vcf::variant::record::samples::Sample as _;
-    use noodles::vcf::variant::record::AlternateBases as _;
-
-    let (header, records) = read_all_records(input)?;
-
-    // Initialize per-sample counters from header.
-    let sample_names: Vec<String> = header.sample_names().iter().cloned().collect();
-
+    let mut source = Input::open(input)?;
+    let names = source.header.sample_names().iter();
     let mut result = StatsResult {
-        samples: sample_names
-            .iter()
-            .map(|n| (n.clone(), SampleStats::default()))
-            .collect(),
+        samples: names.map(|n| (n.clone(), Default::default())).collect(),
         ..Default::default()
     };
-
-    for record in &records {
+    let mut record = RecordBuf::default();
+    while source.read(&mut record)? {
         result.total_records += 1;
-
-        // Collect ALT strings.
-        let ref_bases = record.reference_bases();
-        let alt_bases: Vec<String> = record
-            .alternate_bases()
-            .iter()
-            .filter_map(|r| r.ok().flatten().map(|s| s.to_string()))
-            .collect();
-
-        // Classify the record.
-        let class = classify_record(ref_bases, &alt_bases);
-        match class {
-            Class::Snp => {
-                result.snps += 1;
-                // Count Ts/Tv for each ALT allele.
-                let ref_upper = ref_bases.to_ascii_uppercase();
-                if ref_upper.len() == 1 {
-                    let r = ref_upper.as_bytes()[0];
-                    for alt in &alt_bases {
-                        let alt_upper = alt.to_ascii_uppercase();
-                        if alt_upper.len() == 1 {
-                            let a = alt_upper.as_bytes()[0];
-                            if is_transition(r, a) {
-                                result.transitions += 1;
-                            } else {
-                                result.transversions += 1;
-                            }
-                        }
-                    }
-                }
-            }
-            Class::Indel => result.indels += 1,
-            Class::Mnp => result.mnps += 1,
-            Class::Complex => result.complex += 1,
+        let alts = record.alternate_bases().as_ref();
+        let reference = record.reference_bases();
+        // An overlapping deletion (`*`) is an ALT allele without a class
+        let is_reference =
+            |alt: &String| alt != "*" && matches!(classify(reference, alt), Class::Reference);
+        if alts.iter().flatten().all(is_reference) {
+            result.no_alts += 1;
         }
-
-        // Per-sample GT counting.
-        let samples_data = record.samples();
-        for (sample_idx, sample_name) in sample_names.iter().enumerate() {
-            let sample_opt = samples_data.get(&header, sample_name);
-            let stat = &mut result.samples[sample_idx].1;
-
-            let (hr, het, ha, mis) = match sample_opt {
-                None => (0, 0, 0, 1),
-                Some(sample) => {
-                    // Find GT field by iterating FORMAT fields.
-                    let mut gt_result = (0usize, 0usize, 0usize, 1usize); // default: missing
-                    for field_result in sample.iter(&header) {
-                        match field_result {
-                            Ok(("GT", Some(v))) => {
-                                use vcf::variant::record::samples::series::Value;
-                                if let Value::Genotype(gt) = v {
-                                    gt_result = classify_gt(gt.iter());
-                                }
-                                break;
-                            }
-                            Ok(("GT", None)) => {
-                                // GT present but missing value.
-                                gt_result = (0, 0, 0, 1);
-                                break;
-                            }
-                            _ => {}
-                        }
+        let (mut snp, mut mnp, mut indel, mut other) = (false, false, false, false);
+        for alt in alts.iter().flatten() {
+            match classify(reference, alt) {
+                Class::Reference => {}
+                Class::Snp(r, a) => {
+                    snp = true;
+                    if is_transition(r, a) {
+                        result.transitions += 1;
+                    } else if is_base(r) && is_base(a) {
+                        result.transversions += 1;
                     }
-                    gt_result
                 }
-            };
+                Class::Mnp => mnp = true,
+                Class::Indel => indel = true,
+                Class::Other => other = true,
+            }
+        }
+        result.snps += usize::from(snp);
+        result.mnps += usize::from(mnp);
+        result.indels += usize::from(indel);
+        result.complex += usize::from(other);
 
-            stat.hom_ref += hr;
-            stat.het += het;
-            stat.hom_alt += ha;
-            stat.missing += mis;
+        let samples = record.samples();
+        let column = samples.keys().as_ref().get_index_of("GT");
+        for (i, (_, stats)) in result.samples.iter_mut().enumerate() {
+            let genotype = column.and_then(|c| samples.get_index(i)?.values().get(c)?.as_ref());
+            count_sample(genotype, stats);
         }
     }
-
     Ok(result)
 }
 
@@ -272,6 +178,7 @@ pub fn bcftools_stats(py: Python<'_>, input: &str) -> PyResult<Py<PyAny>> {
     let s = stats_native(input).map_err(|e| PyIOError::new_err(format!("bcftools stats: {e}")))?;
     let dict = PyDict::new(py);
     dict.set_item("total_records", s.total_records)?;
+    dict.set_item("no_alts", s.no_alts)?;
     dict.set_item("snps", s.snps)?;
     dict.set_item("indels", s.indels)?;
     dict.set_item("mnps", s.mnps)?;

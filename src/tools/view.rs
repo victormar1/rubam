@@ -1,11 +1,10 @@
-//! samtools view — region/flag/MAPQ filter and optional BAM output.
+//! samtools view: region, flag and MAPQ filter, with SAM or BAM output.
 
-use std::fs::File;
-use std::io::BufWriter;
+use std::io::{self, BufWriter, Write};
+use std::path::Path;
 
-use noodles::bam;
-use noodles::bgzf;
-use noodles::core::Region;
+use noodles::sam::alignment::io::Write as _;
+use noodles::{bam, sam};
 #[cfg(feature = "python")]
 use pyo3::exceptions::{PyIOError, PyValueError};
 #[cfg(feature = "python")]
@@ -41,12 +40,145 @@ pub fn view(
         count_only,
     )
     .map_err(|e| match e.kind() {
-        std::io::ErrorKind::InvalidInput => PyValueError::new_err(e.to_string()),
+        io::ErrorKind::InvalidInput => PyValueError::new_err(e.to_string()),
         _ => PyIOError::new_err(format!("view: {e}")),
     })
 }
 
-/// Pure-Rust entry point used by the rubam-samtools shadow CLI in Phase C.
+/// Record selection shared by every output.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Filter {
+    pub min_mapq: u8,
+    pub flag_required: u16,
+    pub flag_filtered: u16,
+}
+
+impl Filter {
+    fn pass(&self, r: &bam::Record) -> bool {
+        let flags = r.flags().bits();
+        flags & self.flag_required == self.flag_required
+            && flags & self.flag_filtered == 0
+            && crate::common::mapq(r.mapping_quality()) >= self.min_mapq
+    }
+}
+
+/// What to write for the selected records.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Format {
+    Bam,
+    Sam { header: bool },
+}
+
+enum Sink<W: Write> {
+    None,
+    Bam(bam::io::Writer<noodles::bgzf::io::Writer<W>>),
+    Sam(sam::io::Writer<W>),
+}
+
+/// Regions are read in order. As in samtools, a record overlapping two of them
+/// is selected twice.
+fn select<W: Write>(
+    input: &str,
+    regions: &[&str],
+    filter: Filter,
+    output: Option<(Format, W)>,
+) -> io::Result<u64> {
+    let start = |header: &sam::Header| {
+        Ok::<_, io::Error>(match output {
+            None => Sink::None,
+            Some((Format::Bam, w)) => {
+                let mut w = bam::io::Writer::new(w);
+                crate::common::write_bam_header(w.get_mut(), header)?;
+                Sink::Bam(w)
+            }
+            Some((Format::Sam { header: with }, w)) => {
+                let mut w = sam::io::Writer::new(w);
+                if with {
+                    w.get_mut()
+                        .write_all(&crate::common::header_text(header)?)?;
+                }
+                Sink::Sam(w)
+            }
+        })
+    };
+    let mut count = 0;
+    let mut keep = |sink: &mut Sink<W>, header: &sam::Header, r: &bam::Record| {
+        if !filter.pass(r) {
+            return Ok(());
+        }
+        count += 1;
+        match sink {
+            Sink::None => Ok(()),
+            Sink::Bam(w) => w.write_record(header, r),
+            Sink::Sam(w) => w.write_alignment_record(header, r),
+        }
+    };
+    let mut sink;
+    if regions.is_empty() {
+        let mut reader = open_streaming(input)?;
+        let header = read_header_streaming(&mut reader)?;
+        sink = start(&header)?;
+        let mut record = bam::Record::default();
+        while reader.read_record(&mut record)? != 0 {
+            keep(&mut sink, &header, &record)?;
+        }
+    } else {
+        let mut reader = open_indexed(input)?;
+        let header = read_header_indexed(&mut reader)?;
+        let regions = regions
+            .iter()
+            .map(|r| {
+                crate::common::parse_region(r, |n| header.reference_sequences().contains_key(n))
+                    .map(|region| crate::common::within_contig(region, &header))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        sink = start(&header)?;
+        for region in &regions {
+            for record in reader.query(&header, region)?.records() {
+                keep(&mut sink, &header, &record?)?;
+            }
+        }
+    }
+    match sink {
+        Sink::None => {}
+        Sink::Bam(w) => w.into_inner().finish()?.flush()?,
+        Sink::Sam(mut w) => w.get_mut().flush()?,
+    }
+    Ok(count)
+}
+
+/// Count the selected records.
+pub fn count(input: &str, regions: &[&str], filter: Filter) -> io::Result<u64> {
+    select(input, regions, filter, None::<(Format, io::Sink)>)
+}
+
+/// Write the selected records to a stream. Returns their number.
+pub fn write_to<W: Write>(
+    input: &str,
+    regions: &[&str],
+    filter: Filter,
+    format: Format,
+    out: W,
+) -> io::Result<u64> {
+    select(input, regions, filter, Some((format, BufWriter::new(out))))
+}
+
+/// Write the selected records to a new file, exposed only once complete.
+pub fn write_file(
+    input: &str,
+    regions: &[&str],
+    filter: Filter,
+    format: Format,
+    output: &str,
+) -> io::Result<u64> {
+    let target = Path::new(output);
+    crate::common::check_alias(input, target)?;
+    crate::common::publish(target, |file| {
+        write_to(input, regions, filter, format, file)
+    })
+}
+
+/// Count the selected records, and write them as BAM when `output` is set.
 pub fn view_native(
     input: &str,
     region: Option<&str>,
@@ -55,94 +187,14 @@ pub fn view_native(
     flag_required: u16,
     flag_filtered: u16,
     count_only: bool,
-) -> std::io::Result<u64> {
-    fn pass(flags: u16, mq: u8, fr: u16, ff: u16, mq_min: u8) -> bool {
-        if (flags & fr) != fr {
-            return false;
-        }
-        if (flags & ff) != 0 {
-            return false;
-        }
-        if mq < mq_min {
-            return false;
-        }
-        true
-    }
-
-    type BamWriter = bam::io::Writer<bgzf::io::Writer<BufWriter<File>>>;
-
-    fn make_writer(out: &str, header: &noodles::sam::Header) -> std::io::Result<BamWriter> {
-        let f = File::create(out)?;
-        let mut w = bam::io::Writer::new(BufWriter::new(f));
-        w.write_header(header)?;
-        Ok(w)
-    }
-
-    if let Some(reg_str) = region {
-        // Indexed path.
-        let mut reader = open_indexed(input)?;
-        let header = read_header_indexed(&mut reader)?;
-        let parsed: Region = reg_str
-            .parse()
-            .map_err(|e: noodles::core::region::ParseError| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("parse region {reg_str:?}: {e}"),
-                )
-            })?;
-        let mut writer_opt: Option<BamWriter> = if !count_only {
-            output.map(|out| make_writer(out, &header)).transpose()?
-        } else {
-            None
-        };
-        let mut count: u64 = 0;
-        let query = reader.query(&header, &parsed)?;
-        for r in query.records() {
-            let r = r?;
-            let flags = r.flags().bits();
-            let mq = r.mapping_quality().map(|q| q.get()).unwrap_or(0);
-            if !pass(flags, mq, flag_required, flag_filtered, min_mapq) {
-                continue;
-            }
-            count += 1;
-            if let Some(w) = writer_opt.as_mut() {
-                w.write_record(&header, &r)?;
-            }
-        }
-        if let Some(mut w) = writer_opt {
-            w.try_finish()?;
-        }
-        return Ok(count);
-    }
-
-    // Streaming path.
-    let mut reader = open_streaming(input)?;
-    let header = read_header_streaming(&mut reader)?;
-    let mut writer_opt: Option<BamWriter> = if !count_only {
-        output.map(|out| make_writer(out, &header)).transpose()?
-    } else {
-        None
+) -> io::Result<u64> {
+    let filter = Filter {
+        min_mapq,
+        flag_required,
+        flag_filtered,
     };
-    let mut count: u64 = 0;
-    let mut buf = bam::Record::default();
-    loop {
-        match reader.read_record(&mut buf)? {
-            0 => break,
-            _ => {
-                let flags = buf.flags().bits();
-                let mq = buf.mapping_quality().map(|q| q.get()).unwrap_or(0);
-                if !pass(flags, mq, flag_required, flag_filtered, min_mapq) {
-                    continue;
-                }
-                count += 1;
-                if let Some(w) = writer_opt.as_mut() {
-                    w.write_record(&header, &buf)?;
-                }
-            }
-        }
+    match output.filter(|_| !count_only) {
+        Some(out) => write_file(input, region.as_slice(), filter, Format::Bam, out),
+        None => count(input, region.as_slice(), filter),
     }
-    if let Some(mut w) = writer_opt {
-        w.try_finish()?;
-    }
-    Ok(count)
 }

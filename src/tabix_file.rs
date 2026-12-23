@@ -127,14 +127,17 @@ impl TabixFileIter {
             let start = if h.format().coordinate_system() == CoordinateSystem::Bed {
                 raw
             } else {
-                raw.checked_sub(1).ok_or_else(bad)?
+                // Position 0 is the telomere
+                raw.saturating_sub(1)
             };
             let end = if h.format() == Format::Vcf {
                 let span = fields.get(3).ok_or_else(bad)?.len();
                 let info = fields.get(7).ok_or_else(bad)?;
-                match info.split(';').find_map(|s| s.strip_prefix("END=")) {
-                    Some(n) => n.parse().map_err(|_| bad())?,
-                    None => start.checked_add(span).ok_or_else(bad)?,
+                let declared = info.split(';').find_map(|s| s.strip_prefix("END="));
+                match declared.and_then(|n| n.parse().ok()) {
+                    Some(end) if end > start => end,
+                    // Mate position or missing value: htslib ignores it too
+                    _ => start.checked_add(span).ok_or_else(bad)?,
                 }
             } else if let Some(i) = h.end_position_index() {
                 number(i)?

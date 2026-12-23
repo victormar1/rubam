@@ -1,7 +1,5 @@
 //! Derive MD and NM from the reference, with a bounded window cache.
 use noodles::{core::Position, fasta, sam};
-#[cfg(feature = "python")]
-use std::fs::File;
 use std::io;
 #[cfg(feature = "python")]
 use std::io::BufWriter;
@@ -20,27 +18,21 @@ use pyo3::prelude::*;
 
 use crate::common::{open_streaming, read_header_streaming};
 
-#[cfg(feature = "python")]
-type BamWriter = bam::io::Writer<bgzf::io::Writer<BufWriter<File>>>;
-
 /// Recalculate NM and MD and atomically replace the output.
 #[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (input, reference, *, output))]
 pub fn calmd(input: &str, reference: &str, output: &str) -> PyResult<()> {
     let target = std::path::Path::new(output);
-    if target.try_exists()? && same_file::is_same_file(input, output)? {
-        return Err(PyIOError::new_err("output aliases input"));
-    }
-    let tmp =
-        tempfile::NamedTempFile::new_in(target.parent().unwrap_or(std::path::Path::new(".")))?;
-    let mut writer: BamWriter = bam::io::Writer::new(BufWriter::new(tmp.reopen()?));
-    calmd_native_to(input, reference, &mut writer)?;
-    use std::io::Write;
-    writer.into_inner().finish()?.flush()?;
-    tmp.persist(target)
-        .map_err(|e| PyIOError::new_err(e.to_string()))?;
-    Ok(())
+    crate::common::check_alias(input, target)?;
+    crate::common::check_alias(reference, target)?;
+    crate::common::publish(target, |file| {
+        use std::io::Write;
+        let mut writer = bam::io::Writer::new(BufWriter::new(file));
+        calmd_native_to(input, reference, &mut writer)?;
+        writer.into_inner().finish()?.flush()
+    })
+    .map_err(|e| PyIOError::new_err(format!("calmd: {e}")))
 }
 
 /// Pure-Rust entry point used by the rubam-samtools shadow CLI in Phase C.
@@ -50,13 +42,16 @@ pub fn calmd_native_to<W: std::io::Write>(
     reference: &str,
     writer: &mut bam::io::Writer<bgzf::io::Writer<W>>,
 ) -> std::io::Result<()> {
+    if !std::path::Path::new(&format!("{reference}.fai")).try_exists()? {
+        super::faidx::faidx_index_only(reference)?;
+    }
     let indexed = fasta::io::indexed_reader::Builder::default().build_from_path(reference)?;
     let mut cache = ReferenceWindow::new(fasta::Repository::new(
         fasta::repository::adapters::IndexedReader::new(indexed),
     ));
     let mut reader = open_streaming(input)?;
     let header = read_header_streaming(&mut reader)?;
-    writer.write_header(&header)?;
+    crate::common::write_bam_header(writer.get_mut(), &header)?;
 
     let mut buf = RecordBuf::default();
     while reader.read_record_buf(&header, &mut buf)? != 0 {

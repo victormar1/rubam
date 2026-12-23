@@ -65,7 +65,7 @@ impl Shards {
         let (recycle, returned) = sync_channel::<RecordBuf>(2 * BATCH);
         let handle = std::thread::Builder::new().spawn(move || {
             let (mut reader, source, _) = Source::open(&path)?;
-            if source != *header {
+            if reader.record_types(source) != *header {
                 return Err(io::Error::other(
                     "variant header changed during parallel read",
                 ));

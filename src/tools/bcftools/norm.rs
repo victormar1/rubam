@@ -1,482 +1,295 @@
-//! `bcftools norm` — split multi-allelic + left-align indels with FASTA.
+//! `bcftools norm` — split multi-allelic sites and left-align indels.
 //!
-//! v0.3 MVP implements:
-//!   - `-m -`: split multi-allelic sites into one ALT per record.
-//!   - `-f/--reference ref.fa`: left-align indels (simple last-base-match
-//!     algorithm; MNV/complex pass through unchanged).
-//!
-//! `-m +` (join) and `-a` (atomize) land in v0.3.x.
+//!   - `-m -`: one ALT per record, with `Number=A/R/G` values split as well.
+//!   - `-f/--reference ref.fa`: check REF, then trim and left-align alleles.
 
-use std::fs;
-use std::io::{self, BufRead, BufWriter};
+use std::io;
 use std::path::Path;
 
-use noodles::bcf;
-use noodles::bgzf;
-use noodles::core::Position;
+use noodles::core::{Position, Region};
 use noodles::fasta;
-use noodles::vcf;
-use noodles::vcf::variant::record_buf::samples::sample::value::{
-    genotype::Allele, Array, Genotype, Value as SampleValue,
+use noodles::vcf::{
+    self,
+    header::record::value::map::{format, info},
+    variant::{
+        record_buf::{
+            info::field::{value::Array as InfoArray, Value as InfoValue},
+            samples::sample::value::{
+                genotype::Allele, Array as SampleArray, Genotype, Value as SampleValue,
+            },
+            Samples,
+        },
+        RecordBuf,
+    },
 };
 #[cfg(feature = "python")]
 use pyo3::exceptions::{PyIOError, PyValueError};
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
 
-// ---------------------------------------------------------------------------
-// Output format
-// ---------------------------------------------------------------------------
+pub use super::io::OutputFormat;
+use super::io::{write_file, Input};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OutputFormat {
-    Vcf,
-    VcfGz,
-    Bcf,
-}
-
-impl OutputFormat {
-    pub fn from_str(s: &str) -> Option<Self> {
-        match s {
-            "v" | "vcf" => Some(Self::Vcf),
-            "z" | "vcf.gz" => Some(Self::VcfGz),
-            "b" | "bcf" => Some(Self::Bcf),
-            _ => None,
-        }
-    }
+fn invalid(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 // ---------------------------------------------------------------------------
-// Writer enum (same pattern as concat.rs)
+// Multi-allelic split
 // ---------------------------------------------------------------------------
 
-enum Writer {
-    Plain(vcf::io::Writer<BufWriter<fs::File>>),
-    Bgzf(vcf::io::Writer<bgzf::io::Writer<BufWriter<fs::File>>>),
-    Bcf(bcf::io::Writer<bgzf::io::Writer<BufWriter<fs::File>>>),
+/// How many values a field holds.
+#[derive(Clone, Copy)]
+enum Per {
+    Alt,
+    Allele,
+    Genotype,
 }
 
-impl Writer {
-    fn write_header(&mut self, header: &vcf::Header) -> io::Result<()> {
-        match self {
-            Self::Plain(w) => w.write_header(header),
-            Self::Bgzf(w) => w.write_header(header),
-            Self::Bcf(w) => w.write_header(header),
+/// Values kept for allele `allele` (1-based) of a site with `alts` ALT alleles.
+/// `None` if the number of values does not match the site.
+fn kept(per: Per, allele: usize, alts: usize, len: usize) -> Option<Vec<usize>> {
+    let alleles = alts + 1;
+    match per {
+        Per::Alt if len == alts => Some(vec![allele - 1]),
+        Per::Allele if len == alleles => Some(vec![0, allele]),
+        Per::Genotype if len == alleles * (alleles + 1) / 2 => {
+            let first = allele * (allele + 1) / 2;
+            Some(vec![0, first, first + allele])
         }
-    }
-
-    fn write_record(
-        &mut self,
-        header: &vcf::Header,
-        record: &vcf::variant::RecordBuf,
-    ) -> io::Result<()> {
-        use noodles::vcf::variant::io::Write as _;
-        match self {
-            Self::Plain(w) => w.write_variant_record(header, record),
-            Self::Bgzf(w) => w.write_variant_record(header, record),
-            Self::Bcf(w) => w.write_variant_record(header, record),
-        }
-    }
-
-    fn finish(self) -> io::Result<()> {
-        match self {
-            Self::Plain(_) => Ok(()),
-            Self::Bgzf(mut w) => w.get_mut().try_finish(),
-            Self::Bcf(mut w) => w.try_finish(),
-        }
+        // Haploid sample
+        Per::Genotype if len == alleles => Some(vec![0, allele]),
+        _ => None,
     }
 }
 
-// ---------------------------------------------------------------------------
-// Input reader
-// ---------------------------------------------------------------------------
-
-fn read_all_records(input: &str) -> io::Result<(vcf::Header, Vec<vcf::variant::RecordBuf>)> {
-    if input.to_ascii_lowercase().ends_with(".bcf") {
-        let f = super::repair::open_bcf(input)?;
-        let mut reader = bcf::io::Reader::new(f);
-        let header = reader.read_header()?;
-        let mut buf = vcf::variant::RecordBuf::default();
-        let mut records: Vec<vcf::variant::RecordBuf> = Vec::new();
-        loop {
-            match reader.read_record_buf(&header, &mut buf) {
-                Ok(0) => break,
-                Ok(_) => records.push(buf.clone()),
-                Err(e) => return Err(e),
-            }
-        }
-        Ok((header, records))
-    } else {
-        let mut reader: vcf::io::Reader<Box<dyn BufRead>> =
-            vcf::io::Reader::new(super::repair::open(std::path::Path::new(input))?);
-        let header = super::repair::read_header(reader.header_reader())?;
-        let mut buf = vcf::variant::RecordBuf::default();
-        let mut records: Vec<vcf::variant::RecordBuf> = Vec::new();
-        loop {
-            match reader.read_record_buf(&header, &mut buf) {
-                Ok(0) => break,
-                Ok(_) => records.push(buf.clone()),
-                Err(e) => return Err(e),
-            }
-        }
-        Ok((header, records))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Multi-allelic split helpers
-// ---------------------------------------------------------------------------
-
-/// Remap a single allele index for split index `alt_i` (0-based among ALTs).
-/// - 0 (ref) → 0
-/// - None (missing) → None
-/// - alt_i + 1 → 1
-/// - anything else → 0  (degraded per spec comment in plan)
-fn remap_allele_index(idx: Option<usize>, alt_i: usize) -> Option<usize> {
-    match idx {
-        None => None,
-        Some(0) => Some(0),
-        Some(n) if n == alt_i + 1 => Some(1),
-        Some(_) => Some(0),
-    }
-}
-
-/// Slice a FORMAT `Number=A` array value to keep only index `alt_i`.
-fn slice_array_a(val: &SampleValue, alt_i: usize) -> SampleValue {
-    match val {
-        SampleValue::Array(Array::Integer(v)) => SampleValue::from(vec![v
-            .get(alt_i)
-            .copied()
-            .flatten()
-            .map(Some)
-            .unwrap_or(None)]),
-        SampleValue::Array(Array::Float(v)) => SampleValue::from(vec![v
-            .get(alt_i)
-            .copied()
-            .flatten()
-            .map(Some)
-            .unwrap_or(None)]),
-        SampleValue::Array(Array::Character(v)) => SampleValue::from(vec![v
-            .get(alt_i)
-            .copied()
-            .flatten()
-            .map(Some)
-            .unwrap_or(None)]),
-        SampleValue::Array(Array::String(v)) => SampleValue::from(vec![v
-            .get(alt_i)
-            .cloned()
-            .flatten()
-            .map(Some)
-            .unwrap_or(None)]),
-        other => other.clone(),
-    }
-}
-
-/// Slice a FORMAT `Number=R` array value to keep ref (index 0) + index `alt_i+1`.
-fn slice_array_r(val: &SampleValue, alt_i: usize) -> SampleValue {
-    match val {
-        SampleValue::Array(Array::Integer(v)) => {
-            let ref_val = v.first().copied().flatten();
-            let alt_val = v.get(alt_i + 1).copied().flatten();
-            SampleValue::from(vec![
-                ref_val.map(Some).unwrap_or(None),
-                alt_val.map(Some).unwrap_or(None),
-            ])
-        }
-        SampleValue::Array(Array::Float(v)) => {
-            let ref_val = v.first().copied().flatten();
-            let alt_val = v.get(alt_i + 1).copied().flatten();
-            SampleValue::from(vec![
-                ref_val.map(Some).unwrap_or(None),
-                alt_val.map(Some).unwrap_or(None),
-            ])
-        }
-        SampleValue::Array(Array::Character(v)) => {
-            let ref_val = v.first().copied().flatten();
-            let alt_val = v.get(alt_i + 1).copied().flatten();
-            SampleValue::from(vec![
-                ref_val.map(Some).unwrap_or(None),
-                alt_val.map(Some).unwrap_or(None),
-            ])
-        }
-        SampleValue::Array(Array::String(v)) => {
-            let ref_val = v.first().cloned().flatten();
-            let alt_val = v.get(alt_i + 1).cloned().flatten();
-            SampleValue::from(vec![
-                ref_val.map(Some).unwrap_or(None),
-                alt_val.map(Some).unwrap_or(None),
-            ])
-        }
-        other => other.clone(),
-    }
-}
-
-/// Build one split record from `record` by keeping only ALT at 0-based index `alt_i`.
-fn split_one(
-    record: &vcf::variant::RecordBuf,
-    header: &vcf::Header,
-    alt_i: usize,
-    alt_str: &str,
-) -> vcf::variant::RecordBuf {
-    use noodles::vcf::header::record::value::map::format::Number as FormatNumber;
-    use noodles::vcf::header::record::value::map::info::Number as InfoNumber;
-    use noodles::vcf::variant::record_buf::{AlternateBases, Samples};
-
-    // --- Build new ALT bases ---
-    let new_alts = AlternateBases::from(vec![Some(alt_str.to_string())]);
-
-    // --- Rebuild samples ---
-    // Decompose via the From impl so we can access the raw value rows.
-    let (keys, raw_values): (_, Vec<Vec<Option<SampleValue>>>) = record.samples().clone().into();
-    let mut new_values: Vec<Vec<Option<SampleValue>>> = Vec::with_capacity(raw_values.len());
-
-    for sample_row in &raw_values {
-        let mut new_row: Vec<Option<SampleValue>> = Vec::with_capacity(sample_row.len());
-
-        for (col_idx, val) in sample_row.iter().enumerate() {
-            let key_name: Option<&str> = keys.as_ref().get_index(col_idx).map(|s| s.as_str());
-
-            let new_val: Option<SampleValue> = match (key_name, val) {
-                // GT: remap allele indices
-                (Some("GT"), Some(SampleValue::Genotype(gt))) => {
-                    let new_alleles: Vec<Allele> = gt
-                        .as_ref()
-                        .iter()
-                        .map(|a| {
-                            let new_pos = remap_allele_index(a.position(), alt_i);
-                            Allele::new(new_pos, a.phasing())
-                        })
-                        .collect();
-                    Some(SampleValue::Genotype(Genotype::from_iter(new_alleles)))
-                }
-                (Some(key), Some(inner)) => {
-                    // Look up Number in the FORMAT header definitions.
-                    let fmt_def = header.formats().get(key);
-                    let number = fmt_def.map(|d| d.number());
-                    match number {
-                        Some(FormatNumber::AlternateBases) => Some(slice_array_a(inner, alt_i)),
-                        Some(FormatNumber::ReferenceAlternateBases) => {
-                            Some(slice_array_r(inner, alt_i))
-                        }
-                        _ => Some(inner.clone()),
-                    }
-                }
-                (_, None) => None,
-                (None, Some(inner)) => Some(inner.clone()),
+macro_rules! split_array {
+    ($array:ident, $value:expr, $per:expr, $allele:expr, $alts:expr) => {{
+        macro_rules! pick {
+            ($v:expr) => {
+                kept($per, $allele, $alts, $v.len())
+                    .map(|keep| keep.into_iter().map(|i| $v[i].clone()).collect())
             };
-            new_row.push(new_val);
         }
+        match $value {
+            $array::Integer(v) => pick!(v).map($array::Integer),
+            $array::Float(v) => pick!(v).map($array::Float),
+            $array::Character(v) => pick!(v).map($array::Character),
+            $array::String(v) => pick!(v).map($array::String),
+        }
+    }};
+}
 
-        new_values.push(new_row);
+/// One record for each ALT allele. Values that do not match the number of
+/// alleles are set to missing, since they cannot be attributed.
+fn split(record: &RecordBuf, header: &vcf::Header, allele: usize) -> RecordBuf {
+    let alts = record.alternate_bases().as_ref().len();
+    let mut out = record.clone();
+    let alt = record.alternate_bases().as_ref()[allele - 1].clone();
+    *out.alternate_bases_mut() = vec![alt].into();
+
+    for (key, value) in out.info_mut().as_mut() {
+        let per = match header.infos().get(key).map(|d| d.number()) {
+            Some(info::Number::AlternateBases) => Per::Alt,
+            Some(info::Number::ReferenceAlternateBases) => Per::Allele,
+            Some(info::Number::Samples) => Per::Genotype,
+            _ => continue,
+        };
+        if let Some(InfoValue::Array(array)) = value {
+            *value = split_array!(InfoArray, array, per, allele, alts).map(InfoValue::Array);
+        }
     }
 
-    let new_samples = Samples::new(keys, new_values);
-
-    // --- Build new INFO: handle Number=A and Number=R ---
-    let mut new_info = record.info().clone();
-    for (k, v) in new_info.as_mut().iter_mut() {
-        // Look up Number in header INFO definitions
-        let info_def = header.infos().get(k.as_str());
-        let number = info_def.map(|d| d.number());
-        if let Some(val) = v {
-            match number {
-                Some(InfoNumber::AlternateBases) => {
-                    // Keep only index alt_i
-                    let sliced = slice_info_value_a(val, alt_i);
-                    *val = sliced;
-                }
-                Some(InfoNumber::ReferenceAlternateBases) => {
-                    let sliced = slice_info_value_r(val, alt_i);
-                    *val = sliced;
-                }
-                _ => {}
+    let (keys, mut rows): (_, Vec<Vec<Option<SampleValue>>>) =
+        std::mem::take(out.samples_mut()).into();
+    for row in &mut rows {
+        for (key, value) in keys.as_ref().iter().zip(row) {
+            if let Some(SampleValue::Genotype(gt)) = value {
+                let alleles = gt.as_ref().iter().map(|a| {
+                    // The other ALT alleles become the reference
+                    let position = a.position().map(|p| usize::from(p == allele));
+                    Allele::new(position, a.phasing())
+                });
+                *value = Some(SampleValue::Genotype(alleles.collect::<Genotype>()));
+                continue;
+            }
+            let per = match header.formats().get(key).map(|d| d.number()) {
+                Some(format::Number::AlternateBases) => Per::Alt,
+                Some(format::Number::ReferenceAlternateBases) => Per::Allele,
+                Some(format::Number::Samples) => Per::Genotype,
+                _ => continue,
+            };
+            if let Some(SampleValue::Array(array)) = value {
+                *value =
+                    split_array!(SampleArray, array, per, allele, alts).map(SampleValue::Array);
             }
         }
     }
-
-    let mut out = record.clone();
-    *out.alternate_bases_mut() = new_alts;
-    *out.samples_mut() = new_samples;
-    *out.info_mut() = new_info;
+    *out.samples_mut() = Samples::new(keys, rows);
     out
 }
 
-/// Slice an INFO `Number=A` value to keep only index `alt_i`.
-fn slice_info_value_a(
-    val: &noodles::vcf::variant::record_buf::info::field::Value,
-    alt_i: usize,
-) -> noodles::vcf::variant::record_buf::info::field::Value {
-    use noodles::vcf::variant::record_buf::info::field::value::Array;
-    use noodles::vcf::variant::record_buf::info::field::Value;
-    match val {
-        Value::Array(Array::Integer(v)) => Value::Array(Array::Integer(vec![v
-            .get(alt_i)
-            .copied()
-            .flatten()
-            .map(Some)
-            .unwrap_or(None)])),
-        Value::Array(Array::Float(v)) => Value::Array(Array::Float(vec![v
-            .get(alt_i)
-            .copied()
-            .flatten()
-            .map(Some)
-            .unwrap_or(None)])),
-        Value::Array(Array::Character(v)) => Value::Array(Array::Character(vec![v
-            .get(alt_i)
-            .copied()
-            .flatten()
-            .map(Some)
-            .unwrap_or(None)])),
-        Value::Array(Array::String(v)) => Value::Array(Array::String(vec![v
-            .get(alt_i)
-            .cloned()
-            .flatten()
-            .map(Some)
-            .unwrap_or(None)])),
-        other => other.clone(),
+// ---------------------------------------------------------------------------
+// Alignment on the reference
+// ---------------------------------------------------------------------------
+
+/// Bases read at once. Sites are usually close to each other.
+const WINDOW: usize = 1 << 16;
+
+/// Uppercase reference bases, read by windows.
+struct Reference {
+    reader: fasta::io::IndexedReader<fasta::io::BufReader<std::fs::File>>,
+    name: String,
+    length: usize,
+    /// 1-based position of the first base in `bases`.
+    start: usize,
+    bases: Vec<u8>,
+}
+
+impl Reference {
+    fn open(path: &Path) -> io::Result<Self> {
+        let mut fai = path.as_os_str().to_owned();
+        fai.push(".fai");
+        if !Path::new(&fai).try_exists()? {
+            crate::tools::faidx::faidx_index_only(&path.to_string_lossy())?;
+        }
+        Ok(Self {
+            reader: fasta::io::indexed_reader::Builder::default().build_from_path(path)?,
+            name: String::new(),
+            length: 0,
+            start: 1,
+            bases: Vec::new(),
+        })
+    }
+
+    fn select(&mut self, name: &str) -> io::Result<()> {
+        if self.name != name {
+            let index: &[_] = self.reader.index().as_ref();
+            let entry = index
+                .iter()
+                .find(|entry| entry.name() == name.as_bytes())
+                .ok_or_else(|| invalid(format!("contig {name:?} is not in the reference")))?;
+            self.length = entry.length() as usize;
+            self.name = name.to_owned();
+            self.bases.clear();
+        }
+        Ok(())
+    }
+
+    /// Base at a 1-based position of the selected contig, if it exists.
+    fn base(&mut self, position: usize) -> io::Result<Option<u8>> {
+        if position == 0 || position > self.length {
+            return Ok(None);
+        }
+        if position < self.start || position >= self.start + self.bases.len() {
+            // Alignment moves to the left: keep some room on that side
+            let start = position.saturating_sub(WINDOW / 4).max(1);
+            let end = (start + WINDOW).min(self.length);
+            let interval = crate::common::position(start)?..=crate::common::position(end)?;
+            let record = self
+                .reader
+                .query(&Region::new(self.name.as_bytes(), interval))?;
+            self.bases = record.sequence().as_ref().to_ascii_uppercase();
+            self.start = start;
+        }
+        Ok(self.bases.get(position - self.start).copied())
     }
 }
 
-/// Slice an INFO `Number=R` value to keep ref (index 0) + index `alt_i+1`.
-fn slice_info_value_r(
-    val: &noodles::vcf::variant::record_buf::info::field::Value,
-    alt_i: usize,
-) -> noodles::vcf::variant::record_buf::info::field::Value {
-    use noodles::vcf::variant::record_buf::info::field::value::Array;
-    use noodles::vcf::variant::record_buf::info::field::Value;
-    match val {
-        Value::Array(Array::Integer(v)) => {
-            let r = v.first().copied().flatten();
-            let a = v.get(alt_i + 1).copied().flatten();
-            Value::Array(Array::Integer(vec![
-                r.map(Some).unwrap_or(None),
-                a.map(Some).unwrap_or(None),
-            ]))
-        }
-        Value::Array(Array::Float(v)) => {
-            let r = v.first().copied().flatten();
-            let a = v.get(alt_i + 1).copied().flatten();
-            Value::Array(Array::Float(vec![
-                r.map(Some).unwrap_or(None),
-                a.map(Some).unwrap_or(None),
-            ]))
-        }
-        Value::Array(Array::Character(v)) => {
-            let r = v.first().copied().flatten();
-            let a = v.get(alt_i + 1).copied().flatten();
-            Value::Array(Array::Character(vec![
-                r.map(Some).unwrap_or(None),
-                a.map(Some).unwrap_or(None),
-            ]))
-        }
-        Value::Array(Array::String(v)) => {
-            let r = v.first().cloned().flatten();
-            let a = v.get(alt_i + 1).cloned().flatten();
-            Value::Array(Array::String(vec![
-                r.map(Some).unwrap_or(None),
-                a.map(Some).unwrap_or(None),
-            ]))
-        }
-        other => other.clone(),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Left-align indels
-// ---------------------------------------------------------------------------
-
-/// Open an indexed FASTA reader, building the .fai if it doesn't exist yet.
-fn open_fasta(
-    ref_path: &Path,
-) -> io::Result<fasta::io::IndexedReader<fasta::io::BufReader<fs::File>>> {
-    let fai_path = {
-        let mut p = ref_path.as_os_str().to_owned();
-        p.push(".fai");
-        std::path::PathBuf::from(p)
+/// Trim and left-align the alleles of a record, REF first, as bcftools does.
+/// Returns whether it changed. Symbolic, spanning and breakend alleles have no
+/// alignment, and only their REF is checked.
+fn align(record: &mut RecordBuf, reference: &mut Reference) -> io::Result<bool> {
+    let Some(start) = record.variant_start().map(usize::from) else {
+        return Ok(false);
     };
-
-    if !fai_path.exists() {
-        let idx = fasta::fs::index(ref_path)?;
-        // Write the .fai next to the FASTA
-        let mut fai_writer =
-            fasta::fai::io::Writer::new(BufWriter::new(fs::File::create(&fai_path)?));
-        fai_writer.write_index(&idx)?;
+    reference.select(record.reference_sequence_name())?;
+    let ref_bases = record.reference_bases().to_ascii_uppercase();
+    for (i, base) in ref_bases.bytes().enumerate() {
+        let expected = reference.base(start + i)?;
+        let known = |b: u8| matches!(b, b'A' | b'C' | b'G' | b'T');
+        if expected.is_none_or(|e| e != base && known(e) && known(base)) {
+            return Err(invalid(format!(
+                "REF does not match the reference at {}:{}",
+                record.reference_sequence_name(),
+                start + i
+            )));
+        }
     }
 
-    fasta::io::indexed_reader::Builder::default().build_from_path(ref_path)
-}
-
-/// Fetch a single base (1-based) from the FASTA. Returns None on any error.
-fn fasta_base(
-    reader: &mut fasta::io::IndexedReader<fasta::io::BufReader<fs::File>>,
-    chrom: &str,
-    pos1: usize, // 1-based
-) -> Option<u8> {
-    let start = Position::try_from(pos1).ok()?;
-    let region = noodles::core::Region::new(chrom, start..=start);
-    let record = reader.query(&region).ok()?;
-    let seq = record.sequence();
-    seq.as_ref().first().copied()
-}
-
-/// Try to left-align an indel. Returns (new_pos, new_ref, new_alt, shifted).
-/// `pos` is 1-based.
-fn left_align(
-    reader: &mut fasta::io::IndexedReader<fasta::io::BufReader<fs::File>>,
-    chrom: &str,
-    pos: usize, // 1-based
-    ref_bases: &str,
-    alt_bases: &str,
-) -> (usize, String, String, bool) {
-    let mut p = pos;
-    let mut r: Vec<u8> = ref_bases.as_bytes().to_vec();
-    let mut a: Vec<u8> = alt_bases.as_bytes().to_vec();
-    let mut shifted = false;
-
-    // Simple algorithm: while last base of REF == last base of ALT AND p > 1,
-    // fetch the base at p-1, shift left.
-    loop {
-        // Need at least 2 chars in both (the anchor base must remain)
-        if r.is_empty() || a.is_empty() {
-            break;
+    let alts = record.alternate_bases().as_ref();
+    if alts.is_empty() {
+        if ref_bases.len() < 2 {
+            return Ok(false);
         }
-        if r.last() != a.last() {
-            break;
+        record.reference_bases_mut().truncate(1);
+        return Ok(true);
+    }
+    let mut alleles = vec![record.reference_bases().as_bytes().to_vec()];
+    for alt in alts {
+        match alt {
+            Some(alt) if alt.bytes().all(|b| b.is_ascii_alphabetic()) => {
+                alleles.push(alt.as_bytes().to_vec());
+            }
+            _ => return Ok(false),
         }
-        if p <= 1 {
-            break;
-        }
-        let prior = match fasta_base(reader, chrom, p - 1) {
-            Some(b) => b.to_ascii_uppercase(),
-            None => break,
-        };
-        // Shift: prepend prior, drop last base
-        r.pop();
-        r.insert(0, prior);
-        a.pop();
-        a.insert(0, prior);
-        p -= 1;
-        shifted = true;
+    }
+    if alleles.iter().all(|a| a.len() == 1) || alleles.iter().all(|a| *a == alleles[0]) {
+        return Ok(false);
     }
 
-    // Trim common leading prefix (keep at least 1 anchor base)
-    while r.len() > 1 && a.len() > 1 && r[0] == a[0] {
-        r.remove(0);
-        a.remove(0);
-        p += 1;
+    let mut position = start;
+    let last = |a: &Vec<u8>| a.last().map(u8::to_ascii_uppercase);
+    while alleles.iter().all(|a| last(a) == last(&alleles[0])) {
+        // An allele cannot be left empty, except by moving to the left
+        if alleles.iter().any(|a| a.len() == 1) {
+            let previous = if position > 1 {
+                reference.base(position - 1)?
+            } else {
+                None
+            };
+            let Some(base) = previous else {
+                break;
+            };
+            position -= 1;
+            alleles.iter_mut().for_each(|a| a.insert(0, base));
+        }
+        alleles.iter_mut().for_each(|a| a.truncate(a.len() - 1));
     }
+    let mut trimmed = 0;
+    while alleles
+        .iter()
+        .all(|a| a.len() > trimmed + 1 && a[trimmed].eq_ignore_ascii_case(&alleles[0][trimmed]))
+    {
+        trimmed += 1;
+    }
+    position += trimmed;
 
-    (
-        p,
-        String::from_utf8_lossy(&r).into_owned(),
-        String::from_utf8_lossy(&a).into_owned(),
-        shifted,
-    )
+    let mut texts = alleles
+        .iter()
+        .map(|a| String::from_utf8_lossy(&a[trimmed..]).into_owned());
+    let new_ref = texts.next().unwrap_or_default();
+    if position == start && new_ref == record.reference_bases() {
+        return Ok(false);
+    }
+    *record.variant_start_mut() = Position::new(position);
+    *record.reference_bases_mut() = new_ref;
+    *record.alternate_bases_mut() = texts.map(Some).collect::<Vec<_>>().into();
+    // The span now follows REF. A split site keeps the END of a symbolic allele
+    let end = position + record.reference_bases().len() - 1;
+    if let Some(Some(InfoValue::Integer(n))) = record.info_mut().as_mut().get_mut("END") {
+        *n = i32::try_from(end).map_err(|e| invalid(e.to_string()))?;
+    }
+    Ok(true)
 }
 
 // ---------------------------------------------------------------------------
 // Core native function
 // ---------------------------------------------------------------------------
+
+/// Sites are held until the input is this far, since alignment moves them to
+/// the left. bcftools holds 1000 bases.
+const MAX_SHIFT: usize = 100_000;
 
 /// Native norm. Returns (records_in, records_out, left_aligned_count).
 pub fn norm_native(
@@ -486,108 +299,57 @@ pub fn norm_native(
     split_multiallelic: bool,
     reference: Option<&Path>,
 ) -> io::Result<(usize, usize, usize)> {
-    // 1. Read all records.
-    let (header, records) = read_all_records(input)?;
-
-    // 2. Optionally open FASTA reader.
-    let mut fasta_reader = reference.map(open_fasta).transpose()?;
-
-    // 3. Open output writer.
-    let f = fs::File::create(output)?;
-    let buf = BufWriter::new(f);
-    let mut writer: Writer = match format {
-        OutputFormat::Vcf => Writer::Plain(vcf::io::Writer::new(buf)),
-        OutputFormat::VcfGz => Writer::Bgzf(vcf::io::Writer::new(bgzf::io::Writer::new(buf))),
-        OutputFormat::Bcf => Writer::Bcf(bcf::io::Writer::new(buf)),
-    };
-    writer.write_header(&header)?;
-
-    let records_in = records.len();
-    let mut records_out = 0usize;
-    let mut left_aligned = 0usize;
-
-    for record in &records {
-        // Collect ALT strings.
-        let alts: Vec<String> = record
-            .alternate_bases()
-            .as_ref()
-            .iter()
-            .map(|a| a.clone().unwrap_or_else(|| ".".into()))
-            .collect();
-
-        // Decide whether to split.
-        if split_multiallelic && alts.len() > 1 {
-            for (i, alt_str) in alts.iter().enumerate() {
-                let mut split_rec = split_one(record, &header, i, alt_str);
-
-                // Optionally left-align the split record.
-                if let Some(ref mut fr) = fasta_reader {
-                    let chrom = split_rec.reference_sequence_name().to_string();
-                    let pos = split_rec.variant_start().map(|p| p.get()).unwrap_or(1);
-                    let ref_b = split_rec.reference_bases().to_string();
-                    let alt_b = split_rec
-                        .alternate_bases()
-                        .as_ref()
-                        .first()
-                        .cloned()
-                        .flatten()
-                        .unwrap_or_default();
-
-                    if ref_b.len() != alt_b.len() {
-                        let (new_pos, new_ref, new_alt, shifted) =
-                            left_align(fr, &chrom, pos, &ref_b, &alt_b);
-                        if shifted || new_pos != pos {
-                            *split_rec.variant_start_mut() = Position::try_from(new_pos).ok();
-                            *split_rec.reference_bases_mut() = new_ref;
-                            *split_rec.alternate_bases_mut() =
-                                vcf::variant::record_buf::AlternateBases::from(vec![Some(new_alt)]);
-                            left_aligned += 1;
-                        }
-                    }
-                }
-
-                writer.write_record(&header, &split_rec)?;
-                records_out += 1;
-            }
-        } else {
-            // Pass-through (possibly with left-align for single-ALT indels).
-            let mut out_rec = record.clone();
-
-            if let Some(ref mut fr) = fasta_reader {
-                let chrom = out_rec.reference_sequence_name().to_string();
-                let pos = out_rec.variant_start().map(|p| p.get()).unwrap_or(1);
-                let ref_b = out_rec.reference_bases().to_string();
-                let alts_single: Vec<String> = out_rec
-                    .alternate_bases()
-                    .as_ref()
-                    .iter()
-                    .map(|a| a.clone().unwrap_or_else(|| ".".into()))
-                    .collect();
-
-                if alts_single.len() == 1 {
-                    let alt_b = &alts_single[0];
-                    if ref_b.len() != alt_b.len() {
-                        let (new_pos, new_ref, new_alt, shifted) =
-                            left_align(fr, &chrom, pos, &ref_b, alt_b);
-                        if shifted || new_pos != pos {
-                            *out_rec.variant_start_mut() = Position::try_from(new_pos).ok();
-                            *out_rec.reference_bases_mut() = new_ref;
-                            *out_rec.alternate_bases_mut() =
-                                vcf::variant::record_buf::AlternateBases::from(vec![Some(new_alt)]);
-                            left_aligned += 1;
-                        }
-                    }
-                }
-                // Multi-allelic with no split flag: don't try to left-align (skip).
-            }
-
-            writer.write_record(&header, &out_rec)?;
-            records_out += 1;
-        }
+    if let Some(path) = reference {
+        crate::common::check_alias(&path.to_string_lossy(), output)?;
     }
+    let mut source = Input::open(input)?;
+    let header = source.header.clone();
+    let mut reference = reference.map(Reference::open).transpose()?;
 
-    writer.finish()?;
-    Ok((records_in, records_out, left_aligned))
+    write_file(&[input], output, format, Some(&header), |writer| {
+        let (mut total, mut written, mut aligned) = (0, 0, 0);
+        // Alignment can reorder close sites
+        let mut block: Vec<RecordBuf> = Vec::new();
+        let mut record = RecordBuf::default();
+        let start = |r: &RecordBuf| r.variant_start().map_or(0, usize::from);
+        loop {
+            let more = source.read(&mut record)?;
+            let done = !more
+                || reference.is_none()
+                || block.first().is_some_and(|r| {
+                    r.reference_sequence_name() != record.reference_sequence_name()
+                });
+            let limit = if done {
+                usize::MAX
+            } else {
+                start(&record).saturating_sub(MAX_SHIFT)
+            };
+            if done || block.first().is_some_and(|r| start(r) + MAX_SHIFT < limit) {
+                block.sort_by_key(start);
+                let ready = block.partition_point(|r| start(r) < limit);
+                for r in block.drain(..ready) {
+                    writer.write_record(&header, &r)?;
+                    written += 1;
+                }
+            }
+            if !more {
+                return Ok((total, written, aligned));
+            }
+            total += 1;
+            let first = block.len();
+            let alts = record.alternate_bases().as_ref().len();
+            if split_multiallelic && alts > 1 {
+                block.extend((1..=alts).map(|i| split(&record, &header, i)));
+            } else {
+                block.push(std::mem::take(&mut record));
+            }
+            if let Some(reference) = &mut reference {
+                for r in &mut block[first..] {
+                    aligned += usize::from(align(r, reference)?);
+                }
+            }
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -601,25 +363,24 @@ pub fn norm_native(
     input,
     output,
     *,
-    output_type = "v",
+    output_type = None,
     multiallelic = "",
     reference = None,
 ))]
 pub fn bcftools_norm(
     input: &str,
     output: &str,
-    output_type: &str,
+    output_type: Option<&str>,
     multiallelic: &str,
     reference: Option<&str>,
 ) -> PyResult<Py<PyAny>> {
-    let format = OutputFormat::from_str(output_type)
-        .ok_or_else(|| PyValueError::new_err(format!("unknown output_type {output_type:?}")))?;
+    let format = super::io::output_format(output_type, output)?;
     let split = match multiallelic {
         "" => false,
         "-" => true,
         "+" => {
             return Err(PyValueError::new_err(
-                "-m + (join) lands in v0.3.x; use -m -",
+                "-m + (join) is not supported, use -m -",
             ))
         }
         other => return Err(PyValueError::new_err(format!("unknown -m {other:?}"))),

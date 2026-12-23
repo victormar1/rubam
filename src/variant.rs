@@ -1,15 +1,15 @@
-//! VariantFile + VariantRecord — VCF/BCF/Tabix support (v0.3).
-//!
-//! Mirrors the v0.2 `alignment.rs` pattern: thin pyclass wrappers over
-//! `noodles-vcf` and (later) `noodles-bcf`, with a streaming iterator and an
-//! indexed query path. Phase A of `paper/PLAN_v0.3.md`.
+//! VariantFile + VariantRecord: pyclass wrappers over `noodles-vcf` and
+//! `noodles-bcf`, with a streaming iterator and an indexed query path.
 
-use crate::tools::bcftools::repair::{self, header_with_report as text_header};
+use crate::tools::bcftools::io::{
+    decode_value, encode_value, indexed_end, variant_end, OutputFormat, Percent, Writer,
+};
+use crate::tools::bcftools::repair;
 mod parallel;
 mod text;
 use std::cell::RefCell;
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex, MutexGuard,
@@ -18,11 +18,16 @@ use std::sync::{
 use crate::tools::bcftools::view::Projection;
 use noodles::bcf;
 use noodles::bgzf;
+use noodles::csi::{self, BinningIndex};
+use noodles::tabix;
 use noodles::vcf;
+use noodles::vcf::header::record::value::map::info::{Number, Type};
 use noodles::vcf::variant::record::samples::series::Value;
+use noodles::vcf::variant::record_buf::info::field::{value::Array, Value as InfoValue};
+use noodles::vcf::variant::RecordBuf;
 use pyo3::exceptions::{PyIOError, PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyTuple};
+use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyTuple};
 
 // Do not issue a getpid syscall for every decoded and recycled row.
 // Python invokes the child callback before returning from os.fork.
@@ -69,18 +74,11 @@ fn access<T>(lock: &Mutex<T>) -> PyResult<MutexGuard<'_, T>> {
 }
 
 type Stream = Arc<Mutex<VariantStream>>;
-type VcfWriterPlain = vcf::io::Writer<Box<dyn Write + Send>>;
-type VcfWriterBgzf = vcf::io::Writer<bgzf::io::Writer<Box<dyn Write + Send>>>;
-type BcfWriter = bcf::io::Writer<bgzf::io::Writer<Box<dyn Write + Send>>>;
 
-/// Internal enum: a VariantFile is either open for reading or for writing
-/// (in one of three write formats).
-#[allow(dead_code)]
+/// A VariantFile is open either for reading or for writing.
 enum VariantIo {
     Reader(Stream),
-    WriterPlain(VcfWriterPlain),
-    WriterBgzf(VcfWriterBgzf),
-    WriterBcf(BcfWriter),
+    Writer(Box<Writer<File>>),
 }
 
 /// Python-side handle to a VCF / BCF file.
@@ -145,9 +143,9 @@ impl VariantFile {
                 }
                 Ok(reader)
             }
-            "w" => Self::open_write_plain(path, header),
-            "wz" => Self::open_write_bgzf(path, header),
-            "wb" => Self::open_write_bcf(path, header),
+            "w" => Self::open_write(path, mode, header, OutputFormat::Vcf),
+            "wz" => Self::open_write(path, mode, header, OutputFormat::VcfGz),
+            "wb" => Self::open_write(path, mode, header, OutputFormat::Bcf),
             other => Err(PyValueError::new_err(format!(
                 "unsupported mode {other:?}; use 'r', 'w', 'wz', or 'wb'"
             ))),
@@ -183,9 +181,7 @@ impl VariantFile {
         }
         self.closed.store(true, Ordering::Relaxed);
         match io.take() {
-            Some(VariantIo::WriterPlain(mut w)) => w.get_mut().flush()?,
-            Some(VariantIo::WriterBgzf(w)) => w.into_inner().finish()?.flush()?,
-            Some(VariantIo::WriterBcf(w)) => w.into_inner().finish()?.flush()?,
+            Some(VariantIo::Writer(w)) => w.finish()?,
             _ => {}
         }
         Ok(())
@@ -253,21 +249,9 @@ impl VariantFile {
             Some(VariantIo::Reader(_)) => {
                 Err(PyIOError::new_err("file is open for reading; cannot write"))
             }
-            Some(VariantIo::WriterPlain(w)) => {
-                use noodles::vcf::variant::io::Write as _;
-                w.write_variant_record(header, &record.inner)
-                    .map_err(|e| PyIOError::new_err(format!("write_record: {e}")))
-            }
-            Some(VariantIo::WriterBgzf(w)) => {
-                use noodles::vcf::variant::io::Write as _;
-                w.write_variant_record(header, &record.inner)
-                    .map_err(|e| PyIOError::new_err(format!("write_record: {e}")))
-            }
-            Some(VariantIo::WriterBcf(w)) => {
-                use noodles::vcf::variant::io::Write as _;
-                w.write_variant_record(header, &record.inner)
-                    .map_err(|e| PyIOError::new_err(format!("write_record (BCF): {e}")))
-            }
+            Some(VariantIo::Writer(w)) => w
+                .write_record(header, &record.inner)
+                .map_err(|e| PyIOError::new_err(format!("write_record: {e}"))),
         }
     }
 
@@ -297,8 +281,6 @@ impl VariantFile {
         start: usize,
         end: usize,
     ) -> PyResult<VariantFileFetchIter> {
-        use noodles::core::Region;
-
         if self.ordinary_gzip() {
             return Err(PyIOError::new_err(
                 "indexed fetch requires canonical BGZF, use repair_vcf and build an index",
@@ -306,73 +288,59 @@ impl VariantFile {
         }
         self.started.store(true, Ordering::Relaxed);
         let header = self.header()?.inner;
+        let index: Box<dyn BinningIndex> = if self.is_bcf() {
+            Box::new(csi::fs::read(format!("{}.csi", self.path))?)
+        } else {
+            let tbi = format!("{}.tbi", self.path);
+            if std::path::Path::new(&tbi).try_exists()? {
+                Box::new(tabix::fs::read(tbi)?)
+            } else {
+                Box::new(csi::fs::read(format!("{}.csi", self.path))?)
+            }
+        };
         // VCF contig declarations are optional. A Tabix index can supply
         // a missing name, but cannot supply a sequence length. BCF record
         // IDs always require the actual header dictionary.
-        let mut index_only = None;
-        let length = if let Some(entry) = header.contigs().get(contig) {
-            entry.length()
-        } else if self.is_bcf() {
-            return Err(PyValueError::new_err("contig not in BCF header"));
+        let id = if self.is_bcf() {
+            header.string_maps().contigs().get_index_of(contig)
         } else {
-            let reader = vcf::io::indexed_reader::Builder::default().build_from_path(&self.path)?;
-            if !reader
-                .index()
+            index
                 .header()
-                .is_some_and(|h| h.reference_sequence_names().contains(contig.as_bytes()))
-            {
-                return Err(PyValueError::new_err("contig not in VCF header or index"));
-            }
-            index_only = Some(reader);
-            None
+                .and_then(|h| h.reference_sequence_names().get_index_of(contig.as_bytes()))
         };
+        if !header.contigs().contains_key(contig) && (self.is_bcf() || id.is_none()) {
+            return Err(PyValueError::new_err("contig not in header or index"));
+        }
         let mut records = Vec::new();
-        if let Some((a, b)) = crate::common::interval(start, end, length)? {
-            let region = Region::new(
-                contig.as_bytes().to_vec(),
-                crate::common::position(a)?..=crate::common::position(b)?,
-            );
-            macro_rules! query_header {
-                (bcf, $r:ident) => {
-                    $r.read_header()?
-                };
-                (vcf, $r:ident) => {
-                    crate::tools::bcftools::vcf_read_header(text_header($r.header_reader())?.0)
-                };
+        // A declared contig without any record is absent from a Tabix index.
+        // Records can lie past the declared length, never past the index
+        let last = 1 << (index.min_shift() + 3 * index.depth());
+        if let (Some(id), Some((a, b))) = (id, crate::common::interval(start, end, Some(last))?) {
+            let (first, last) = (crate::common::position(a)?, crate::common::position(b)?);
+            let mut chunks = crate::common::Chunks::new(index.query(id, (first..=last).into())?);
+            let (mut reader, source, _) = Source::open(&self.path)?;
+            let source = reader.record_types(source);
+            if let Some(p) = &self.projection {
+                p.check(&source)?;
             }
-            macro_rules! collect_records {
-                ($fmt:ident, $reader:expr) => {{
-                    let mut reader = $reader;
-                    let source = query_header!($fmt, reader);
-                    if let Some(p) = &self.projection {
-                        p.check(&source)?;
-                    }
-                    let mut query = reader.query(&source, &region)?;
-                    let mut raw = $fmt::Record::default();
-                    while query.read_record(&mut raw)? != 0 {
-                        let mut record =
-                            vcf::variant::RecordBuf::try_from_variant_record(&source, &raw)?;
-                        if let Some(p) = &self.projection {
-                            p.apply(&mut record)?;
-                        }
-                        records.push(record);
-                    }
-                }};
-            }
-            if self.is_bcf() {
-                collect_records!(
-                    bcf,
-                    bcf::io::indexed_reader::Builder::default().build_from_path(&self.path)?
-                );
-            } else {
-                collect_records!(
-                    vcf,
-                    match index_only {
-                        Some(reader) => reader,
-                        None => vcf::io::indexed_reader::Builder::default()
-                            .build_from_path(&self.path)?,
-                    }
-                );
+            while reader.next_chunk(&mut chunks)? {
+                let mut record = RecordBuf::default();
+                if reader.read(&source, &mut record)? == 0 {
+                    break;
+                }
+                if record.reference_sequence_name() != contig {
+                    continue;
+                }
+                if record.variant_start().is_some_and(|start| start > last) {
+                    break;
+                }
+                if indexed_end(&source, &record)? < first {
+                    continue;
+                }
+                if let Some(p) = &self.projection {
+                    p.apply(&mut record)?;
+                }
+                records.push(record);
             }
         }
         Ok(VariantFileFetchIter {
@@ -409,11 +377,7 @@ impl VariantFile {
             failed: false,
             closed: false,
             parallel: None,
-            source: if matches!(&reader, Source::Bcf(_)) {
-                header.clone()
-            } else {
-                crate::tools::bcftools::vcf_read_header(header.clone())
-            },
+            source: reader.record_types(header.clone()),
             reader,
             start,
         };
@@ -436,63 +400,29 @@ impl VariantFile {
         })
     }
 
-    fn open_write_plain(path: &str, header: Option<&VariantHeader>) -> PyResult<Self> {
-        let hdr = Self::require_header(header, "w")?;
-        let f = std::fs::File::create(path)
-            .map_err(|e| PyIOError::new_err(format!("create {path}: {e}")))?;
-        let mut writer: VcfWriterPlain = vcf::io::Writer::new(Box::new(f) as Box<dyn Write + Send>);
+    fn open_write(
+        path: &str,
+        mode: &str,
+        header: Option<&VariantHeader>,
+        format: OutputFormat,
+    ) -> PyResult<Self> {
+        let header = Self::require_header(header, mode)?;
+        let file =
+            File::create(path).map_err(|e| PyIOError::new_err(format!("create {path}: {e}")))?;
+        let mut writer = Writer::new(file, format);
         writer
-            .write_header(&hdr)
+            .write_header(&header)
             .map_err(|e| PyIOError::new_err(format!("write_header: {e}")))?;
         Ok(Self {
             path: path.to_string(),
-            mode: "w".to_string(),
-            compression: "NONE",
-            inner: Mutex::new(Some(VariantIo::WriterPlain(writer))),
-            header: Some(hdr),
-            closed: AtomicBool::new(false),
-            projection: None,
-            started: AtomicBool::new(false),
-            threads: 1,
-        })
-    }
-
-    fn open_write_bgzf(path: &str, header: Option<&VariantHeader>) -> PyResult<Self> {
-        let hdr = Self::require_header(header, "wz")?;
-        let f = std::fs::File::create(path)
-            .map_err(|e| PyIOError::new_err(format!("create {path}: {e}")))?;
-        let bgzf_inner = bgzf::io::Writer::new(Box::new(f) as Box<dyn Write + Send>);
-        let mut writer: VcfWriterBgzf = vcf::io::Writer::new(bgzf_inner);
-        writer
-            .write_header(&hdr)
-            .map_err(|e| PyIOError::new_err(format!("write_header: {e}")))?;
-        Ok(Self {
-            path: path.to_string(),
-            mode: "wz".to_string(),
-            compression: "BGZF",
-            inner: Mutex::new(Some(VariantIo::WriterBgzf(writer))),
-            header: Some(hdr),
-            closed: AtomicBool::new(false),
-            projection: None,
-            started: AtomicBool::new(false),
-            threads: 1,
-        })
-    }
-
-    fn open_write_bcf(path: &str, header: Option<&VariantHeader>) -> PyResult<Self> {
-        let hdr = Self::require_header(header, "wb")?;
-        let f = std::fs::File::create(path)
-            .map_err(|e| PyIOError::new_err(format!("create {path}: {e}")))?;
-        let mut writer: BcfWriter = bcf::io::Writer::new(Box::new(f) as Box<dyn Write + Send>);
-        writer
-            .write_header(&hdr)
-            .map_err(|e| PyIOError::new_err(format!("write_header: {e}")))?;
-        Ok(Self {
-            path: path.to_string(),
-            mode: "wb".to_string(),
-            compression: "BGZF",
-            inner: Mutex::new(Some(VariantIo::WriterBcf(writer))),
-            header: Some(hdr),
+            mode: mode.to_string(),
+            compression: if format == OutputFormat::Vcf {
+                "NONE"
+            } else {
+                "BGZF"
+            },
+            inner: Mutex::new(Some(VariantIo::Writer(Box::new(writer)))),
+            header: Some(header),
             closed: AtomicBool::new(false),
             projection: None,
             started: AtomicBool::new(false),
@@ -603,7 +533,7 @@ impl VariantFile {
     /// pysam `version` — backend identification string.
     #[getter]
     fn version(&self) -> &'static str {
-        "noodles-vcf / noodles-bcf 0.107 (via rubam)"
+        "noodles 0.122 (via rubam)"
     }
     /// pysam `index_filename` — `.tbi`/`.csi` if present.
     #[getter]
@@ -632,9 +562,7 @@ impl VariantFile {
             return Err(PyValueError::new_err("file is closed"));
         }
         match access(&self.inner)?.as_mut() {
-            Some(VariantIo::WriterPlain(w)) => w.get_mut().flush()?,
-            Some(VariantIo::WriterBgzf(w)) => w.get_mut().flush()?,
-            Some(VariantIo::WriterBcf(w)) => w.get_mut().flush()?,
+            Some(VariantIo::Writer(w)) => w.flush()?,
             _ => {}
         }
         Ok(())
@@ -655,10 +583,11 @@ fn gzip_reader(file: File) -> GzipReader {
     BufReader::new(flate2::read::MultiGzDecoder::new(file).take(u64::MAX))
 }
 
+/// Text readers are past their header, and hide percent escapes from the parser.
 enum Source {
-    Gzip(Box<vcf::io::Reader<GzipReader>>),
-    Plain(vcf::io::Reader<BufReader<File>>),
-    Bgzf(vcf::io::Reader<bgzf::io::Reader<File>>),
+    Gzip(Box<vcf::io::Reader<Percent<GzipReader>>>),
+    Plain(vcf::io::Reader<Percent<BufReader<File>>>),
+    Bgzf(vcf::io::Reader<Percent<bgzf::io::Reader<File>>>),
     Bcf(bcf::io::Reader<bgzf::io::Reader<File>>),
 }
 struct VariantStream {
@@ -698,50 +627,71 @@ impl Drop for VariantStream {
 
 impl Source {
     fn open(path: &str) -> std::io::Result<(Self, vcf::Header, repair::Counts)> {
-        let mut reader = if path.to_ascii_lowercase().ends_with(".bcf") {
-            Source::Bcf(bcf::io::Reader::new(repair::open_bcf(path)?))
-        } else {
-            let mut file = File::open(path)?;
-            match repair::compression(&mut file)? {
-                repair::Compression::Gzip => {
-                    Source::Gzip(Box::new(vcf::io::Reader::new(gzip_reader(file))))
-                }
-                repair::Compression::Bgzf => {
-                    Source::Bgzf(vcf::io::Reader::new(bgzf::io::Reader::new(file)))
-                }
-                repair::Compression::Plain => {
-                    Source::Plain(vcf::io::Reader::new(BufReader::new(file)))
-                }
+        type TextInput<R> = (vcf::io::Reader<Percent<R>>, vcf::Header, repair::Counts);
+        fn text<R: std::io::BufRead>(inner: R) -> std::io::Result<TextInput<R>> {
+            let mut reader = vcf::io::Reader::new(inner);
+            let (header, repairs) = repair::header_with_report(reader.header_reader())?;
+            let records = Percent::new(reader.into_inner());
+            Ok((vcf::io::Reader::new(records), header, repairs))
+        }
+        if path.to_ascii_lowercase().ends_with(".bcf") {
+            let mut reader = bcf::io::Reader::new(repair::open_bcf(path)?);
+            let header = reader.read_header()?;
+            return Ok((Source::Bcf(reader), header, repair::Counts::new()));
+        }
+        let mut file = File::open(path)?;
+        Ok(match repair::compression(&mut file)? {
+            repair::Compression::Gzip => {
+                let (reader, header, repairs) = text(gzip_reader(file))?;
+                (Source::Gzip(Box::new(reader)), header, repairs)
             }
-        };
-        let (header, repairs) = match &mut reader {
-            Source::Bcf(r) => (r.read_header()?, repair::Counts::new()),
-            Source::Bgzf(r) => text_header(r.header_reader())?,
-            Source::Gzip(r) => text_header(r.header_reader())?,
-            Source::Plain(r) => text_header(r.header_reader())?,
-        };
-        Ok((reader, header, repairs))
+            repair::Compression::Bgzf => {
+                let (reader, header, repairs) = text(bgzf::io::Reader::new(file))?;
+                (Source::Bgzf(reader), header, repairs)
+            }
+            repair::Compression::Plain => {
+                let (reader, header, repairs) = text(BufReader::new(file))?;
+                (Source::Plain(reader), header, repairs)
+            }
+        })
     }
+    /// Definitions used to decode the records of this input.
+    fn record_types(&self, header: vcf::Header) -> vcf::Header {
+        match self {
+            Source::Bcf(_) => crate::tools::bcftools::read_types(header),
+            _ => crate::tools::bcftools::vcf_read_header(header),
+        }
+    }
+    /// Move to the next indexed chunk when the current one is exhausted.
+    fn next_chunk(&mut self, chunks: &mut crate::common::Chunks) -> std::io::Result<bool> {
+        match self {
+            Source::Bgzf(r) => chunks.ready(r.get_mut().get_mut()),
+            Source::Bcf(r) => chunks.ready(r.get_mut()),
+            _ => Err(std::io::Error::other("indexed fetch requires BGZF")),
+        }
+    }
+    /// Read a record. Returns its length in the input, or zero at the end.
     fn read(
         &mut self,
         source: &vcf::Header,
         record: &mut vcf::variant::RecordBuf,
     ) -> std::io::Result<usize> {
-        match self {
-            Source::Gzip(r) => r.read_record_buf(source, record),
-            Source::Plain(r) => r.read_record_buf(source, record),
-            Source::Bgzf(r) => r.read_record_buf(source, record),
-            Source::Bcf(r) => r.read_record_buf(source, record),
-        }
+        let (n, original) = match self {
+            Source::Gzip(r) => (r.read_record_buf(source, record)?, r.get_mut().take_len()),
+            Source::Plain(r) => (r.read_record_buf(source, record)?, r.get_mut().take_len()),
+            Source::Bgzf(r) => return r.read_record_buf(source, record),
+            Source::Bcf(r) => return r.read_record_buf(source, record),
+        };
+        Ok(if n == 0 { 0 } else { original })
     }
     fn tell(&mut self) -> std::io::Result<u64> {
         Ok(match self {
             Source::Gzip(r) => {
-                let buf = r.get_ref();
+                let buf = r.get_ref().get_ref();
                 u64::MAX - buf.get_ref().limit() - buf.buffer().len() as u64
             }
-            Source::Plain(r) => r.get_mut().stream_position()?,
-            Source::Bgzf(r) => r.get_ref().virtual_position().into(),
+            Source::Plain(r) => r.get_mut().get_mut().stream_position()?,
+            Source::Bgzf(r) => r.get_ref().get_ref().virtual_position().into(),
             Source::Bcf(r) => r.get_ref().virtual_position().into(),
         })
     }
@@ -751,14 +701,15 @@ impl Source {
                 // Rewind the original file, even if its path was replaced.
                 // Cloned descriptors share a cursor. Restore it on failure
                 // so the current decoder can still use its buffered input.
-                let decoder = r.get_mut().get_mut().get_mut();
+                let input = r.get_mut().get_mut();
+                let decoder = input.get_mut().get_mut();
                 let file = decoder.get_mut();
                 let saved = file.stream_position()?;
                 let mut copy = file.try_clone()?;
                 copy.rewind()?;
                 let mut next = gzip_reader(copy);
                 match std::io::copy(&mut next.by_ref().take(offset), &mut std::io::sink()) {
-                    Ok(n) if n == offset => *r.get_mut() = next,
+                    Ok(n) if n == offset => *input = next,
                     result => {
                         file.seek(SeekFrom::Start(saved))?;
                         result?;
@@ -767,8 +718,8 @@ impl Source {
                 }
                 offset
             }
-            Source::Plain(r) => r.get_mut().seek(SeekFrom::Start(offset))?,
-            Source::Bgzf(r) => r.get_mut().seek(offset.into())?.into(),
+            Source::Plain(r) => r.get_mut().get_mut().seek(SeekFrom::Start(offset))?,
+            Source::Bgzf(r) => r.get_mut().get_mut().seek(offset.into())?.into(),
             Source::Bcf(r) => r.get_mut().seek(offset.into())?.into(),
         })
     }
@@ -847,7 +798,7 @@ impl VariantFileIter {
                 .as_ref()
                 .and_then(parallel::Parallel::recycler)
                 .map(|tx| (*owner, tx)),
-            inner: record,
+            inner: Arc::new(record),
             header: self.header.clone(),
         }))
     }
@@ -872,7 +823,7 @@ impl VariantFileFetchIter {
     fn __next__(&self) -> Option<VariantRecord> {
         self.records.borrow_mut().next().map(|rec| VariantRecord {
             recycle: None,
-            inner: rec,
+            inner: Arc::new(rec),
             header: self.header.clone(),
         })
     }
@@ -882,8 +833,15 @@ impl VariantFileFetchIter {
 #[pyclass]
 pub struct VariantRecord {
     recycle: Option<(u32, parallel::Recycle)>,
-    pub(crate) inner: vcf::variant::RecordBuf,
+    /// Shared with the sample views taken from this record.
+    pub(crate) inner: Arc<RecordBuf>,
     pub(crate) header: Arc<vcf::Header>,
+}
+
+impl VariantRecord {
+    fn record_mut(&mut self) -> &mut RecordBuf {
+        Arc::make_mut(&mut self.inner)
+    }
 }
 
 impl Drop for VariantRecord {
@@ -894,7 +852,9 @@ impl Drop for VariantRecord {
                 return;
             }
             // The producer may be blocked on read-ahead or already closed.
-            let _ = recycle.try_send(std::mem::take(&mut self.inner));
+            if let Some(record) = Arc::get_mut(&mut self.inner) {
+                let _ = recycle.try_send(std::mem::take(record));
+            }
         }
     }
 }
@@ -956,7 +916,7 @@ impl VariantRecord {
 
         Ok(Self {
             recycle: None,
-            inner: builder.build(),
+            inner: Arc::new(builder.build()),
             header: Arc::new(header.inner.clone()),
         })
     }
@@ -965,40 +925,54 @@ impl VariantRecord {
     fn set_position(&mut self, pos: usize) -> PyResult<()> {
         use noodles::core::Position;
         let p = Position::new(pos).ok_or_else(|| PyValueError::new_err("position must be >= 1"))?;
-        *self.inner.variant_start_mut() = Some(p);
+        *self.record_mut().variant_start_mut() = Some(p);
         Ok(())
     }
 
     /// Set QUAL. Pass `None` to clear (`.`).
     #[pyo3(signature = (q))]
-    fn set_quality(&mut self, q: Option<f32>) {
-        *self.inner.quality_score_mut() = q;
+    fn set_quality(&mut self, q: Option<f32>) -> PyResult<()> {
+        *self.record_mut().quality_score_mut() = q.map(finite).transpose()?;
+        Ok(())
     }
 
     /// Replace the FILTER list with a single entry.
     fn set_filter(&mut self, filter: &str) {
         use noodles::vcf::variant::record_buf::Filters;
-        *self.inner.filters_mut() = std::iter::once(filter.to_string()).collect::<Filters>();
+        *self.record_mut().filters_mut() = std::iter::once(filter.to_string()).collect::<Filters>();
     }
 
     /// Append a filter (no-op if already present).
     fn add_filter(&mut self, filter: &str) {
-        self.inner.filters_mut().as_mut().insert(filter.to_string());
+        self.record_mut()
+            .filters_mut()
+            .as_mut()
+            .insert(filter.to_string());
     }
 
     /// Clear all filters (sets FILTER to `.`).
     fn clear_filters(&mut self) {
         use noodles::vcf::variant::record_buf::Filters;
-        *self.inner.filters_mut() = Filters::default();
+        *self.record_mut().filters_mut() = Filters::default();
     }
 
-    /// Set one INFO field. Accepts `int`, `float`, `str`, `bool` (→ Flag),
-    /// or a `list`/`tuple` of those.
-    fn set_info(&mut self, py: Python<'_>, key: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
-        let info_value = py_to_info_value(py, value)?;
-        self.inner
-            .info_mut()
-            .insert(key.to_string(), Some(info_value));
+    /// Set one INFO field from an `int`, `float`, `str`, or a `list`/`tuple` of
+    /// those, converted to the declared type. `None` is written as `.`. A flag
+    /// takes a `bool`, and `False` removes it.
+    fn set_info(&mut self, key: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let flag = match self.header.infos().get(key) {
+            Some(definition) => definition.ty() == Type::Flag,
+            None => value.is_instance_of::<PyBool>(),
+        };
+        let value = if !flag {
+            py_to_info_value(&self.header, key, value)?
+        } else if value.is_truthy()? {
+            Some(InfoValue::Flag)
+        } else {
+            self.record_mut().info_mut().as_mut().shift_remove(key);
+            return Ok(());
+        };
+        self.record_mut().info_mut().insert(key.into(), value);
         Ok(())
     }
 
@@ -1142,22 +1116,11 @@ impl VariantRecord {
     fn start(&self) -> PyResult<Option<usize>> {
         Ok(self.position()?.map(|p| p.saturating_sub(1)))
     }
-    /// pysam `stop` — exclusive 0-based end position.
+    /// pysam `stop` — exclusive 0-based end position. An INFO/END before POS is
+    /// ignored.
     #[getter]
     fn stop(&self) -> PyResult<Option<usize>> {
-        let Some(start) = self.start()? else {
-            return Ok(None);
-        };
-        let end = start + self.ref_allele().len();
-        if let Some(Some(vcf::variant::record_buf::info::field::Value::Integer(last))) =
-            self.inner.info().get("END")
-        {
-            if *last <= 0 || (*last as usize) < end {
-                return Err(PyValueError::new_err("invalid INFO/END"));
-            }
-            return Ok(Some(*last as usize));
-        }
-        Ok(Some(end))
+        Ok(variant_end(&self.header, &*self.inner)?.map(usize::from))
     }
     /// Reference span, including symbolic alleles with INFO/END.
     #[getter]
@@ -1173,15 +1136,21 @@ impl VariantRecord {
     fn ref_alias(&self) -> &str {
         self.ref_allele()
     }
-    /// pysam `id` — first ID or "." if none (pysam convention).
+    /// The ID column: IDs joined by `;`, or "." if none.
     #[getter]
     #[pyo3(name = "id")]
-    fn id_alias<'py>(&self, py: Python<'py>) -> PyResult<String> {
-        let ids = self.ids(py)?;
-        if ids.len() == 0 {
-            Ok(".".to_string())
+    fn id_alias(&self) -> String {
+        let ids: Vec<_> = self
+            .inner
+            .ids()
+            .as_ref()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        if ids.is_empty() {
+            ".".to_string()
         } else {
-            ids.get_item(0)?.extract::<String>()
+            ids.join(";")
         }
     }
     /// pysam `filter` — alias of `filters`.
@@ -1250,7 +1219,7 @@ impl VariantRecord {
 /// `record.samples["NA12878"]["GT"]` — mirrors pysam's API.
 #[pyclass(unsendable)]
 pub struct VariantSamples {
-    record: vcf::variant::RecordBuf,
+    record: Arc<RecordBuf>,
     header: Arc<vcf::Header>,
 }
 
@@ -1308,7 +1277,7 @@ impl VariantSamplesIter {
 /// A single sample's typed-value bag. `sample["GT"]`, `sample["DP"]`, etc.
 #[pyclass(unsendable)]
 pub struct VariantSample {
-    record: vcf::variant::RecordBuf,
+    record: Arc<RecordBuf>,
     header: Arc<vcf::Header>,
     name: String,
 }
@@ -1321,14 +1290,7 @@ impl VariantSample {
     }
 
     fn __contains__(&self, key: &str) -> bool {
-        use noodles::vcf::variant::record::samples::Sample as _;
-        let samples = self.record.samples();
-        match samples.get(&self.header, &self.name) {
-            None => false,
-            Some(sample) => sample
-                .iter(&self.header)
-                .any(|r| matches!(r, Ok((k, _)) if k == key)),
-        }
+        self.record.samples().keys().as_ref().contains(key)
     }
 
     fn __getitem__(&self, py: Python<'_>, key: &str) -> PyResult<Py<PyAny>> {
@@ -1351,8 +1313,12 @@ impl VariantSample {
             };
         }
 
-        // Key not present in FORMAT for this record.
-        Err(PyKeyError::new_err(key.to_string()))
+        // Trailing fields can be dropped from a sample column.
+        if samples.keys().as_ref().contains(key) {
+            Ok(py.None())
+        } else {
+            Err(PyKeyError::new_err(key.to_string()))
+        }
     }
 
     /// **New in v0.3.2**: `phased` — `True` iff this sample's GT field uses
@@ -1740,100 +1706,134 @@ impl VariantFormatDefsIter {
     }
 }
 
-/// Convert a Python object into a noodles `record_buf::info::field::Value`.
-///
-/// Supported Python types: `int`, `float`, `str`, `bool` (→ Flag),
-/// `list[int]`, `list[float]`, `list[str]`.
+/// Convert a Python value to the declared type of an INFO field, or to the type
+/// it suggests when the field is not declared. `None` stands for `.`.
 fn py_to_info_value(
-    py: Python<'_>,
+    header: &vcf::Header,
+    key: &str,
     obj: &Bound<'_, PyAny>,
-) -> PyResult<noodles::vcf::variant::record_buf::info::field::Value> {
-    use noodles::vcf::variant::record_buf::info::field::Value as InfoValue;
-
-    // bool must be checked before int because bool is a subclass of int in Python.
-    if obj.is_instance_of::<pyo3::types::PyBool>() {
-        return Ok(InfoValue::Flag);
-    }
-    if let Ok(n) = obj.extract::<i32>() {
-        return Ok(InfoValue::Integer(n));
-    }
-    if let Ok(f) = obj.extract::<f32>() {
-        return Ok(InfoValue::Float(f));
-    }
-    if let Ok(s) = obj.extract::<String>() {
-        return Ok(InfoValue::String(s));
-    }
-    // Collect items from list or tuple into a Vec<Bound<PyAny>>, then dispatch.
-    let items: Vec<Bound<'_, PyAny>> = if let Ok(lst) = obj.cast::<PyList>() {
-        lst.iter().collect()
-    } else if let Ok(tup) = obj.cast::<PyTuple>() {
-        tup.iter().collect()
+) -> PyResult<Option<InfoValue>> {
+    let definition = header.infos().get(key).map(|d| (d.number(), d.ty()));
+    let is_list = obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>();
+    let items: Vec<Bound<'_, PyAny>> = if is_list {
+        obj.try_iter()?.collect::<PyResult<_>>()?
     } else {
-        return Err(PyTypeError::new_err(format!(
-            "set_info: unsupported Python type for INFO value: {}",
-            obj.get_type().name()?
-        )));
+        vec![obj.clone()]
     };
-    py_items_to_info_value(py, &items)
+    let present = || items.iter().filter(|i| !i.is_none());
+    if present().next().is_none() {
+        return Ok(None);
+    }
+    let (number, ty) = match definition {
+        Some((number, Type::Character)) => (number, Type::String),
+        Some(definition) => definition,
+        None => {
+            let number = if is_list {
+                Number::Unknown
+            } else {
+                Number::Count(1)
+            };
+            let ty = if present().all(|i| i.is_instance_of::<PyInt>()) {
+                Type::Integer
+            } else if present().all(|i| i.extract::<f64>().is_ok()) {
+                Type::Float
+            } else {
+                Type::String
+            };
+            (number, ty)
+        }
+    };
+    let context = |e: PyErr| {
+        Python::attach(|py| {
+            let text = format!("INFO/{key}: {}", e.value(py));
+            if e.is_instance_of::<PyValueError>(py) {
+                PyValueError::new_err(text)
+            } else {
+                PyTypeError::new_err(text)
+            }
+        })
+    };
+    if let Number::Count(n) = number {
+        if items.len() != n {
+            return Err(PyValueError::new_err(format!(
+                "INFO/{key}: expected {n} value(s), got {}",
+                items.len()
+            )));
+        }
+    }
+    let scalar = matches!(number, Number::Count(1));
+    let array = match ty {
+        Type::Integer => Array::Integer(
+            py_items(&items, |i| {
+                // BCF reserves the eight lowest values
+                i.extract::<i64>()?
+                    .try_into()
+                    .ok()
+                    .filter(|n: &i32| *n >= i32::MIN + 8)
+                    .ok_or_else(|| PyValueError::new_err("integer out of the 32-bit range"))
+            })
+            .map_err(context)?,
+        ),
+        Type::Float => Array::Float(py_items(&items, float32).map_err(context)?),
+        _ => Array::String(
+            py_items(&items, |i| {
+                let is_number = i.is_instance_of::<PyInt>() || i.is_instance_of::<PyFloat>();
+                let text: String = if is_number {
+                    i.str()?.extract()?
+                } else {
+                    i.extract()?
+                };
+                if text.is_empty() {
+                    return Err(PyValueError::new_err("empty string"));
+                }
+                Ok(encode_value(&text, !scalar))
+            })
+            .map_err(context)?,
+        ),
+    };
+    if !scalar {
+        return Ok(Some(InfoValue::Array(array)));
+    }
+    Ok(match array {
+        Array::Integer(mut v) => v.pop().flatten().map(InfoValue::Integer),
+        Array::Float(mut v) => v.pop().flatten().map(InfoValue::Float),
+        Array::Character(mut v) => v.pop().flatten().map(InfoValue::Character),
+        Array::String(mut v) => v.pop().flatten().map(InfoValue::String),
+    })
 }
 
-/// Convert a slice of Python items into an `Array` Info value.
-fn py_items_to_info_value(
-    _py: Python<'_>,
-    items: &[Bound<'_, PyAny>],
-) -> PyResult<noodles::vcf::variant::record_buf::info::field::Value> {
-    use noodles::vcf::variant::record_buf::info::field::value::Array;
-    use noodles::vcf::variant::record_buf::info::field::Value as InfoValue;
+/// Python floats too large for the 32-bit field arrive as infinite.
+fn finite(quality: f32) -> PyResult<f32> {
+    if quality.is_infinite() {
+        return Err(PyValueError::new_err("QUAL out of the 32-bit range"));
+    }
+    Ok(quality)
+}
 
-    if items.is_empty() {
-        return Ok(InfoValue::Array(Array::Integer(vec![])));
+/// A finite value must not become infinite in the 32-bit field.
+fn float32(value: &Bound<'_, PyAny>) -> PyResult<f32> {
+    let wide = value.extract::<f64>()?;
+    let narrow = wide as f32;
+    if wide.is_finite() && narrow.is_infinite() {
+        return Err(PyValueError::new_err("float out of the 32-bit range"));
     }
-    let first = &items[0];
-    if first.is_instance_of::<pyo3::types::PyBool>() {
-        return Ok(InfoValue::Flag);
-    }
-    if first.extract::<i32>().is_ok() {
-        let vals: Vec<Option<i32>> = items
-            .iter()
-            .map(|it| {
-                if it.is_none() {
-                    Ok(None)
-                } else {
-                    it.extract::<i32>().map(Some)
-                }
-            })
-            .collect::<PyResult<_>>()?;
-        return Ok(InfoValue::Array(Array::Integer(vals)));
-    }
-    if first.extract::<f32>().is_ok() {
-        let vals: Vec<Option<f32>> = items
-            .iter()
-            .map(|it| {
-                if it.is_none() {
-                    Ok(None)
-                } else {
-                    it.extract::<f32>().map(Some)
-                }
-            })
-            .collect::<PyResult<_>>()?;
-        return Ok(InfoValue::Array(Array::Float(vals)));
-    }
-    if first.extract::<String>().is_ok() {
-        let vals: Vec<Option<String>> = items
-            .iter()
-            .map(|it| {
-                if it.is_none() {
-                    Ok(None)
-                } else {
-                    it.extract::<String>().map(Some)
-                }
-            })
-            .collect::<PyResult<_>>()?;
-        return Ok(InfoValue::Array(Array::String(vals)));
-    }
-    Err(PyTypeError::new_err(
-        "set_info: list elements must be int, float, or str",
-    ))
+    Ok(narrow)
+}
+
+fn py_items<T>(
+    items: &[Bound<'_, PyAny>],
+    convert: impl Fn(&Bound<'_, PyAny>) -> PyResult<T>,
+) -> PyResult<Vec<Option<T>>> {
+    items
+        .iter()
+        .map(|i| {
+            if i.is_none() {
+                Ok(None)
+            } else {
+                convert(i).map(Some)
+            }
+        })
+        .collect()
 }
 
 /// Convert an owned `record_buf::info::field::Value` into a Python object.
@@ -1849,7 +1849,7 @@ fn info_value_to_py(
         InfoValue::Float(f) => Ok(f.into_pyobject(py)?.into_any().unbind()),
         InfoValue::Flag => Ok(true.into_pyobject(py)?.to_owned().into_any().unbind()),
         InfoValue::Character(c) => Ok(c.to_string().into_pyobject(py)?.into_any().unbind()),
-        InfoValue::String(s) => Ok(s.as_str().into_pyobject(py)?.into_any().unbind()),
+        InfoValue::String(s) => Ok(decode_value(s).into_pyobject(py)?.into_any().unbind()),
         InfoValue::Array(arr) => match arr {
             Array::Integer(xs) => {
                 let items: Vec<Py<PyAny>> = xs
@@ -1892,7 +1892,7 @@ fn info_value_to_py(
                     .iter()
                     .map(|opt| -> PyResult<Py<PyAny>> {
                         Ok(match opt {
-                            Some(s) => s.as_str().into_pyobject(py)?.into_any().unbind(),
+                            Some(s) => decode_value(s).into_pyobject(py)?.into_any().unbind(),
                             None => py.None(),
                         })
                     })
@@ -1909,7 +1909,7 @@ fn value_to_py(py: Python<'_>, value: Value<'_>) -> PyResult<Py<PyAny>> {
         Value::Integer(n) => Ok(n.into_pyobject(py)?.into_any().unbind()),
         Value::Float(f) => Ok(f.into_pyobject(py)?.into_any().unbind()),
         Value::Character(c) => Ok(c.to_string().into_pyobject(py)?.into_any().unbind()),
-        Value::String(s) => Ok(s.as_ref().into_pyobject(py)?.into_any().unbind()),
+        Value::String(s) => Ok(decode_value(&s).into_pyobject(py)?.into_any().unbind()),
         Value::Genotype(gt) => {
             // Collect allele indices (None for '.') — phasing ignored in v0.3.
             let alleles: Vec<Option<i32>> = gt
@@ -1972,7 +1972,9 @@ fn value_to_py(py: Python<'_>, value: Value<'_>) -> PyResult<Py<PyAny>> {
                         .iter()
                         .map(|r| -> PyResult<Py<PyAny>> {
                             match r.map_err(|e| PyIOError::new_err(format!("str array: {e}")))? {
-                                Some(s) => Ok(s.as_ref().into_pyobject(py)?.into_any().unbind()),
+                                Some(s) => {
+                                    Ok(decode_value(&s).into_pyobject(py)?.into_any().unbind())
+                                }
                                 None => Ok(py.None()),
                             }
                         })
@@ -2038,6 +2040,7 @@ impl VariantFile {
     /// pysam `new_record(contig, start, stop, alleles, id, qual, filter, info, samples)` —
     /// minimal builder for a synthetic VariantRecord bound to this file's header.
     /// All kwargs are optional; the record can be mutated post-construction.
+    /// A `stop` that differs from the end of REF is stored as INFO/END.
     #[pyo3(signature = (
         contig = None, start = None, stop = None,
         alleles = None, id = None, qual = None,
@@ -2054,7 +2057,6 @@ impl VariantFile {
         let hdr = self.header.clone().ok_or_else(|| {
             PyValueError::new_err("VariantFile has no header to bind the new record to")
         })?;
-        let _ = stop; // pysam-shape arg; we use ref-allele length to derive
         let mut rec = vcf::variant::RecordBuf::default();
         if let Some(c) = contig {
             *rec.reference_sequence_name_mut() = c.to_string();
@@ -2074,15 +2076,26 @@ impl VariantFile {
             }
         }
         if let Some(i) = id {
-            *rec.ids_mut() =
-                vcf::variant::record_buf::Ids::from_iter(std::iter::once(i.to_string()));
+            let ids = i.split(';').filter(|i| *i != ".");
+            *rec.ids_mut() = ids.map(String::from).collect();
         }
         if let Some(q) = qual {
-            *rec.quality_score_mut() = Some(q);
+            *rec.quality_score_mut() = Some(finite(q)?);
+        }
+        if let (Some(start), Some(stop)) = (start, stop) {
+            if stop <= start {
+                return Err(PyValueError::new_err("stop must be after start"));
+            }
+            if stop != start + rec.reference_bases().len().max(1) {
+                let end = i32::try_from(stop)
+                    .map_err(|_| PyValueError::new_err("stop is out of range"))?;
+                rec.info_mut()
+                    .insert("END".into(), Some(InfoValue::Integer(end)));
+            }
         }
         Ok(VariantRecord {
             recycle: None,
-            inner: rec,
+            inner: Arc::new(rec),
             header: Arc::new(hdr),
         })
     }
@@ -2175,9 +2188,8 @@ impl VariantFile {
     fn threads_getter(&self) -> usize {
         self.threads
     }
-    /// pysam `index(filename=None)` — build a `.tbi`/`.csi` index alongside this VCF.
-    /// Routes through `tools::bcftools::index::bcftools_index_native` if available;
-    /// otherwise raises NotImplementedError.
+    /// pysam `index(filename=None)`: build a `.tbi` (VCF) or `.csi` (BCF) index
+    /// beside this file. Another path is not supported.
     #[pyo3(signature = (filename = None))]
     fn index(&self, filename: Option<&str>) -> PyResult<()> {
         use crate::tools::bcftools::index::{index_native, IndexKind};
@@ -2262,7 +2274,11 @@ impl VariantFile {
         end: Option<usize>,
     ) -> PyResult<(i64, Option<usize>, Option<usize>)> {
         if let Some(r) = region {
-            let mut parts = r.splitn(2, ':');
+            // Contig names can hold colons
+            if self.get_tid(r) >= 0 {
+                return Ok((self.get_tid(r), None, None));
+            }
+            let mut parts = r.rsplitn(2, ':').collect::<Vec<_>>().into_iter().rev();
             let chr = parts.next().unwrap_or("");
             let coords = parts.next();
             let (s, e) = if let Some(c) = coords {

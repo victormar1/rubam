@@ -150,9 +150,6 @@ impl AlignedSegment {
                 AuxError::Parse(String::from_utf8_lossy(&target).into_owned(), e.to_string())
             })?;
             if t.as_ref() == &target {
-                // v0.3.2 Wave 3: no more Box::leak. Lifetimes flow purely from
-                // the noodles value; the arena parameter is gone. Array tags
-                // still return Unsupported until v0.4 introduces an owned arena.
                 return super::aux_data::aux_from_noodles(target, v);
             }
         }

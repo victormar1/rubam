@@ -1,17 +1,18 @@
 //! `bcftools index` — TBI for VCF.gz, CSI for BCF / VCF.gz.
 
 use crate::tools::index_output;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 
+use noodles::bam;
 use noodles::bcf;
 use noodles::bgzf;
+use noodles::core::Position;
 use noodles::csi;
-
 use noodles::tabix;
 use noodles::vcf;
-use noodles::vcf::variant::Record as _;
 #[cfg(feature = "python")]
 use pyo3::exceptions::{PyIOError, PyValueError};
 #[cfg(feature = "python")]
@@ -59,6 +60,17 @@ fn index_path(input: &Path, kind: IndexKind) -> PathBuf {
     PathBuf::from(s)
 }
 
+fn unsorted() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "input is not coordinate sorted")
+}
+
+/// Longest position a CSI index has to hold. Contigs can lack a length.
+fn max_position(header: &vcf::Header) -> io::Result<Position> {
+    let lengths: Option<Vec<usize>> = header.contigs().values().map(|c| c.length()).collect();
+    let longest = lengths.and_then(|v| v.into_iter().max());
+    crate::common::position(longest.unwrap_or(1 << 31).max(1))
+}
+
 /// Index both formats with the same span semantics as the VCF reader.
 fn build_vcf_index(input: &Path, format: vcf::index::Format) -> io::Result<vcf::Index> {
     use csi::binning_index::index::reference_sequence::bin::Chunk;
@@ -72,25 +84,33 @@ fn build_vcf_index(input: &Path, format: vcf::index::Format) -> io::Result<vcf::
     let mut reader = vcf::io::Reader::new(bgzf::io::Reader::new(BufReader::new(file)));
     let header = super::vcf_read_header(super::repair::read_header(reader.header_reader())?);
     let mut builder = vcf::index::Indexer::builder().set_format(format);
-    if let Some(len) = header.contigs().values().filter_map(|c| c.length()).max() {
-        let max = noodles::core::Position::new(len)
-            .ok_or_else(|| io::Error::other("zero reference length"))?;
-        builder = builder.set_max_position_hint(max);
+    if format == vcf::index::Format::Csi {
+        builder = builder.set_max_position_hint(max_position(&header)?);
+    } else if let Some(len) = header.contigs().values().filter_map(|c| c.length()).max() {
+        builder = builder.set_max_position_hint(crate::common::position(len.max(1))?);
     }
     let mut indexer = builder.build().map_err(io::Error::other)?;
     let mut record = vcf::Record::default();
     let mut start = reader.get_ref().virtual_position();
+    let (mut contigs, mut last) = (HashSet::new(), Position::MIN);
+    let mut contig = String::new();
     while reader.read_record(&mut record)? != 0 {
         let stop = reader.get_ref().virtual_position();
-        let pos = record
-            .variant_start()
-            .transpose()?
-            .ok_or_else(|| io::Error::other("missing position"))?;
+        // Position 0, the telomere, is indexed with the first base
+        let pos = record.variant_start().transpose()?.unwrap_or(Position::MIN);
+        let new = record.reference_sequence_name() != contig;
+        if new {
+            contig = record.reference_sequence_name().to_owned();
+        }
+        if (new && !contigs.insert(contig.clone())) || (!new && pos < last) {
+            return Err(unsorted());
+        }
+        last = pos;
         indexer
             .add_record(
                 record.reference_sequence_name(),
                 pos,
-                record.variant_end(&header)?,
+                super::io::indexed_end(&header, &record)?,
                 Chunk::new(start, stop),
             )
             .map_err(io::Error::other)?;
@@ -101,8 +121,35 @@ fn build_vcf_index(input: &Path, format: vcf::index::Format) -> io::Result<vcf::
 
 /// Build a CSI index for a BCF file.
 fn build_csi_bcf(input: &Path) -> io::Result<csi::Index> {
-    super::super::merge::check_eof(input)?;
-    bcf::fs::index(input)
+    use csi::binning_index::index::reference_sequence::bin::Chunk;
+    let mut reader = bcf::io::Reader::new(super::repair::open_bcf(input)?);
+    let header = reader.read_header()?;
+    let mut indexer = bam::index::Indexer::builder()
+        .set_format(bam::index::Format::Csi)
+        .set_max_position_hint(max_position(&header)?)
+        .build()
+        .map_err(io::Error::other)?;
+    let mut record = bcf::Record::default();
+    let mut start = reader.get_ref().virtual_position();
+    let mut last = (0, 0);
+    while reader.read_record(&mut record)? != 0 {
+        let stop = reader.get_ref().virtual_position();
+        let id = record.reference_sequence_id()?;
+        let pos = record.variant_start().transpose()?.unwrap_or(Position::MIN);
+        if (id, usize::from(pos)) < last {
+            return Err(unsorted());
+        }
+        last = (id, pos.into());
+        let end = super::io::indexed_end(&header, &record)?;
+        indexer
+            .add_record(Some((id, pos, end, true)), Chunk::new(start, stop))
+            .map_err(io::Error::other)?;
+        start = stop;
+    }
+    match indexer.build(header.contigs().len()) {
+        bam::Index::Csi(index) => Ok(index),
+        bam::Index::Bai(_) => Err(io::Error::other("expected CSI")),
+    }
 }
 
 /// Native indexer. Returns the path of the written index file.

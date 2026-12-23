@@ -21,18 +21,13 @@ pub(super) fn write(
     encode: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
     check(input, target)?;
-    let dir = target
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    if replace {
+        return crate::common::publish(target, encode);
+    }
+    let mut tmp = crate::common::staged(target)?;
     encode(tmp.as_file_mut())?;
     tmp.as_file().sync_all()?;
-    if replace {
-        tmp.persist(target)?;
-    } else {
-        tmp.persist_noclobber(target)?;
-    }
+    tmp.persist_noclobber(target)?;
     Ok(())
 }
 

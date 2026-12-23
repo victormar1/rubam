@@ -1,8 +1,8 @@
 """Pure-Rust ports of bcftools subcommands.
 
-This package wraps the Rust implementations in `src/tools/bcftools/`. Each
-function takes the same arguments as the corresponding bcftools subcommand
-whenever possible. Implementations are filled in across tasks B2..B8.
+Each function takes the same arguments as the corresponding bcftools
+subcommand whenever possible. `output_type` is 'v' (VCF), 'z' (BGZF VCF.gz) or
+'b' (BCF), and follows the extension of the output by default.
 """
 
 from __future__ import annotations
@@ -22,11 +22,15 @@ def view(
     region: str | None = None,
     samples: list[str] | None = None,
     output: str | None = None,
-    output_type: str = "v",
+    output_type: str | None = None,
     header_only: bool = False,
     no_header: bool = False,
 ) -> int:
-    """bcftools view equivalent. Returns the number of records written."""
+    """bcftools view equivalent. Returns the number of records written.
+
+    region: comma-separated 'chr', 'chr:pos', 'chr:start-' or 'chr:start-end'
+    (1-based inclusive). Records are kept when their reference span overlaps.
+    """
     return _view(
         input,
         region=region,
@@ -38,13 +42,11 @@ def view(
     )
 
 
-def sort(input: str, output: str, *, output_type: str = "v") -> int:
+def sort(input: str, output: str, *, output_type: str | None = None) -> int:
     """bcftools sort equivalent. In-memory sort by (chrom, pos).
 
     Sorts records by the contig declaration order in the header (not
     alphabetically), then by position. Returns the number of records written.
-
-    output_type: 'v' plain VCF (default), 'z' BGZF VCF.gz, 'b' BCF.
     """
     return _sort_bcf(input, output, output_type=output_type)
 
@@ -58,17 +60,20 @@ def query(input: str, format: str, *, output: str) -> int:
     """bcftools query equivalent. Returns the number of records emitted.
 
     The format string supports the standard bcftools placeholders:
-      %CHROM, %POS, %ID, %REF, %ALT, %QUAL, %FILTER, %INFO/KEY,
-      and per-sample %SAMPLE, %GT, %FORMATKEY inside [ ... ].
+      %CHROM, %POS, %END, %ID, %REF, %ALT, %QUAL, %FILTER, %INFO/KEY or %KEY,
+      and per-sample %SAMPLE, %GT, %TGT, %FORMATKEY inside [ ... ].
+    %KEY{0} takes the first value of a list.
+    A %INFO/KEY or FORMATKEY that a record does not have is written as '.'.
     Escape sequences \\t and \\n are recognized.
     """
     return _query(input, format, output)
 
 
-def concat(inputs: list[str], output: str, *, output_type: str = "v") -> int:
+def concat(inputs: list[str], output: str, *, output_type: str | None = None) -> int:
     """bcftools concat equivalent. Glue multiple sorted VCFs / BCFs.
 
-    Headers must be compatible: same sample names and same contig list.
+    Headers must be compatible: same sample names, same contig list and same
+    type for each key. The records of a contig must be contiguous.
     Returns the total number of records written.
     """
     return _concat(list(inputs), output, output_type=output_type)
@@ -78,9 +83,10 @@ def stats(input: str) -> dict:
     """bcftools stats equivalent (subset).
 
     Returns a dict with:
-      total_records, snps, indels, mnps, complex,
+      total_records, no_alts, snps, indels, mnps, complex,
       transitions, transversions, ts_tv_ratio,
       samples: { name: {hom_ref, het, hom_alt, missing} }
+    A multi-allelic record counts once in each class found among its alleles.
     """
     return _stats(input)
 
@@ -89,14 +95,15 @@ def norm(
     input: str,
     output: str,
     *,
-    output_type: str = "v",
+    output_type: str | None = None,
     multiallelic: str = "",
     reference: str | None = None,
 ) -> dict:
     """bcftools norm equivalent.
 
     multiallelic='-' splits multi-allelic sites into one ALT per record.
-    reference=path enables left-alignment of indels (.fai auto-built).
+    reference=path checks REF, trims and left-aligns alleles, and restores the
+    order of positions (.fai auto-built).
 
     Returns a dict: {records_in, records_out, left_aligned}.
     """

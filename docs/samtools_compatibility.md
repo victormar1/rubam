@@ -1,4 +1,6 @@
-# Native commands in 0.4.0
+# Native commands in 0.4.1
+
+An unknown option or value is an error with exit code 2.
 
 `rubam-samtools depth` accepts a single indexed BAM or CRAM. It writes one row
 per selected position with tab-separated reference, one-based position and
@@ -39,6 +41,11 @@ generic `rubam.samtools` subprocess interface remains a separate API.
 
 | Command | Behavior |
 | --- | --- |
+| `view -b -q 30 -F 0x904 -o out.bam in.bam chr1:1-100` | Filter by region, MAPQ and flags. SAM on stdout, or BAM with `-b` or a named output. `-c` counts, `-h` adds the header |
+| `sort -o out.bam in.bam`, `index in.bam` | Coordinate sort, then BAI, or CSI with `-c` |
+| `merge -o out.bam a.bam b.bam` | Merge sorted BAMs with the same references. `-f` replaces an output |
+| `flagstat`, `idxstats` | Same text as samtools |
+| `calmd in.bam ref.fa` | Recompute NM and MD |
 | `faidx ref.fa chr1:1-20` | Index an uncompressed FASTA and retrieve a subsequence |
 | `fastq -1 R1.fq.gz -2 R2.fq.gz -s single.fq in.bam` | Restore primary reads in sequencing orientation. Provide name-collated input for singleton detection |
 | `fasta -o reads.fa in.bam` | Export primary sequences with mate suffixes |

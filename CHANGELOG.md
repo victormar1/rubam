@@ -6,6 +6,68 @@ versioning follows [SemVer](https://semver.org/) starting at v0.3.0.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-23
+
+Corrects results of 0.4.0 that could be wrong without an error. See
+[what to check](https://github.com/victormar1/rubam/blob/main/docs/regressions.md#from-040-to-041).
+
+### Fixed
+
+Alignments
+
+- MAPQ 255, which STAR gives to unique alignments, no longer fails every
+  mapping quality filter. Reads without base qualities pass the base quality
+  filter, like in samtools.
+- Hard clips are left out of `query_alignment_start`, `query_alignment_end`
+  and `query_alignment_length`, and counted by `infer_read_length`.
+- `to_string`, `get_tags(with_value_type=True)`, `to_dict` and `from_dict` keep
+  the tags and their types. `set_tag(name, None)` removes a tag.
+- `fromstring` refuses a malformed SAM line.
+- An unmapped read has no `reference_end`. `unmapped` and `nocoordinate`
+  include reads without a position.
+- `rubam.view` returns SAM lines.
+- Contig names with colons, such as HLA alleles, work in regions. A region may
+  end after its contig.
+- `str(header)` shows the fields of every line. Accented text no longer prevents
+  writing, and a repeated `@PG` is kept under a new ID. CRAM headers accept the
+  same deviations as BAM headers.
+- A writer cannot open its own template. A BAM without its end marker is
+  reported on standard error.
+- `faidx` and `FastaFile.fetch(region=...)` find contigs whose name holds a
+  colon, and accept open regions. `faidx` without a region rebuilds the index.
+  `calmd` builds a missing one.
+- A change that a read cannot take leaves it as it was.
+
+Variants
+
+- `norm` checks REF, aligns multi-allelic sites, follows bcftools when it
+  splits genotypes and Number=A, R and G values, and sorts moved sites.
+- `view` selects records by overlap, accepts lists of regions and refuses an
+  unknown contig. `concat` merges declarations and refuses conflicting types.
+- `sort` keeps the records of undeclared contigs together. `stats` classifies
+  each allele. `query` supports `%END`, `%TGT`, `%KEY{0}` and site fields in
+  loops.
+- Copying a BCF to another BCF no longer renames its filters, INFO and FORMAT
+  keys when the input header is not in the order written by rubam.
+- Percent-encoded text is preserved from VCF to BCF and back. A missing INFO
+  value is no longer stored in BCF as a flag.
+- An INFO/END before POS no longer hides a record from indexed queries. Records
+  at position 0 can be indexed, and `fetch` returns them as well as records past
+  the declared contig length.
+- `id` returns every identifier. A dropped trailing FORMAT field is `None`.
+- `set_info` follows the declared type and refuses values that do not fit.
+
+### Changed
+
+- `rubam-samtools` refuses a value it cannot read (`view -q high`), with exit
+  code 2, instead of taking 0. Its `merge` needs `-f` to replace a file.
+- `rubam.depth` reads `chr1:100` as the rest of the contig, like samtools.
+- The output format of the bcftools functions follows the file extension
+  unless `output_type` is given.
+- Outputs replace an existing file only once complete, wherever the system
+  allows it.
+- The crate declares Rust 1.91 as its minimum version.
+
 ## [0.4.0] - 2026-12-23
 
 ### Upgrading from 0.3.13

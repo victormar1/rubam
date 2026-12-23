@@ -71,6 +71,26 @@ pub fn repository(reference: Option<&str>) -> io::Result<fasta::Repository> {
     ))
 }
 
+/// Header of a CRAM read from its start, as tolerant as for a BAM. The names of
+/// the references are only in the text, so none of them can be lost.
+#[doc(hidden)]
+pub fn read_header<R: Read>(input: &mut R) -> io::Result<sam::Header> {
+    let mut reader = cram::io::Reader::new(input);
+    reader.read_file_definition()?;
+    let mut reader = reader.header_reader();
+    let mut container = reader.container_reader()?;
+    let mut text = Vec::new();
+    container.raw_sam_header_reader()?.read_to_end(&mut text)?;
+    container.discard_to_end()?;
+    let header = crate::common::parse_header_text(&text);
+    let mut lines = text.split(|&b| b == b'\n');
+    let declared = lines.by_ref().filter(|l| l.starts_with(b"@SQ")).count();
+    if declared != header.reference_sequences().len() {
+        return Err(invalid("invalid or repeated @SQ line in the CRAM header"));
+    }
+    Ok(header)
+}
+
 pub fn open(path: &str, reference: Option<&str>) -> io::Result<cram::io::IndexedReader<File>> {
     let mut reader = cram::io::indexed_reader::Builder::default()
         .set_reference_sequence_repository(repository(reference)?)
@@ -215,13 +235,13 @@ pub(crate) fn bases(
     start: u64,
     end: u64,
     min_mapq: u8,
-    min_bq: u8,
+    bq: crate::common::BaseFilter,
     flag_filter: u16,
     mut emit: impl FnMut(u64, u8),
 ) -> io::Result<()> {
     visit(path, reference, chrom, start, end, |_, rec| {
         if rec.flags().bits() & flag_filter != 0
-            || rec.mapping_quality().map_or(0, |v| v.get()) < min_mapq
+            || crate::common::mapq(rec.mapping_quality()) < min_mapq
         {
             return Ok(());
         }
@@ -232,6 +252,7 @@ pub(crate) fn bases(
         let mut q = 0;
         let seq: &[u8] = rec.sequence().as_ref();
         let qual: &[u8] = rec.quality_scores().as_ref();
+        let bq = bq.for_bases(seq.len());
         if !rec.flags().is_unmapped() && !rec.cigar().as_ref().is_empty() {
             let expected = rec.cigar().read_length();
             if (!seq.is_empty() && seq.len() != expected)
@@ -247,7 +268,7 @@ pub(crate) fn bases(
             match op.kind() {
                 Kind::Match | Kind::SequenceMatch | Kind::SequenceMismatch => {
                     for i in q..q + len {
-                        if qual.get(i).copied().unwrap_or(0) >= min_bq {
+                        if bq.pass(qual.get(i)) {
                             emit(r, seq.get(i).copied().unwrap_or(b'N').to_ascii_uppercase());
                         }
                         r += 1;
@@ -290,7 +311,7 @@ pub fn depths(
         start,
         end,
         min_mapq,
-        min_bq,
+        crate::common::BaseFilter::samtools(min_bq),
         crate::common::FLAG_FILTER_DEFAULT,
         |p, _| {
             if (start..=end).contains(&p) && (p - start).is_multiple_of(step) {
@@ -310,9 +331,6 @@ pub(crate) fn normalize(
     rec: &mut RecordBuf,
     window: &mut Option<crate::tools::calmd::ReferenceWindow>,
 ) -> io::Result<()> {
-    if rec.flags().is_unmapped() && rec.mapping_quality().is_none() {
-        *rec.mapping_quality_mut() = sam::alignment::record::MappingQuality::new(0);
-    }
     let seq: &mut Vec<u8> = rec.sequence_mut().as_mut();
     seq.make_ascii_uppercase();
     if let Some(window) = window {
@@ -356,8 +374,8 @@ impl Stream {
     pub(crate) fn open(path: &str, reference: Option<&str>) -> io::Result<(sam::Header, Self)> {
         let mut file = File::open(path)?;
         check_file(&mut file, false)?;
-        let mut reader = cram::io::Reader::new(file);
-        let header = reader.read_header()?;
+        let header = read_header(&mut file)?;
+        let reader = cram::io::Reader::new(file);
         let mut stream = Self::new(reader, repository(reference)?, None);
         stream.enable_tags(reference);
         Ok((header, stream))
@@ -371,7 +389,7 @@ impl Stream {
         end: u64,
     ) -> io::Result<(sam::Header, Self)> {
         let mut reader = open(path, reference)?;
-        let header = reader.read_header()?;
+        let header = read_header(reader.get_mut())?;
         let plan = Plan::new(&mut reader, &header, chrom, start, end)?;
         let repo = reader.reference_sequence_repository().clone();
         let reader = cram::io::Reader::new(reader.into_inner());
@@ -451,16 +469,17 @@ impl Stream {
                 return Ok(None);
             }
         }
-        let record = self.rows.next();
-        #[cfg(feature = "python")]
-        let record = if let Some(mut rec) = record {
-            if self.normalize_records {
-                normalize(header, &mut rec, &mut self.window)?;
+        let mut record = self.rows.next();
+        if let Some(rec) = &mut record {
+            // CRAM stores no MAPQ for unmapped reads, which means 0 and not 255
+            if rec.flags().is_unmapped() && rec.mapping_quality().is_none() {
+                *rec.mapping_quality_mut() = sam::alignment::record::MappingQuality::new(0);
             }
-            Some(rec)
-        } else {
-            None
-        };
+            #[cfg(feature = "python")]
+            if self.normalize_records {
+                normalize(header, rec, &mut self.window)?;
+            }
+        }
         Ok(record)
     }
 
