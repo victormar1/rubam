@@ -202,8 +202,7 @@ original data with 0.4.0 or later. A valid EOF marker alone cannot
 rule out missing bytes.
 
 See [tested behavior and limits](https://github.com/victormar1/rubam/blob/main/docs/alpha.md) and [native commands](https://github.com/victormar1/rubam/blob/main/docs/samtools_compatibility.md).
-Install the optional analytics dependencies with `pip install ".[analytics]"`
-from a checkout with the Rust toolchain installed.
+Install the optional analytics dependencies with `pip install "rubam[analytics]"`.
 
 ```python
 import rubam

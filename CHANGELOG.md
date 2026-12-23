@@ -9,7 +9,7 @@ versioning follows [SemVer](https://semver.org/) starting at v0.3.0.
 ## [0.4.1] - 2026-12-23
 
 Corrects results of 0.4.0 that could be wrong without an error. See
-[what to check](https://github.com/victormar1/rubam/blob/main/docs/regressions.md#from-040-to-041).
+[what to check](https://github.com/victormar1/rubam/blob/v0.4.1/docs/regressions.md#from-040-to-041).
 
 ### Fixed
 
@@ -69,6 +69,8 @@ Variants
 - Outputs replace an existing file only once complete, wherever the system
   allows it.
 - The crate declares Rust 1.91 as its minimum version.
+
+[What to check](https://github.com/victormar1/rubam/blob/v0.4.1/docs/regressions.md#from-040-to-041) · [API and format limits](https://github.com/victormar1/rubam/blob/v0.4.1/docs/alpha.md) · [PyPI](https://pypi.org/project/rubam/0.4.1/) · [crates.io](https://crates.io/crates/rubam/0.4.1)
 
 ## [0.4.0] - 2026-12-23
 
