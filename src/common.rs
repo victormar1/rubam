@@ -211,11 +211,25 @@ pub fn publish<T>(target: &Path, write: impl FnOnce(&mut File) -> io::Result<T>)
     Ok(value)
 }
 
+/// Whether two existing paths lead to the same file.
+///
+/// Reads no content on Unix: an output may be write-only, and macOS refuses to
+/// open a redirected `/dev/stdout` for reading.
+pub fn is_same_file(a: &Path, b: &Path) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (a, b) = (std::fs::metadata(a)?, std::fs::metadata(b)?);
+        Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+    }
+    #[cfg(not(unix))]
+    same_file::is_same_file(a, b)
+}
+
 /// Refuse to write over an input, including through a link or another spelling.
 pub(crate) fn check_alias(input: &str, target: &Path) -> io::Result<()> {
-    // The comparison opens both files, which would block on a named pipe
     let regular = |path: &Path| std::fs::metadata(path).is_ok_and(|m| m.is_file());
-    if regular(target) && regular(Path::new(input)) && same_file::is_same_file(input, target)? {
+    if regular(target) && regular(Path::new(input)) && is_same_file(Path::new(input), target)? {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "output aliases an input file",

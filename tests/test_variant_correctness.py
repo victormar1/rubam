@@ -27,7 +27,7 @@ REFERENCE = b">chr1\nGCTACACACACATTT\n"
 def _vcf(path, rows, *, samples=(), header=HEADER):
     columns = COLUMNS + ("\tFORMAT\t" + "\t".join(samples) if samples else "")
     lines = [row if isinstance(row, str) else "\t".join(map(str, row)) for row in rows]
-    path.write_text(header + columns + "\n" + "".join(line + "\n" for line in lines), newline="\n")
+    path.write_bytes((header + columns + "\n" + "".join(line + "\n" for line in lines)).encode())
     return str(path)
 
 

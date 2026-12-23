@@ -37,6 +37,8 @@ Alignments
   colon, and accept open regions. `faidx` without a region rebuilds the index.
   `calmd` builds a missing one.
 - A change that a read cannot take leaves it as it was.
+- An existing output without read permission can be written, as can
+  `/dev/stdout` when it leads to a file on macOS.
 
 Variants
 

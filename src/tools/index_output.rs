@@ -5,7 +5,7 @@ use std::path::Path;
 
 pub(super) fn check(input: &Path, target: &Path) -> io::Result<bool> {
     let exists = target.try_exists()?;
-    if exists && same_file::is_same_file(input, target)? {
+    if exists && crate::common::is_same_file(input, target)? {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "index aliases input",

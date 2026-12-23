@@ -34,7 +34,6 @@ include = [
 ]
 
 [dependencies]
-same-file = "1"
 tempfile = "3"
 noodles = { version = "0.122", features = [
     "bam",
@@ -54,6 +53,9 @@ numpy = { version = "0.29", optional = true }
 rayon = "1.8"
 thiserror = "2"
 flate2 = "1"
+
+[target.'cfg(not(unix))'.dependencies]
+same-file = "1"
 
 [features]
 # Default is the pure-Rust surface so `cargo add rubam` pulls no pyo3/numpy

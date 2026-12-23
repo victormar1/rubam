@@ -305,6 +305,15 @@ def test_a_write_protected_output_is_refused(tmp_path, star_bam):
     output.chmod(0o644)
 
 
+def test_a_write_only_output_is_replaced(tmp_path, star_bam):
+    output = tmp_path / "out.bam"
+    output.write_bytes(b"previous")
+    output.chmod(0o200)
+    assert rubam.tools.view(star_bam, output=str(output)) == 3
+    output.chmod(0o644)
+    assert _names(output) == ["unique", "multi", "zero"]
+
+
 def test_outputs_may_be_discarded_or_open_elsewhere(tmp_path, star_bam):
     assert rubam.tools.view(star_bam, output=os.devnull) == 3
     output = tmp_path / "out.bam"

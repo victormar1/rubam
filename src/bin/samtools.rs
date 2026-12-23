@@ -423,7 +423,7 @@ fn sub_depth(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             let path = Path::new(path);
             if path.try_exists()? {
                 for p in [Some(input), bed, reference].into_iter().flatten() {
-                    if same_file::is_same_file(path, p)? {
+                    if rubam::common::is_same_file(path, Path::new(p))? {
                         return Err("output aliases input".into());
                     }
                 }
