@@ -12,7 +12,9 @@ keywords = ["bioinformatics", "bam", "cram", "genomics", "noodles"]
 categories = ["science::bioinformatics::genomics", "command-line-utilities"]
 # Only ship source, public docs and explicitly reviewed test data.
 include = [
-    "/src/**/*.rs", "/rubam/**/*.py", "/tests/**/*.rs", "/tests/**/*.py",
+    "/src/**/*.rs", "/src/compat/commands/usage/*.txt",
+    "/rubam/**/*.py", "/rubam/**/*.pyi", "/rubam/compat/py.typed", "/rubam/compat/pysam/NOTICE",
+    "/tests/**/*.rs", "/tests/**/*.py",
     "/tests/example.bam", "/tests/example.bam.bai",
     "/tests/fixtures/pysam_parity.bam", "/tests/fixtures/pysam_parity.bam.bai",
     "/tests/fixtures/smoke.bam", "/tests/fixtures/smoke.bam.bai",

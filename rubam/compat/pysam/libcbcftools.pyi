@@ -1,0 +1,3 @@
+__all__ = ["py_bcftools"]
+
+def py_bcftools() -> None: ...

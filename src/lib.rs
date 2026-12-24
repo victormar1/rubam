@@ -26,6 +26,8 @@ pub mod api;
 #[cfg(feature = "python")]
 pub mod bgzf_file;
 pub mod common;
+#[cfg(feature = "python")]
+mod compat;
 pub mod cram;
 pub mod depth;
 #[cfg(feature = "python")]
@@ -33,7 +35,7 @@ pub mod fasta_file;
 #[cfg(feature = "python")]
 pub mod fastx_file;
 #[cfg(any(feature = "python", test))]
-#[allow(dead_code, unused_imports)]
+#[cfg_attr(not(feature = "python"), allow(dead_code, unused_imports))]
 mod hts;
 #[cfg(feature = "python")]
 pub mod pileup;
@@ -84,6 +86,7 @@ fn _rubam(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(tools::bcftools::query::bcftools_query, m)?)?;
     m.add_function(wrap_pyfunction!(tools::bcftools::stats::bcftools_stats, m)?)?;
     m.add_function(wrap_pyfunction!(tools::bcftools::norm::bcftools_norm, m)?)?;
+    compat::register(m)?;
     m.add_class::<alignment::AlignmentFile>()?;
     m.add_class::<alignment::AlignedSegment>()?;
     m.add_class::<alignment::AlignmentFileIter>()?;
