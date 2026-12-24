@@ -32,6 +32,9 @@ pub mod depth;
 pub mod fasta_file;
 #[cfg(feature = "python")]
 pub mod fastx_file;
+#[cfg(any(feature = "python", test))]
+#[allow(dead_code, unused_imports)]
+mod hts;
 #[cfg(feature = "python")]
 pub mod pileup;
 #[cfg(feature = "python")]
