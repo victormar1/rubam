@@ -169,12 +169,15 @@ jobs:
         run: |
           set -euo pipefail
           assets=$(find dist -type f \( -name '*.whl' -o -name '*.tar.gz' \))
+          # A version with a suffix (v1.2.0-rc.1) must not become the latest one.
+          flags=()
+          if [[ "$TAG" == *-* ]]; then flags=(--prerelease); fi
           echo "assets:"; echo "$assets"
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" $assets --clobber
           else
             gh release create "${TAG}" $assets \
-              --title "rubam ${TAG}" \
+              --title "rubam ${TAG}" "${flags[@]}" \
               --notes-file release-notes.md
           fi
 

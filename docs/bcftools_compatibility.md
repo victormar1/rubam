@@ -1,4 +1,4 @@
-# Native bcftools commands in 0.4.1
+# Native bcftools commands in 0.5.0-rc.1
 
 `rubam-bcftools` and `rubam.tools.bcftools` implement the subset below. An
 unknown option or subcommand is an error with exit code 2, and a run that fails

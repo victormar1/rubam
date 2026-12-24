@@ -178,7 +178,12 @@ rubam depth sample.bam chr1 1000000 1001000 -n 12 -Q 20 -q 20 > depth.tsv
 ## Use it as pysam
 
 `rubam.compat.pysam` has the names, arguments, results and messages of pysam
-0.24.1, on Windows too. The rest of `rubam` keeps its own API.
+0.24.1, on Windows too. The rest of `rubam` keeps its own API. It is in the
+release candidate of 0.5, which `pip install rubam` does not select:
+
+```sh
+pip install rubam==0.5.0rc1
+```
 
 ```python
 from rubam.compat import pysam                # instead of "import pysam"

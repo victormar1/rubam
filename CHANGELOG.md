@@ -6,17 +6,49 @@ versioning follows [SemVer](https://semver.org/) starting at v0.3.0.
 
 ## [Unreleased]
 
+## [0.5.0-rc.1] - 2026-12-24
+
+Use rubam in place of pysam, on Windows too. This is a release candidate:
+`pip install rubam` stays on 0.4.1, and `pip install rubam==0.5.0rc1` installs
+this one.
+
+```python
+from rubam.compat import pysam                # instead of "import pysam"
+
+from rubam.compat import install_as_pysam     # for the packages that import pysam
+install_as_pysam()
+```
+
 ### Added
 
 - `rubam.compat.pysam`, the interface of pysam 0.24.1 without its C libraries:
   names, arguments, results and messages. See
-  [what it covers](https://github.com/victormar1/rubam#use-it-as-pysam).
+  [what it covers](https://github.com/victormar1/rubam/blob/v0.5.0-rc.1/README.md#use-it-as-pysam).
 - `rubam.compat.install_as_pysam()` makes `import pysam` load it.
 - CRAM 2.1, 3.0 and 3.1 writing, through that interface.
+
+The API of `rubam` itself does not change.
+
+| Test suite of pysam 0.24.1 | Passed | Skipped | Errors |
+|---|---:|---:|---:|
+| Linux | 1015 | 4 | 0 |
+| Windows | 1014 | 5 | 3, from tests that delete a log they left open |
+
+It was not run on macOS, where the tests of this repository pass.
+
+### Known limits
+
+- `cimport pysam` from Cython, writing to a remote file and writing CRAM 1 are
+  not covered.
+- bcftools commands, and samtools commands other than the 13 listed in the
+  README, run the installed programs.
+- Reading short-read CRAM on one thread is up to 25 % slower than pysam.
 
 ### Fixed
 
 - A command that fails leaves the previous output under `/dev/shm` as it was.
+
+[Report a difference with pysam](https://github.com/victormar1/rubam/issues) · [API and format limits](https://github.com/victormar1/rubam/blob/v0.5.0-rc.1/docs/alpha.md) · [PyPI](https://pypi.org/project/rubam/0.5.0rc1/) · [crates.io](https://crates.io/crates/rubam/0.5.0-rc.1)
 
 ## [0.4.1] - 2026-12-23
 
