@@ -175,6 +175,26 @@ CLI:
 rubam depth sample.bam chr1 1000000 1001000 -n 12 -Q 20 -q 20 > depth.tsv
 ```
 
+## Use it as pysam
+
+`rubam.compat.pysam` has the names, arguments, results and messages of pysam
+0.24.1, on Windows too. The rest of `rubam` keeps its own API.
+
+```python
+from rubam.compat import pysam                # instead of "import pysam"
+
+from rubam.compat import install_as_pysam     # for the packages that import pysam
+install_as_pysam()
+```
+
+| | |
+|---|---|
+| Files | SAM, BAM, CRAM, VCF, BCF, tabix, FASTA, FASTQ, BGZF, read and written. Reading from HTTP, S3 and GCS |
+| samtools commands without samtools | `cat`, `depth`, `faidx`, `flagstat`, `fqidx`, `head`, `idxstats`, `index`, `merge`, `mpileup`, `quickcheck`, `sort`, `view` |
+| Other samtools and bcftools commands, and rare options | Run the program of the `PATH`, or the one named by `RUBAM_SAMTOOLS` or `RUBAM_BCFTOOLS`, whatever its version |
+| `save_stdout=` | Also gets what `sort`, `view` or `faidx` write to `-`. pysam 0.24.1 leaves the file empty |
+| Not covered | `cimport pysam` from Cython, writing to a remote file, writing CRAM 1 |
+
 ## Features
 
 ### Stable (v0.1)
@@ -226,7 +246,7 @@ with rubam.VariantFile("in.vcf.gz", threads=4) as variants:
   depth, counts and pileup.
   Supply the matching indexed FASTA for externally referenced files.
 - Native `fastq`, `fasta`, `reheader`, `split` and `quickcheck` join `faidx`.
-  CRAM writing and the full `rubam.compat.pysam` layer remain future work.
+  [`rubam.compat.pysam`](#use-it-as-pysam) writes CRAM.
 
 ### What's new in 0.2
 
@@ -286,9 +306,6 @@ pysam 0.24.0 (`tests/test_pysam_parity_findings.py`):
 - **`count_coverage` matches pysam defaults** — `quality_threshold=15`
   (base counted iff `qual >= threshold`), no depth cap, and a
   `read_callback` argument.
-
-The compatibility layer `rubam.compat.pysam` (drop-in `from rubam.compat import pysam`)
-lands in v0.5; v0.2 + v0.3 are the foundation it sits on top of.
 
 ## Validation & benchmarks
 
