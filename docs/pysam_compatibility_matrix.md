@@ -1,6 +1,8 @@
 # rubam ↔ pysam compatibility matrix
 
 **0.4.1** · See [verified behavior and limits](alpha.md).
+This page is about the classes of `rubam` itself. `rubam.compat.pysam` has the
+[whole interface of pysam](../README.md#use-it-as-pysam).
 The matrix describes the subset tested by this repository. Historical rows
 outside that subset are retained for context. Check the exact options before
 substituting rubam for another reader.

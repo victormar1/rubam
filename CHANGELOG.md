@@ -6,6 +6,14 @@ versioning follows [SemVer](https://semver.org/) starting at v0.3.0.
 
 ## [Unreleased]
 
+### Added
+
+- `rubam.compat.pysam`, the interface of pysam 0.24.1 without its C libraries:
+  names, arguments, results and messages. See
+  [what it covers](https://github.com/victormar1/rubam#use-it-as-pysam).
+- `rubam.compat.install_as_pysam()` makes `import pysam` load it.
+- CRAM 2.1, 3.0 and 3.1 writing, through that interface.
+
 ### Fixed
 
 - A command that fails leaves the previous output under `/dev/shm` as it was.
