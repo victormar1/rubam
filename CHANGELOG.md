@@ -6,6 +6,10 @@ versioning follows [SemVer](https://semver.org/) starting at v0.3.0.
 
 ## [Unreleased]
 
+### Fixed
+
+- A command that fails leaves the previous output under `/dev/shm` as it was.
+
 ## [0.4.1] - 2026-12-23
 
 Corrects results of 0.4.0 that could be wrong without an error. See

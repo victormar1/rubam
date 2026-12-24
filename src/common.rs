@@ -165,8 +165,9 @@ pub fn staged(target: &Path) -> io::Result<tempfile::NamedTempFile> {
 #[doc(hidden)]
 pub fn publish<T>(target: &Path, write: impl FnOnce(&mut File) -> io::Result<T>) -> io::Result<T> {
     use io::ErrorKind::{NotFound, PermissionDenied};
-    // `/dev/stdout` can lead to a file that the shell keeps writing to
-    let device = cfg!(unix) && target.starts_with("/dev");
+    // `/dev/stdout` can lead to a file that the shell keeps writing to, while
+    // `/dev/shm` is a folder like another
+    let device = cfg!(unix) && target.starts_with("/dev") && !target.starts_with("/dev/shm");
     let current = match std::fs::metadata(target) {
         Ok(m) if m.is_file() && !device => Some(m),
         Err(e) if e.kind() == NotFound && !target.is_symlink() => None,
