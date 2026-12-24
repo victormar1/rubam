@@ -1,6 +1,9 @@
 """VCF and BCF results checked against bcftools on hand-made records."""
 import gzip
+import os
+import pathlib
 import struct
+import tempfile
 
 import pytest
 import rubam
@@ -70,15 +73,26 @@ def test_the_output_format_follows_the_extension(tmp_path):
             assert [record.pos for record in variants] == [5]
 
 
-def test_a_failure_leaves_the_previous_output(tmp_path):
-    source = _vcf(tmp_path / "in.vcf", [_site(5, "A", "C"), "chr1\tbad\t.\tA\tC\t.\t.\t."])
-    output = tmp_path / "out.vcf"
+@pytest.fixture(params=["disk", "memory"])
+def folder(request, tmp_path):
+    if request.param == "disk":
+        yield tmp_path
+    elif os.path.isdir("/dev/shm"):
+        with tempfile.TemporaryDirectory(dir="/dev/shm") as path:
+            yield pathlib.Path(path)
+    else:
+        pytest.skip("needs /dev/shm")
+
+
+def test_a_failure_leaves_the_previous_output(folder):
+    source = _vcf(folder / "in.vcf", [_site(5, "A", "C"), "chr1\tbad\t.\tA\tC\t.\t.\t."])
+    output = folder / "out.vcf"
     output.write_text("previous")
     for action in (bcftools.view, bcftools.sort, bcftools.norm):
         with pytest.raises((ValueError, OSError)):
             action(source, output=str(output))
         assert output.read_text() == "previous"
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["in.vcf", "out.vcf"]
+    assert sorted(p.name for p in folder.iterdir()) == ["in.vcf", "out.vcf"]
 
 
 def test_the_input_cannot_be_its_own_output(tmp_path):
