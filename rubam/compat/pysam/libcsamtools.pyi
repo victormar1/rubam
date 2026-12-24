@@ -1,0 +1,3 @@
+__all__ = ["py_samtools"]
+
+def py_samtools() -> None: ...

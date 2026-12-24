@@ -2,11 +2,9 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from importlib import metadata, util
 import json
 import os
 from pathlib import Path
-import platform
 import shutil
 
 from ._rubam import AlignmentFile, VariantFile, __version__, get_depths
@@ -18,6 +16,10 @@ def _version_key(version):
 
 def doctor_cli(args):
     """Emit only reviewed fields. Exceptions and paths may contain identifiers."""
+    # Imported here, as they would make `import rubam` twice as long.
+    from importlib import metadata, util
+    import platform
+
     try:
         installed = metadata.version("rubam")
     except metadata.PackageNotFoundError:
