@@ -79,9 +79,10 @@ Argument and index setup errors are raised when calling the method.
 delivered.** Consume the iterator to completion before treating the result
 as complete. A failed iterator raises `OSError` on subsequent reads. Create a
 new query to retry. An index older than its input triggers a `RuntimeWarning`.
-Rebuild it before relying on the result. Checks on timestamps, sizes, headers
-and offsets cannot detect every missing or mismatched index entry. Keep both
-files unchanged throughout the read.
+Rebuild it before relying on the result. A chunk that ends partway through a
+record raises an error when the reader reaches that record. Checks on
+timestamps, sizes, headers and offsets cannot detect every missing or
+mismatched index entry. Keep both files unchanged throughout the read.
 
 ### Export a region safely
 

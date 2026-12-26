@@ -402,6 +402,49 @@ def test_chunk_beyond_data_is_not_a_valid_prefix(tmp_path, kind):
         list(f.fetch("c", 0, 100000))
 
 
+@pytest.mark.parametrize("kind", KINDS)
+def test_chunk_end_must_be_a_record_boundary(tmp_path, kind):
+    rows = [_row("a", n, "r%d" % n) for n in (1, 2, 3)]
+    path = _build(tmp_path, kind, rows)
+    # Keep every position in one block so its uncompressed offsets are
+    # virtual offsets. The first contig has a single data bin and chunk.
+    raw = gzip.decompress(Path(path).read_bytes())
+    Path(path).write_bytes(_bgzf(raw, size=8192))
+    tbi = kind == "vcf-tbi"
+    rubam.tools.bcftools.index(path, csi=not tbi, force=True)
+    sidecar = Path(path + (".tbi" if tbi else ".csi"))
+    index = bytearray(gzip.decompress(sidecar.read_bytes()))
+    if tbi:
+        names_len = struct.unpack_from("<I", index, 32)[0]
+        start = 36 + names_len + 12
+    else:
+        aux_len = struct.unpack_from("<I", index, 12)[0]
+        start = 20 + aux_len + 20
+    first, end = struct.unpack_from("<QQ", index, start)
+    assert 0 < first < len(raw) and end == (os.path.getsize(path) - len(EOF_BLOCK)) << 16
+
+    # End of this block and start of the next are equivalent.
+    struct.pack_into("<Q", index, start + 8, len(raw))
+    sidecar.write_bytes(_bgzf(index))
+    with rubam.VariantFile(path) as f:
+        assert [r.pos for r in f.fetch("a", 0, 10)] == [1, 2, 3]
+
+    # End one byte inside the second record. No truncated export is valid.
+    second = _bcf_records(raw)[1] if kind == "bcf-csi" else raw.index(rows[1].encode())
+    struct.pack_into("<Q", index, start + 8, second + 1)
+    sidecar.write_bytes(_bgzf(index))
+    with rubam.VariantFile(path) as f:
+        it = f.fetch("a", 0, 10)
+        assert next(it).pos == 1
+        for _ in range(2):
+            with pytest.raises(OSError, match="boundary"):
+                next(it)
+        out = tmp_path / "partial.vcf"
+        with pytest.raises(OSError, match="boundary"):
+            f.export_region("a", 0, 10, str(out))
+        assert not out.exists()
+
+
 def test_many_columns_across_bgzf_blocks(tmp_path):
     names = ["S%d" % i for i in range(2500)]
     header = HEADER.replace("A\tB\tC\n", "\t".join(names) + "\n")

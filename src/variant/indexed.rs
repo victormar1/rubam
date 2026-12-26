@@ -291,6 +291,19 @@ impl Query {
                     "incomplete variant index chunk",
                 ));
             }
+            let end = u64::from(self.chunks.end());
+            let after = self.reader.tell()?;
+            if after > end {
+                // A block's last byte can be followed by two equivalent
+                // offsets. Normalize the index offset only on overshoot.
+                self.reader.seek(end)?;
+                if self.reader.tell()? != after {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "variant index chunk does not end at a record boundary",
+                    ));
+                }
+            }
             if record.reference_sequence_name() != self.contig {
                 continue;
             }

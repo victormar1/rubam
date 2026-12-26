@@ -647,6 +647,11 @@ impl Chunks {
             end: bgzf::VirtualPosition::default(),
         }
     }
+    #[cfg(feature = "python")]
+    pub(crate) fn end(&self) -> bgzf::VirtualPosition {
+        self.end
+    }
+
     pub(crate) fn ready(&mut self, reader: &mut bgzf::io::Reader<File>) -> io::Result<bool> {
         while reader.virtual_position() >= self.end {
             let Some(chunk) = self.pending.next() else {
