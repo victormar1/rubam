@@ -486,8 +486,9 @@ impl Fasta {
                 format!("Failed to open {what} file '{name}': {e}"),
             )
         };
-        if !Path::new(&format!("{path}.fai")).exists() {
-            index_file(Path::new(path), None, None).map_err(|e| failed("reference", path, e))?;
+        if !Path::new(&index).exists() {
+            index_file(Path::new(path), Some(Path::new(&index)), None)
+                .map_err(|e| failed("reference", path, e))?;
         }
         let (file, _) =
             HtsReader::open(Path::new(path), 1).map_err(|e| failed("reference", path, e))?;
@@ -644,7 +645,13 @@ mod tests {
         }
         assert_eq!(&*refs.get(1, 1, 2)?, b"T");
         assert!(refs.get(2, 0, 1).is_err());
-        assert!(folder.path().join("a.fa.fai").exists());
+        let default_index = folder.path().join("a.fa.fai");
+        let custom = folder.path().join("custom.fai");
+        std::fs::rename(&default_index, &custom)?;
+        let explicit = format!("{name}##idx##{}", custom.display());
+        let refs = References::new(&header, None).with_file(&explicit)?;
+        assert_eq!(&*refs.get(1, 0, 2)?, b"TT");
+        assert!(!default_index.exists());
         Ok(())
     }
 }

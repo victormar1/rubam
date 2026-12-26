@@ -26,7 +26,19 @@ impl Bits<'_> {
         Ok(u32::from(bit))
     }
 
+    #[inline]
     fn bits(&mut self, n: u32) -> io::Result<u32> {
+        if n == 0 {
+            return Ok(0);
+        }
+        // Codes are at most 32 bits. One unaligned word covers the code
+        // even at bit 7. Near the end read only the bytes that are present.
+        let bytes = self.data.get(self.next / 8..).ok_or_else(end)?;
+        let shift = self.next % 8;
+        if let Some(word) = bytes.first_chunk::<8>() {
+            self.next += n as usize;
+            return Ok(((u64::from_be_bytes(*word) << shift) >> (64 - n)) as u32);
+        }
         (0..n).try_fold(0, |value, _| Ok(value << 1 | self.bit()?))
     }
 
@@ -390,6 +402,23 @@ mod tests {
         let mut streams = Streams::new(&Slots::default());
         streams.set_core(Cow::Borrowed(bits));
         (0..n).map(|_| codec.integer(&mut streams)).collect()
+    }
+
+    #[test]
+    fn core_fields_at_each_bit_offset() {
+        let data = [0xff, 0x02, 0x7d, 0xa5, 0x30, 0xbc, 0x00, 0xe7, 0x9c];
+        for next in 0..=data.len() * 8 {
+            for n in 0..=32 {
+                let reader = || Bits {
+                    data: Cow::Borrowed(&data),
+                    next,
+                };
+                let (mut fast, mut single) = (reader(), reader());
+                let expected = (0..n).try_fold(0, |v, _| single.bit().map(|b| v << 1 | b));
+                assert_eq!(fast.bits(n).ok(), expected.ok());
+                assert_eq!(fast.next, single.next);
+            }
+        }
     }
 
     #[test]

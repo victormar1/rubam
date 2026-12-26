@@ -461,7 +461,8 @@ impl CramReader {
                 let src = src.ok_or_else(|| invalid("bad slice offset in a CRAM container"))?;
                 if self.range != Range::All && !last {
                     let (tid, first, size) = decode::extent(&self.shared.context, src)?;
-                    if tid != -2 && self.range.side((tid, first, first + size - 1)) == Side::Before
+                    if tid != -2
+                        && self.range.side((tid, first, first + size.max(1) - 1)) == Side::Before
                     {
                         continue;
                     }
@@ -469,11 +470,19 @@ impl CramReader {
                 let (body, compression) = (container.body.clone(), container.compression.clone());
                 let (context, range) = (self.shared.context.clone(), self.range);
                 let (alone, place) = (self.shared.setup.threads < 2, container.start);
+                // Only the serial reader owns a fully consumed slice here.
+                // Workers may still have queued records from the current batch.
+                let storage = if alone {
+                    std::mem::take(&mut self.pending.current.slice)
+                } else {
+                    Slice::default()
+                };
                 return Ok(Some(move || {
                     let decode = || {
                         let tid = range.tid();
                         let src = &body[start..];
-                        let slice = decode::decode(&context, &compression, src, tid, place)?;
+                        let slice =
+                            decode::decode(&context, &compression, src, tid, place, storage)?;
                         Ok(if alone {
                             Decoded {
                                 slice,
@@ -517,7 +526,7 @@ impl CramReader {
         while let Some(head) = self.next_head()? {
             let (first, last) = (
                 i64::from(head.start),
-                i64::from(head.start) + i64::from(head.span),
+                i64::from(head.start) + i64::from(head.span.max(1)),
             );
             let side = match head.tid {
                 -2 => Side::Inside,
@@ -623,7 +632,14 @@ impl CramReader {
                     continue;
                 }
                 let (context, compression) = (&self.shared.context, &container.compression);
-                let slice = decode::decode(context, compression, src, None, container.start)?;
+                let slice = decode::decode(
+                    context,
+                    compression,
+                    src,
+                    None,
+                    container.start,
+                    Slice::default(),
+                )?;
                 let mut current: Option<(i32, i64, i64)> = None;
                 let mut last = 0;
                 for (tid, start, end) in (0..slice.len()).map(|i| slice.span(i)) {

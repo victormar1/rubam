@@ -549,6 +549,7 @@ pub fn decode(
     mut src: &[u8],
     only: Option<i32>,
     place: i64,
+    mut out: Slice,
 ) -> io::Result<Slice> {
     let major = context.major;
     let block = Block::read(&mut src, major, context.check)?;
@@ -620,16 +621,14 @@ pub fn decode(
     if context.detail == Detail::Places && compression.separate {
         wanted &= !(TAGS | set(&[Series::RN, Series::BA, Series::QS]));
     }
+    out.clear(head.counter);
     let mut decoder = Decoder {
         context,
         compression,
         wanted,
         place,
         streams,
-        out: Slice {
-            counter: head.counter,
-            ..Slice::default()
-        },
+        out,
         bases: Vec::new(),
         md: Vec::new(),
         array: Vec::new(),
@@ -1294,6 +1293,14 @@ impl<'a> Decoder<'a> {
     /// Adds MD and NM: at the end, or at their place if they have one.
     fn differences(&mut self, line: &Line, [md, nm]: [Option<Option<usize>>; 2]) {
         let tags = &mut self.out.tags;
+        // Most files omit both fields, so no insertion or temporary tag is needed.
+        let n = line.mismatches;
+        if md == Some(None) && nm == Some(None) && n <= 0xff {
+            tags.extend_from_slice(b"MDZ");
+            tags.extend_from_slice(&self.md);
+            tags.extend_from_slice(&[0, b'N', b'M', b'C', n as u8]);
+            return;
+        }
         let mut insert = |at: Option<Option<usize>>, tag: &[u8]| match at {
             Some(None) => tags.extend_from_slice(tag),
             Some(Some(at)) => drop(tags.splice(at..at, tag.iter().copied())),
@@ -1303,7 +1310,6 @@ impl<'a> Decoder<'a> {
         self.array.extend_from_slice(b"MDZ");
         self.array.extend_from_slice(&self.md);
         self.array.push(0);
-        let n = line.mismatches;
         let bytes = n.to_le_bytes();
         let count = match n {
             0..=0xff => &[b'N', b'M', b'C', bytes[0]][..],
@@ -1335,6 +1341,25 @@ fn put(out: &mut [u8], at: usize, values: &[u8]) -> io::Result<()> {
 }
 
 impl Slice {
+    /// Keep the storage of a consumed slice for the next one. Drop unusually
+    /// large allocations so a single outlier cannot pin them for a whole file.
+    fn clear(&mut self, counter: i64) {
+        fn reuse<T>(buffer: &mut Vec<T>) {
+            if buffer.capacity() * std::mem::size_of::<T>() > 8 * 1024 * 1024 {
+                *buffer = Vec::new();
+            } else {
+                buffer.clear();
+            }
+        }
+        self.counter = counter;
+        reuse(&mut self.lines);
+        reuse(&mut self.names);
+        reuse(&mut self.cigars);
+        reuse(&mut self.bases);
+        reuse(&mut self.qualities);
+        reuse(&mut self.tags);
+    }
+
     pub fn len(&self) -> usize {
         self.lines.len()
     }

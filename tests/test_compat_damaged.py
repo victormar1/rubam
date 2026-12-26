@@ -201,6 +201,30 @@ def test_cram_reads_that_go_past_the_reference(tmp_path, cigar, start, tags):
     assert records(path) == reads
 
 
+@pytest.mark.parametrize("threads", [1, 3])
+def test_cram_partial_head_keeps_the_rest_of_the_slice(tmp_path, threads):
+    path = str(tmp_path / "partial.cram")
+    reads = ["r%d\t0\tchr1\t%d\t60\t4M\t*\t0\t0\tACGT\tIIII" % (i, i + 1) for i in range(10)]
+    write(path, "wc", reads, [b"seqs_per_slice=5"])
+    with pysam.AlignmentFile(path, threads=threads) as file:
+        assert not file.find_introns(file.head(2, multiple_iterators=False))
+        assert [read.to_string() for read in file] == reads[2:]
+
+
+@pytest.mark.parametrize("threads", [1, 3])
+def test_cram_fetch_at_a_zero_span_slice(tmp_path, threads):
+    path = str(tmp_path / "placed.cram")
+    reads = [
+        "clip\t0\tchr1\t31\t60\t4S\t*\t0\t0\tACGT\tIIII",
+        "next\t0\tchr1\t50\t60\t4M\t*\t0\t0\tACGT\tIIII",
+    ]
+    write(path, "wc", reads, [b"seqs_per_slice=1"])
+    pysam.index(path)
+    with pysam.AlignmentFile(path, threads=threads) as file:
+        assert [r.query_name for r in file.fetch("chr1", 30, 31)] == ["clip"]
+        assert not list(file.fetch("chr1", 31, 32))
+
+
 @pytest.mark.parametrize("field", range(1, 11))
 def test_a_null_byte_ends_a_sam_field(tmp_path, field):
     fields = ["q", "0", "chr1", "10", "60", "4M", "*", "0", "0", "ACGT", "IIII"]

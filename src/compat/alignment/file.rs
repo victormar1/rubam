@@ -788,7 +788,14 @@ impl IteratorRow {
                 .detach(|| {
                     self.handle.get().alignments(|reader| {
                         let mut rows = lock(&self.rows);
-                        reader.set_detail(if brief { Detail::Places } else { Detail::All });
+                        // A head iterator can stop halfway through a CRAM slice. Its
+                        // remaining records are still readable through the original file.
+                        let positions_only = brief && !matches!(rows.mode, Mode::Head(_));
+                        reader.set_detail(if positions_only {
+                            Detail::Places
+                        } else {
+                            Detail::All
+                        });
                         let more = (0..SLICE).try_fold(true, |_, _| {
                             let offset = reader.tell();
                             let more = rows.read(reader, true, &mut record)?;

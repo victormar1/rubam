@@ -42,8 +42,14 @@ impl Crai {
                 .ok()
                 .filter(|&tid| tid >= -1 && i64::from(tid) < references as i64)
                 .ok_or_else(|| invalid("malformed CRAM index"))?;
+            // A placed record can consume no reference bases. Its position
+            // still belongs to the range searched by the record filter.
+            let end = start
+                .checked_add(span.max(1) - 1)
+                .filter(|_| span >= 0)
+                .ok_or_else(|| invalid("malformed CRAM index"))?;
             this.slices.entry(tid).or_default().push(Entry {
-                end: start + span - 1,
+                end,
                 offset: u64::try_from(offset).map_err(|_| invalid("malformed CRAM index"))?,
             });
         }
