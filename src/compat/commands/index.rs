@@ -139,6 +139,7 @@ pub(super) fn index(console: &mut Console, args: &[Vec<u8>]) -> Outcome {
         return Ok(1);
     }
     let min_shift = u32::try_from(min_shift).ok().filter(|n| csi && *n > 0);
+    let mut files = Vec::new();
     for name in names {
         let shown = text(name);
         let unusable = format!("\"{shown}\" is in a format that cannot be usefully indexed");
@@ -181,7 +182,10 @@ pub(super) fn index(console: &mut Console, args: &[Vec<u8>]) -> Outcome {
         };
         let target = |extension: &str| {
             let beside = || path(&[name, &b"."[..], extension.as_bytes()].concat());
-            output.map_or_else(beside, path)
+            let target = output.map_or_else(beside, path);
+            files.push(path(name));
+            files.push(target.clone());
+            target
         };
         if index.save(target).is_err() {
             let mut message = "failed to create or write index".to_owned();
@@ -192,5 +196,6 @@ pub(super) fn index(console: &mut Console, args: &[Vec<u8>]) -> Outcome {
             return Ok(1);
         }
     }
+    console.empty_redirect(files.iter().map(PathBuf::as_path));
     Ok(0)
 }

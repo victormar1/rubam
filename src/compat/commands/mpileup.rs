@@ -832,10 +832,7 @@ pub(super) fn mpileup(console: &mut Console, args: &[Vec<u8>]) -> Outcome {
             "C" => settings.cap = number(value),
             "d" => settings.max_depth = number(value),
             "E" => settings.redo = true,
-            "f" => match open_sequences(value) {
-                Ok(file) => fasta = Some((file, value)),
-                Err(_) => return Ok(1),
-            },
+            "f" => fasta = Some(value.clone()),
             "G" => {
                 let groups = settings.groups.get_or_insert_with(HashSet::new);
                 match std::fs::read(path(value)) {
@@ -885,12 +882,7 @@ pub(super) fn mpileup(console: &mut Console, args: &[Vec<u8>]) -> Outcome {
             key => global.apply(console, "mpileup", key, value)?,
         }
     }
-    if let (None, Some(name)) = (&fasta, &global.reference) {
-        match open_sequences(name) {
-            Ok(file) => fasta = Some((file, name)),
-            Err(_) => return Ok(1),
-        }
-    }
+    let fasta = fasta.or_else(|| global.reference.clone());
     if settings.redo && !settings.realign {
         console.message("Error: The -B option cannot be combined with -E");
         return Ok(1);
@@ -925,9 +917,8 @@ pub(super) fn mpileup(console: &mut Console, args: &[Vec<u8>]) -> Outcome {
     };
     let mut reading = global.reading.clone();
     reading.decode_md = false;
-    if let Some((file, name)) = fasta {
+    if let Some(name) = &fasta {
         reading.reference = Some(text(name).into_owned());
-        references.file = Some(file);
     }
     let global = Global { reading, ..global };
     let max_depth = match settings.max_depth {
@@ -989,6 +980,14 @@ pub(super) fn mpileup(console: &mut Console, args: &[Vec<u8>]) -> Outcome {
             aligner: Aligner::default(),
         });
         header.get_or_insert(own);
+    }
+    // Loading a reference can build its index. Defer that side effect
+    // until the input formats and regions have been accepted.
+    if let Some(name) = &fasta {
+        match open_sequences(name) {
+            Ok(file) => references.file = Some(file),
+            Err(_) => return Ok(1),
+        }
     }
     let header = header.unwrap_or_default();
     let (names, count) = (samples.names.len(), files.len());

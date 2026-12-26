@@ -1,7 +1,7 @@
-# rubam 0.6.0-alpha.2
+# rubam 0.6.0-alpha.3
 
-The Python distribution uses `0.6.0a2`. The native extension and Rust
-crate use `0.6.0-alpha.2`. Run `rubam doctor` to check that the versions match.
+The Python distribution uses `0.6.0a3`. The native extension and Rust
+crate use `0.6.0-alpha.3`. Run `rubam doctor` to check that the versions match.
 
 ## pysam compatibility checks
 
@@ -341,10 +341,15 @@ Throughput depends on contig balance, storage and record complexity.
 
 ## Native tools and limits
 
+- In 0.6.0-alpha.3 the wheel runs [selected bcftools commands](bcftools_compatibility.md#pysam-command-dispatch)
+  through `rubam.compat.pysam`. Use `native_only=True` for one call or
+  `RUBAM_NATIVE_ONLY=1` for the process. `rubam doctor` lists support for
+  `index`, `query` and `view` alongside the samtools commands.
+
 - Install the standalone Windows, Linux or macOS executables from the source
   checkout using `cargo install --path . --locked --no-default-features --bins`.
-  The Python wheel includes the Python CLI. The generic `samtools` and
-  `bcftools` command shims still require a matching external executable.
+  The Python wheel includes the Python CLI. The legacy `rubam.samtools` and
+  `rubam.bcftools` subprocess wrappers still require a matching external executable.
 - `rubam-samtools depth -a -b targets.bed -q 13 -Q 0 -o out.tsv in.bam`
   accepts a BED union or `-r chr1:1-100`, one indexed BAM or CRAM, `-@` BAM workers
   and `-d` cap. Defaults are 4 workers and cap 8000. Without `-a` only

@@ -5,7 +5,6 @@ from collections import Counter, defaultdict
 import json
 import os
 from pathlib import Path
-import shutil
 
 from ._rubam import AlignmentFile, VariantFile, __version__, get_depths
 
@@ -19,20 +18,38 @@ def doctor_cli(args):
     # Imported here, as they would make `import rubam` twice as long.
     from importlib import metadata, util
     import platform
+    import sysconfig
+    from .compat.pysam import _commands
 
     try:
         installed = metadata.version("rubam")
     except metadata.PackageNotFoundError:
         installed = None
+    try:
+        native_only = _commands.native_only()
+    except ValueError:
+        native_only = None
+    # platform.machine() can start cmd.exe to query the Windows version.
+    # Use the interpreter's build target on Windows, even in a fresh process.
+    if os.name == "nt":
+        architecture = sysconfig.get_platform().partition("-")[2].upper() or "x86"
+    else:
+        architecture = os.uname().machine
     report = {
         "extension": __version__, "distribution": installed,
         "version_match": installed == _version_key(__version__),
-        "architecture": platform.machine(), "python": platform.python_version(),
+        "architecture": architecture, "python": platform.python_version(),
         "native_tabix": True, "numpy": util.find_spec("numpy") is not None,
-        "executables": {k: bool(shutil.which(k)) for k in
-                        ("rubam-samtools", "rubam-bcftools", "samtools", "bcftools")},
+        "native_only": native_only,
+        "native_commands": _commands.NATIVE_COMMANDS,
+        "executables": {
+            name: bool(_commands._find(_commands.program_name(name)))
+            for name in ("rubam-samtools", "rubam-bcftools", "samtools", "bcftools")
+        },
         "files": [],
     }
+    if native_only is None:
+        report["configuration_error"] = "RUBAM_NATIVE_ONLY must be 0 or 1"
     reference = None
     if args.reference:
         try:
@@ -43,7 +60,7 @@ def doctor_cli(args):
             report["reference"] = bool(reference)
         except (OSError, ValueError, IndexError):
             report["reference"] = False
-    ok = report["version_match"] and report.get("reference", True)
+    ok = native_only is not None and report["version_match"] and report.get("reference", True)
     for name in args.paths:
         item = {"readable": False}
         report["files"].append(item)

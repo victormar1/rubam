@@ -1,6 +1,6 @@
 # rubam ↔ pysam compatibility matrix
 
-**0.6.0-alpha.2** · See [verified behavior and limits](alpha.md).
+**0.6.0-alpha.3** · See [verified behavior and limits](alpha.md).
 This page is about the classes of `rubam` itself. `rubam.compat.pysam` has the
 [Python interface of pysam](../README.md#use-it-as-pysam).
 The matrix describes the subset tested by this repository. Historical rows
@@ -125,20 +125,18 @@ Status legend:
 | BND (symbolic alleles `<DEL>`/`<DUP>`/`[contig:pos[` etc.) | **none** | n/a | parsed as opaque strings; no semantic support |
 | Polyploid genotypes | partial | yes | tested on phased triploid GT, no general validation of ploidy-dependent fields |
 
-## `pysam.bcftools` and `pysam.samtools` subprocess shims
+## Command compatibility
 
-| pysam member | rubam status | tested | notes |
-|---|---|---|---|
-| `pysam.bcftools(*argv)` | **full** (via subprocess shim) | yes | `rubam.bcftools(*argv)` resolves to system `bcftools` first, then bundled `rubam-bcftools` for the documented subset; raises `NotImplementedError` with install pointer otherwise. **Variant-caller path** (`bcftools mpileup` / `bcftools call`) is supported on hosts with system `bcftools` — same delegation pattern pysam itself uses. |
-| `pysam.bcftools.<subcmd>(...)` | **full** | yes | Attribute-style shortcut (e.g. `rubam.bcftools.mpileup("-f", ref, bam)`). |
-| `pysam.samtools(*argv)` | **full** (via subprocess shim) | yes | `rubam.samtools(*argv)` analogue. Resolves to system `samtools` first, then `rubam-samtools` for the documented subset. |
-| `pysam.samtools.<subcmd>(...)` | **full** | yes | Attribute-style shortcut (e.g. `rubam.samtools.flagstat(bam)` returns `b'... in total ...'`). |
+| Interface | In-process support | External programs |
+| --- | --- | --- |
+| `rubam.compat.pysam.bcftools` | [Local index, query and simple view](bcftools_compatibility.md#pysam-command-dispatch) | Other options, sample selection and versioned headers use bcftools |
+| `rubam.compat.pysam.samtools` | [Selected commands and options](samtools_compatibility.md) | Other calls use samtools |
+| `rubam.bcftools` and `rubam.samtools` | Legacy subprocess wrappers | Require a system or companion executable |
 
-These match how pysam itself handles those surfaces — pysam's
-`pysam.bcftools` and `pysam.samtools` are also subprocess wrappers, not
-re-implementations of the htslib CLI logic. By delegating to the same
-back-end, rubam achieves **byte-for-byte stdout parity** with pysam on
-hosts where the system binaries are installed.
+Use `native_only=True` on compatibility commands or `RUBAM_NATIVE_ONLY=1`
+for the process to disallow external execution. The global setting also
+disables the legacy wrappers. `rubam doctor` reports capabilities and
+the availability of external programs.
 
 ## `pysam.TabixFile`
 

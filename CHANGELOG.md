@@ -6,6 +6,18 @@ versioning follows [SemVer](https://semver.org/) starting at v0.3.0.
 
 ## [Unreleased]
 
+### 0.6.0-alpha.3
+
+- Run local `index`, `query` and simple `view` calls through the Rust
+  extension in `rubam.compat.pysam.bcftools`. Keep external execution for
+  commands with unsupported options, including `view -s` and version stamps.
+- Add `native_only=True` to compatibility commands and `RUBAM_NATIVE_ONLY=1`
+  for process-wide use. `rubam doctor` reports capabilities, executable
+  availability and the active policy.
+- Stage native bcftools file outputs, report redirection failures and delay
+  output creation until the command accepts its options. Preserve existing
+  files on an unsupported request. Handle slash separators in query formats.
+
 ### 0.6.0-alpha.2
 
 - Sort VCF and BCF in stable batches with a 64 MiB default batch budget.

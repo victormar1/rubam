@@ -407,14 +407,7 @@ pub(super) fn depth(console: &mut Console, args: &[Vec<u8>]) -> Outcome {
             "Q" => filters.mapq = number(value),
             "J" => with_deletions = true,
             "o" if output.is_some() => {}
-            "o" => match File::create(path(value)) {
-                Ok(file) => output = Some((file, value)),
-                Err(error) => {
-                    let message = format!("Cannot open \"{}\" for writing.", text(value));
-                    console.os_error("depth", &message, &error);
-                    return Ok(1);
-                }
-            },
+            "o" => output = Some(value),
             "r" => region = Some(value),
             "s" => without_overlaps = true,
             "X" => with_index = true,
@@ -505,9 +498,18 @@ pub(super) fn depth(console: &mut Console, args: &[Vec<u8>]) -> Outcome {
     }
     let mut output_name = "stdout".into();
     let out: Box<dyn Write + Send> = match output {
-        Some((file, name)) => {
+        Some(name) => {
+            let target = path(name);
+            console.check_output("depth", &target, files)?;
             output_name = text(name);
-            Box::new(file)
+            match File::create(target) {
+                Ok(file) => Box::new(file),
+                Err(error) => {
+                    let message = format!("Cannot open \"{output_name}\" for writing.");
+                    console.os_error("depth", &message, &error);
+                    return Ok(1);
+                }
+            }
         }
         None => create(&console.stdout).map_err(|_| Stop::Status(1))?,
     };

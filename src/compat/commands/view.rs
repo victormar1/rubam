@@ -676,19 +676,6 @@ pub(super) fn view(console: &mut Console, args: &[Vec<u8>]) -> Outcome {
         }
     }
 
-    if let (None, Some(reference)) = (&fai, &global.reference) {
-        let index = [&reference[..], b".fai"].concat();
-        let name = path(reference);
-        if path(&index).exists() || fai::index_file(&name, None, None).is_ok() {
-            fai = Some(index);
-        } else {
-            log::error!(
-                "fai_path",
-                "Failed to build index file for reference file '{}'",
-                text(reference)
-            );
-        }
-    }
     if let Some(fai) = &fai {
         let reference = text(fai.strip_suffix(b".fai").unwrap_or(fai));
         for options in [&mut global.reading, &mut global.writing] {
@@ -746,28 +733,52 @@ pub(super) fn view(console: &mut Console, args: &[Vec<u8>]) -> Outcome {
             return Ok(1);
         }
     };
+    // The whole-file marker is the only unsupported region. It does not
+    // require a reference dictionary to recognize.
+    if multi_region
+        && !only_header
+        && regions
+            .iter()
+            .skip(usize::from(with_index))
+            .any(|r| r == b".")
+    {
+        return Err(Stop::Unsupported);
+    }
+
+    let changed = filter.groups.is_some() || filter.fraction > 0.0 || !(count || no_program);
+    let mut parsed_lines = if changed || filter.library.is_some() {
+        Some(Lines::parse(&input.header).map_err(|_| Stop::Unsupported)?)
+    } else {
+        None
+    };
+    // Only build the reference index after native command acceptance.
+    if let (None, Some(reference)) = (&fai, &global.reference) {
+        let index = [&reference[..], b".fai"].concat();
+        let name = path(reference);
+        if path(&index).exists() || fai::index_file(&name, None, None).is_ok() {
+            fai = Some(index);
+        } else {
+            log::error!(
+                "fai_path",
+                "Failed to build index file for reference file '{}'",
+                text(reference)
+            );
+        }
+    }
     if let (Some(fai), Kind::Sam, true) = (&fai, input.format.kind, input.header.names.is_empty()) {
         if header_from_fai(&mut input, fai).is_err() {
             console.message(&unreadable);
             return Ok(1);
         }
-    }
-
-    if multi_region && !only_header {
-        let places = regions.iter().skip(usize::from(with_index));
-        let mut places = places.filter_map(|region| region::parse(region, &input.header));
-        // The whole file is not a set of intervals.
-        if places.any(|(tid, ..)| tid < 0 && tid != NOCOOR) {
-            return Err(Stop::Unsupported);
+        if parsed_lines.is_some() {
+            parsed_lines = Some(Lines::parse(&input.header).map_err(|_| {
+                console.message(&unreadable);
+                Stop::Status(1)
+            })?);
         }
     }
 
-    // The header is rewritten only if a line of it changes.
-    let changed = filter.groups.is_some() || filter.fraction > 0.0 || !(count || no_program);
-    if changed || filter.library.is_some() {
-        let Ok(mut lines) = Lines::parse(&input.header) else {
-            return Err(Stop::Unsupported);
-        };
+    if let Some(mut lines) = parsed_lines {
         if let Some(groups) = &filter.groups {
             lines.lines.retain(|line| {
                 line.kind != *b"RG" || line.get(b"ID").is_none_or(|id| groups.set.contains(id))

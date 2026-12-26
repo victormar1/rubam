@@ -1,6 +1,7 @@
 //! Stage regular files beside their destination. Streams must retain their
 //! original descriptor and offset, even when redirected to a regular file.
-use super::{Check, OutputFormat};
+use super::io::OutputFormat;
+
 use crate::common;
 use noodles::bgzf;
 use std::{
@@ -9,7 +10,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) enum Destination {
+pub(crate) type Check<'a> = dyn FnMut() -> io::Result<()> + 'a;
+
+pub(crate) enum Destination {
+    #[cfg(feature = "python")]
+    Stdout,
     Regular(PathBuf, Option<fs::Metadata>),
     Stream(PathBuf),
     #[cfg(unix)]
@@ -23,7 +28,7 @@ fn parent(path: &Path) -> &Path {
 }
 
 impl Destination {
-    pub(super) fn prepare(input: &str, output: &Path) -> io::Result<Self> {
+    pub(crate) fn prepare(input: &str, output: &Path) -> io::Result<Self> {
         common::check_alias(input, output)?;
         let mut path = output.to_owned();
         // Follow final symlinks even when their target has yet to be created.
@@ -78,9 +83,9 @@ impl Destination {
                     return Ok(Self::Stream(path));
                 }
             }
-            return Err(io::Error::other("unsupported sort destination"));
+            return Err(io::Error::other("unsupported variant destination"));
         }
-        Err(io::Error::other("too many links in sort destination"))
+        Err(io::Error::other("too many links in variant destination"))
     }
 
     pub(super) fn spill_parent<'a>(&'a self, input: &'a str) -> &'a Path {
@@ -90,7 +95,7 @@ impl Destination {
         }
     }
 
-    pub(super) fn publish(
+    pub(crate) fn publish(
         self,
         input: &str,
         format: OutputFormat,
@@ -98,7 +103,7 @@ impl Destination {
         write: impl FnOnce(&mut dyn Write, &mut Check<'_>) -> io::Result<()>,
     ) -> io::Result<()> {
         check()?;
-        let emit = |out: &mut File, check: &mut Check<'_>| {
+        let emit = |out: &mut dyn Write, check: &mut Check<'_>| {
             let mut buf = BufWriter::new(out);
             if format == OutputFormat::Vcf {
                 write(&mut buf, check)?;
@@ -110,6 +115,8 @@ impl Destination {
             buf.flush()
         };
         let (target, prior) = match self {
+            #[cfg(feature = "python")]
+            Self::Stdout => return emit(&mut io::stdout().lock(), check),
             #[cfg(unix)]
             Self::Descriptor(mut file) => return emit(&mut file, check),
             Self::Stream(path) => return emit(&mut File::options().write(true).open(path)?, check),
@@ -128,7 +135,7 @@ impl Destination {
         if prior.is_some() {
             common::check_alias(input, &target)?;
             if !fs::symlink_metadata(&target)?.is_file() {
-                return Err(io::Error::other("sort destination changed"));
+                return Err(io::Error::other("variant destination changed"));
             }
             tmp.persist(target).map_err(|e| e.error)?;
         } else {

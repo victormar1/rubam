@@ -28,7 +28,7 @@ fn invalid(message: String) -> io::Error {
 
 /// Piece of the format string.
 #[derive(Debug)]
-enum Token {
+pub(crate) enum Token {
     Literal(String),
     Chrom,
     Pos,
@@ -54,7 +54,10 @@ enum Token {
 
 /// Parse a format string. `%INFO/KEY` and FORMAT keys can be undeclared, and are
 /// then written as `.` where absent.
-fn parse_format(format: &str, header: &vcf::Header) -> io::Result<Vec<Token>> {
+pub(crate) fn parse_format(
+    format: &str,
+    declared: impl Fn(&str, bool) -> bool,
+) -> io::Result<Vec<Token>> {
     let mut chars = format.chars().peekable();
     let mut tokens: Vec<Token> = Vec::new();
     let mut samples: Option<Vec<Token>> = None;
@@ -82,20 +85,23 @@ fn parse_format(format: &str, header: &vcf::Header) -> io::Result<Vec<Token>> {
             },
             Some('%') => {
                 let mut name = String::new();
-                while let Some(c) =
-                    chars.next_if(|c| c.is_alphanumeric() || matches!(c, '_' | '/' | '.'))
-                {
+                // Only the INFO and FORMAT namespaces consume a slash.
+                // In %REF/%ALT and %INFO/DP/100 it separates literal text.
+                while let Some(c) = chars.next_if(|c| {
+                    c.is_ascii_alphanumeric()
+                        || matches!(c, '_' | '.')
+                        || (*c == '/' && matches!(name.as_str(), "INFO" | "FORMAT"))
+                }) {
                     name.push(c);
                 }
                 // A key can hold dots, but "%CHROM.%POS" is valid as well
                 let key = name.rsplit('/').next().unwrap_or(&name);
-                let declared =
-                    header.infos().contains_key(key) || header.formats().contains_key(key);
-                if let (false, Some((tag, rest))) = (declared, name.split_once('.')) {
+                let known = declared(key, false) || declared(key, true);
+                if let (false, Some((tag, rest))) = (known, name.split_once('.')) {
                     literal = format!(".{rest}");
                     name = tag.to_owned();
                 }
-                let mut token = parse_tag(&name, samples.is_some(), header)?;
+                let mut token = parse_tag(&name, samples.is_some(), &declared)?;
                 if literal.is_empty() && chars.next_if_eq(&'{').is_some() {
                     let mut index = String::new();
                     while let Some(c) = chars.next_if(char::is_ascii_digit) {
@@ -118,7 +124,11 @@ fn parse_format(format: &str, header: &vcf::Header) -> io::Result<Vec<Token>> {
     Ok(tokens)
 }
 
-fn parse_tag(name: &str, in_samples: bool, header: &vcf::Header) -> io::Result<Token> {
+fn parse_tag(
+    name: &str,
+    in_samples: bool,
+    declared: &impl Fn(&str, bool) -> bool,
+) -> io::Result<Token> {
     let unknown = || Err(invalid(format!("unknown placeholder %{name}")));
     if let Some(key) = name.strip_prefix("INFO/") {
         return Ok(Token::Info(key.into()));
@@ -127,7 +137,7 @@ fn parse_tag(name: &str, in_samples: bool, header: &vcf::Header) -> io::Result<T
     Ok(match name {
         "SAMPLE" if in_samples => Token::Sample,
         "TGT" if in_samples => Token::Alleles,
-        _ if in_samples && header.formats().contains_key(format) => Token::Format(format.into()),
+        _ if in_samples && declared(format, true) => Token::Format(format.into()),
         "CHROM" => Token::Chrom,
         "POS" => Token::Pos,
         "END" => Token::End,
@@ -137,7 +147,7 @@ fn parse_tag(name: &str, in_samples: bool, header: &vcf::Header) -> io::Result<T
         "QUAL" => Token::Qual,
         "FILTER" => Token::Filter,
         "" => return unknown(),
-        _ if header.infos().contains_key(name) => Token::Info(name.into()),
+        _ if declared(name, false) => Token::Info(name.into()),
         _ if in_samples => Token::Format(format.into()),
         _ => return unknown(),
     })
@@ -321,7 +331,13 @@ fn expand(
 pub fn query_native(input: &str, format: &str, output: &Path) -> io::Result<usize> {
     crate::common::check_alias(input, output)?;
     let mut source = Input::open(input)?;
-    let tokens = parse_format(format, &source.header)?;
+    let tokens = parse_format(format, |key, sample| {
+        if sample {
+            source.header.formats().contains_key(key)
+        } else {
+            source.header.infos().contains_key(key)
+        }
+    })?;
     let header = source.header.clone();
     crate::common::publish(output, |file| {
         let mut out = BufWriter::new(file);

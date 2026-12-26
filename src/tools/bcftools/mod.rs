@@ -9,6 +9,7 @@ pub mod concat;
 pub mod index;
 pub(crate) mod io;
 pub mod norm;
+pub(crate) mod output;
 pub mod query;
 pub mod repair;
 pub mod sort;

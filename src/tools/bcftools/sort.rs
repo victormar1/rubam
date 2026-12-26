@@ -1,9 +1,9 @@
 //! Stable external sorting for VCF and BCF.
-mod output;
 mod runs;
 
 pub use super::io::OutputFormat;
 use super::io::{Encoder, Input};
+use super::output::{Check, Destination};
 use noodles::vcf::variant::RecordBuf;
 use runs::Runs;
 use std::{
@@ -21,7 +21,6 @@ use pyo3::{
 
 pub const DEFAULT_MEMORY_LIMIT: usize = 64 << 20;
 type Key = (u64, u64);
-type Check<'a> = dyn FnMut() -> io::Result<()> + 'a;
 
 struct Row {
     key: Key,
@@ -123,7 +122,7 @@ pub fn sort_with_check(
         ));
     }
     check()?;
-    let target = output::Destination::prepare(input, output)?;
+    let target = Destination::prepare(input, output)?;
     let dir = temp_dir.unwrap_or_else(|| target.spill_parent(input));
     if !fs::metadata(dir)?.is_dir() {
         return Err(io::Error::new(

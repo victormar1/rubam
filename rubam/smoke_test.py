@@ -17,6 +17,7 @@ exception propagates).
 from __future__ import annotations
 
 import sys
+import tempfile
 from pathlib import Path
 
 import rubam
@@ -34,6 +35,27 @@ def _resolve_smoke_bam() -> Path:
         "smoke.bam fixture not found next to the installed rubam package. "
         "Check the [tool.maturin] include directive in pyproject.toml."
     )
+
+
+def _native_variants() -> None:
+    """Exercise all three commands using just the installed wheel."""
+    from rubam.compat import pysam
+
+    with tempfile.TemporaryDirectory(prefix="rubam smoke ") as tmp:
+        src = Path(tmp) / "in.vcf"
+        src.write_bytes(
+            b"##fileformat=VCFv4.3\n##contig=<ID=c,length=10>\n"
+            b"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+            b"c\t3\tv1\tA\tC\t.\tPASS\t.\n"
+        )
+        dest = str(src) + ".gz"
+        pysam.bcftools.view("--no-version", "-Oz", "-o", dest, str(src),
+                             catch_stdout=False, native_only=True)
+        pysam.bcftools.index("-t", dest, native_only=True)
+        with pysam.VariantFile(dest) as handle:
+            assert [r.pos for r in handle.fetch("c", 2, 3)] == [3]
+        rows = pysam.bcftools.query("-f", r"%CHROM:%POS\t%ID\n", dest, native_only=True)
+        assert rows == "c:3\tv1\n"
 
 
 def main() -> int:
@@ -54,6 +76,7 @@ def main() -> int:
     )
 
     print(f"sampled {len(positions)} positions, max depth = {max(depths)}")
+    _native_variants()
     print("smoke test OK")
     return 0
 

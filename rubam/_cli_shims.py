@@ -1,37 +1,9 @@
-"""pysam-compatible subprocess shims for `bcftools` and `samtools`.
+"""Legacy subprocess wrappers for `rubam.bcftools` and `rubam.samtools`.
 
-`pysam.bcftools` and `pysam.samtools` are themselves subprocess wrappers
-around the system `bcftools` / `samtools` binaries — the variant-caller
-(`bcftools mpileup` / `bcftools call`), region-extraction (`samtools view`
-with complex flag combinations) and many other utilities are NOT
-re-implemented in pure Python by pysam; pysam shells out and returns the
-stdout. We mirror that contract here.
-
-Resolution order for each call:
-
-1. **System binary** (`shutil.which("bcftools")` or `which("samtools")`)
-   — first preference when available, matches pysam byte-for-byte on
-   stdout/stderr.
-2. **Bundled rubam companion binary** (`rubam-bcftools` or
-   `rubam-samtools`) — fallback on Windows-only hosts that do not ship a
-   system `bcftools` / `samtools`. Covers the documented subset of
-   subcommands; raises a clear error on the rest.
-3. **`NotImplementedError`** with a pointer to install instructions if
-   neither is found.
-
-Usage matches `pysam.bcftools.<subcmd>(...)`:
-
-    >>> rubam.bcftools("mpileup", "-f", ref, bam)            # noqa: F821
-    b'...'  # raw stdout bytes
-    >>> rubam.bcftools("call", "-c", "-v", vcf_in)            # noqa: F821
-    b'...'
-    >>> rubam.samtools("view", "-c", "-F", "256", bam)        # noqa: F821
-    b'347291\\n'
-
-The function returns the subprocess' raw stdout bytes (not text), to
-match pysam's `pysam.bcftools(*argv)` convention. Set the keyword
-`catch_stdout=False` to stream directly to the parent's stdout (useful
-for very large outputs).
+These wrappers look for a system executable, then a rubam companion
+executable for supported commands. They return stdout as bytes unless
+`catch_stdout=False`. For in-process execution and per-call control use
+`rubam.compat.pysam`. `RUBAM_NATIVE_ONLY=1` disables both wrappers.
 """
 from __future__ import annotations
 
@@ -41,6 +13,8 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Optional
+
+from ._command_policy import require_external_allowed
 
 
 # Subcommands the rubam-bcftools companion can handle.
@@ -107,7 +81,7 @@ def _resolve_backend(system_name: str, companion_name: str,
 
 
 def bcftools(*argv: str, catch_stdout: bool = True, check: bool = True) -> bytes:
-    """`pysam.bcftools(*argv)` drop-in.
+    """Run an external bcftools command.
 
     First argument is the subcommand (`mpileup`, `call`, `view`, `query`,
     `sort`, `index`, `head`, `norm`, `stats`, ...). Remaining arguments
@@ -122,13 +96,14 @@ def bcftools(*argv: str, catch_stdout: bool = True, check: bool = True) -> bytes
     if not argv:
         raise ValueError("rubam.bcftools requires a subcommand as the first argument")
     subcmd = argv[0]
+    require_external_allowed("bcftools " + subcmd)
     binary, _kind = _resolve_backend("bcftools", "rubam-bcftools", _RUBAM_BCFTOOLS_OK, subcmd)
     cmd = [binary, *argv]
     return _run(cmd, catch_stdout=catch_stdout, check=check)
 
 
 def samtools(*argv: str, catch_stdout: bool = True, check: bool = True) -> bytes:
-    """`pysam.samtools(*argv)` drop-in.
+    """Run an external samtools command.
 
     First argument is the subcommand (`view`, `index`, `flagstat`,
     `idxstats`, `sort`, `merge`, `faidx`, `calmd`, `depth`, ...).
@@ -142,6 +117,7 @@ def samtools(*argv: str, catch_stdout: bool = True, check: bool = True) -> bytes
     if not argv:
         raise ValueError("rubam.samtools requires a subcommand as the first argument")
     subcmd = argv[0]
+    require_external_allowed("samtools " + subcmd)
     # samtools depth is wired as a standalone binary `rubam-depth`, not as a
     # subcommand of rubam-samtools — bridge that here.
     if subcmd == "depth":

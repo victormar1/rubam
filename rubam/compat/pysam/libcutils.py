@@ -230,8 +230,33 @@ def check_coordinates(start, stop):
         raise ValueError("stop out of range (%i)" % stop)
 
 
+def _lists_samples(args):
+    """Recognize query -l, including -Nl, without reading option values as flags."""
+    skip = False
+    for arg in args:
+        if skip:
+            skip = False
+        elif arg == b"--":
+            break
+        elif arg == b"--list-samples":
+            return True
+        elif arg.startswith(b"--"):
+            skip = arg in (b"--format", b"--output", b"--include", b"--exclude",
+                           b"--regions", b"--regions-file", b"--samples", b"--samples-file",
+                           b"--targets", b"--targets-file")
+        elif arg.startswith(b"-"):
+            for i, flag in enumerate(arg[1:], 1):
+                if flag == ord("l"):
+                    return True
+                if flag in b"foierRsStT":
+                    skip = i == len(arg) - 1
+                    break
+    return False
+
+
 def _pysam_dispatch(
-    collection, method, args=None, catch_stdout=True, is_usage=False, save_stdout=None
+    collection, method, args=None, catch_stdout=True, is_usage=False, save_stdout=None,
+    native_only=False,
 ):
     """call ``method`` in samtools/bcftools providing arguments in args.
 
@@ -242,6 +267,7 @@ def _pysam_dispatch(
     writes them to a file named ``-``, as ``sort`` does by default: they go to
     the standard output of the process.
     """
+    strict = _commands.native_only(native_only)
     if method == "index" and args:
         # We make sure that at least the first specified input file exists,
         # and if it doesn't we raise an IOError.
@@ -250,30 +276,29 @@ def _pysam_dispatch(
         for arg in args:
             if skip_next:
                 skip_next = False
-            elif arg.startswith("-"):
-                skip_next = arg in with_value
+            elif os.fsdecode(arg).startswith("-"):
+                skip_next = os.fsdecode(arg) in with_value
             elif not os.path.exists(arg):
                 raise IOError("No such file or directory: '%s'" % arg)
             else:
                 break
 
     args = [force_bytes(arg) for arg in args or ()]
+    original = args.copy() if strict else ()
     caught = None
     dash = "-"
     if save_stdout:
         stdout = dash = os.fsdecode(save_stdout)
-        try:
-            open(stdout, "wb").close()
-        except OSError as e:
-            raise OSError(
-                e.errno, "Could not redirect standard output: %s" % e.strerror, stdout
-            ) from None
+        # Open the destination only after selecting the implementation.
+        # An unsupported command must leave the caller's file intact.
     elif catch_stdout:
         handle, caught = tempfile.mkstemp()
         os.close(handle)
         stdout = caught
         if collection == "bcftools":
-            has_output = method not in ("head", "index", "roh", "stats")
+            # query -l prints sample names, ignoring -o.
+            listing = method == "query" and _lists_samples(args)
+            has_output = not listing and method not in ("head", "index", "roh", "stats")
         else:
             has_output = method in ("mpileup", "depad") or (method == "view" and b"-c" not in args)
         if has_output and not is_usage:
@@ -295,7 +320,8 @@ def _pysam_dispatch(
     handle, stderr = tempfile.mkstemp()
     os.close(handle)
     try:
-        status = _commands.run(collection, method, args, stdout, dash, stderr, is_usage)
+        status = _commands.run(collection, method, args, stdout, dash, stderr, is_usage,
+                               strict=strict, original=original)
     except BaseException:
         os.remove(stderr)
         if caught:

@@ -4,11 +4,11 @@
 
     from rubam.compat import pysam
 
-It runs these samtools commands by itself: ``cat``, ``depth``, ``faidx``,
+It runs common samtools commands in process, including ``cat``, ``depth``, ``faidx``,
 ``flagstat``, ``fqidx``, ``head``, ``idxstats``, ``index``, ``merge``,
-``mpileup``, ``quickcheck``, ``sort`` and ``view``. The others, those of
-bcftools and a few options are left to the programs of the ``PATH``, or to
-those that ``RUBAM_SAMTOOLS`` and ``RUBAM_BCFTOOLS`` name.
+``mpileup``, ``quickcheck``, ``sort`` and ``view``. The extension also handles
+local bcftools ``index``, ``query`` and simple ``view`` calls. Unsupported
+options can invoke external tools. Set ``RUBAM_NATIVE_ONLY=1`` to prevent this.
 """
 
 import importlib

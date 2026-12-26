@@ -195,11 +195,27 @@ install_as_pysam()
 |---|---|
 | Files | SAM, BAM, CRAM, VCF, BCF, tabix, FASTA, FASTQ, BGZF, read and written. Reading from HTTP, S3 and GCS |
 | samtools commands without samtools | `cat`, `depth`, `faidx`, `flagstat`, `fqidx`, `head`, `idxstats`, `index`, `merge`, `mpileup`, `quickcheck`, `sort`, `view` |
-| Other samtools and bcftools commands, and rare options | Run the program of the `PATH`, or the one named by `RUBAM_SAMTOOLS` or `RUBAM_BCFTOOLS`, whatever its version |
+| bcftools commands in the Python extension | `index`, `query` and simple `view` calls on local files |
+| Other commands and options | Use the external program on `PATH` or the configured `RUBAM_SAMTOOLS` or `RUBAM_BCFTOOLS`. Strict mode blocks this fallback. |
 | `save_stdout=` | Also gets what `sort`, `view` or `faidx` write to `-`. pysam 0.24.1 leaves the file empty |
 | Not covered | `cimport pysam` from Cython, writing to a remote file, writing CRAM 1 |
 
-## 0.6.0-alpha.2 preview
+## 0.6.0-alpha.3 preview
+
+With `rubam.compat.pysam`, the wheel can index a BGZF file, list sample
+names and extract fields without a separate bcftools installation.
+
+```python
+from rubam.compat import pysam
+
+positions = pysam.bcftools.query("-f", r"%CHROM\t%POS\n", "input.vcf.gz", native_only=True)
+```
+
+Run `rubam doctor` to see the supported options and detected programs.
+Set `RUBAM_NATIVE_ONLY=1` to disable external commands process-wide.
+For `view`, use `-H` for records or `--no-version` to include a header.
+Sample selection with `-s` still needs bcftools.
+See [command dispatch and output handling](docs/bcftools_compatibility.md#pysam-command-dispatch).
 
 `rubam.tools.bcftools.sort` now spills sorted batches to disk. Set
 `memory_limit` in bytes and choose an existing `temp_dir` for the runs.

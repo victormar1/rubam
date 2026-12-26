@@ -429,6 +429,8 @@ def tabix_compress(filename_in, filename_out, force: bool = False):
     bundled `bgzip` if available; otherwise raises NotImplementedError."""
     import shutil
     import subprocess
+    from ._command_policy import require_external_allowed
+    require_external_allowed("bgzip")
     bgzip = shutil.which("bgzip")
     if bgzip is None:
         raise NotImplementedError(
@@ -448,6 +450,8 @@ def tabix_index(filename, preset=None, seq_col=None, start_col=None,
     `tabix` if available."""
     import shutil
     import subprocess
+    from ._command_policy import require_external_allowed
+    require_external_allowed("tabix")
     tabix = shutil.which("tabix")
     if tabix is None:
         raise NotImplementedError(

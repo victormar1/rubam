@@ -135,13 +135,21 @@ fn read_bcf_header(reader: &mut HtsReader) -> io::Result<Option<Vec<u8>>> {
 }
 
 /// Writes the text of a header.
-pub fn write_header(out: &mut HtsWriter, mut txt: Vec<u8>, is_bcf: bool) -> io::Result<()> {
+pub(crate) fn write_header_bytes(
+    out: &mut dyn Write,
+    mut txt: Vec<u8>,
+    is_bcf: bool,
+) -> io::Result<()> {
     if is_bcf {
         txt.push(0);
         out.write_all(b"BCF\x02\x02")?;
         out.write_all(&(txt.len() as u32).to_le_bytes())?;
     }
-    out.write_all(&txt)?;
+    out.write_all(&txt)
+}
+
+pub fn write_header(out: &mut HtsWriter, txt: Vec<u8>, is_bcf: bool) -> io::Result<()> {
+    write_header_bytes(out, txt, is_bcf)?;
     match out {
         // The records start in a block of their own.
         HtsWriter::Plain(..) => Ok(()),
@@ -428,22 +436,33 @@ fn index_bcf(reader: &mut HtsReader, min_shift: u32) -> io::Result<Index> {
 /// `bcf_index_build3`: indexes a BCF file, or a VCF file compressed by BGZF. A
 /// shift of 0 asks for a TBI index, which BCF files cannot have.
 pub fn build_index(path: &Path, index: &Path, min_shift: u32, threads: usize) -> io::Result<()> {
-    let refuse = |message| Err(io::Error::new(io::ErrorKind::InvalidInput, message));
     let (mut reader, format) = HtsReader::open(path, threads.max(1))?;
     if format.compression != Compression::Bgzf {
-        return refuse("only files compressed by BGZF can be indexed");
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "only files compressed by BGZF can be indexed",
+        ));
     }
-    let built = match format.kind {
+    index_reader(&mut reader, format.kind, min_shift)?.save(index)
+}
+
+/// Build in memory so callers can stage the encoded index before publication.
+pub(crate) fn index_reader(
+    reader: &mut HtsReader,
+    kind: Kind,
+    min_shift: u32,
+) -> io::Result<Index> {
+    let refuse = |message| Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+    match kind {
         Kind::Bcf if min_shift == 0 => {
             error!(
                 "bcf_index_build3",
                 "TBI indices for BCF files are not supported"
             );
-            return refuse("TBI indices for BCF files are not supported");
+            refuse("TBI indices for BCF files are not supported")
         }
-        Kind::Bcf => index_bcf(&mut reader, min_shift)?,
-        Kind::Vcf => tbx::build(&mut reader, min_shift, &tbx::Conf::VCF)?,
-        _ => return refuse("not a VCF or BCF file"),
-    };
-    built.save(index)
+        Kind::Bcf => index_bcf(reader, min_shift),
+        Kind::Vcf => tbx::build(reader, min_shift, &tbx::Conf::VCF),
+        _ => refuse("not a VCF or BCF file"),
+    }
 }

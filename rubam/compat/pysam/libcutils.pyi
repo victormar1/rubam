@@ -15,6 +15,7 @@ def _pysam_dispatch(
     catch_stdout: bool = ...,
     is_usage: bool = ...,
     save_stdout: Optional[str] = ...,
+    native_only: bool = ...,
 ) -> Tuple[int, Union[bytes, str], Union[bytes, str]]: ...
 def parse_region(
     contig: Optional[str] = ...,

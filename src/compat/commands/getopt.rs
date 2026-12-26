@@ -45,6 +45,16 @@ fn find_long(name: &[u8], longs: &[Long]) -> Option<Long> {
 
 /// `shorts` has the syntax of getopt, without optional values.
 pub(super) fn parse(args: &[Vec<u8>], shorts: &'static str, longs: &[Long]) -> Parsed {
+    parse_impl(args, shorts, longs, true)
+}
+
+/// Only accept full names where the real program has additional long options.
+/// A prefix unique to our subset can still be ambiguous in that program.
+pub(super) fn exact(args: &[Vec<u8>], shorts: &'static str, longs: &[Long]) -> Parsed {
+    parse_impl(args, shorts, longs, false)
+}
+
+fn parse_impl(args: &[Vec<u8>], shorts: &'static str, longs: &[Long], abbreviate: bool) -> Parsed {
     let mut parsed = Parsed {
         options: Vec::new(),
         operands: Vec::new(),
@@ -60,7 +70,12 @@ pub(super) fn parse(args: &[Vec<u8>], shorts: &'static str, longs: &[Long]) -> P
             let equal = option.iter().position(|&c| c == b'=');
             let name = &option[..equal.unwrap_or(option.len())];
             let value = equal.map(|i| option[i + 1..].to_vec());
-            let found = match (find_long(name, longs), value) {
+            let option = if abbreviate {
+                find_long(name, longs)
+            } else {
+                longs.iter().find(|l| l.0.as_bytes() == name).copied()
+            };
+            let found = match (option, value) {
                 (Some((_, _, BAD)), None) => Some((
                     BAD,
                     args.next().map_or(vec![], |value| {

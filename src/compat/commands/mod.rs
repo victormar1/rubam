@@ -1,4 +1,4 @@
-//! samtools commands, for the arguments where the output is that of samtools.
+//! In-process samtools and bcftools command dispatch.
 //!
 //! A command that meets an option it does not know stops before it touches any
 //! file, and the caller turns to another program.
@@ -30,6 +30,7 @@ use std::{
     sync::Arc,
 };
 
+mod bcftools;
 mod bed;
 mod cat;
 mod depth;
@@ -63,6 +64,7 @@ pub(super) struct Console {
     /// Where files named `-` go: catching what is printed does not catch them.
     dash: PathBuf,
     out: Option<io::BufWriter<Box<dyn Write + Send>>>,
+    out_error: Option<io::Error>,
     stderr: Vec<u8>,
     /// Whether only the help of the command is wanted.
     is_usage: bool,
@@ -119,8 +121,11 @@ impl Console {
     }
 
     fn print(&mut self, text: &[u8]) {
-        // Like printf, whose failures samtools ignores.
-        let _ = self.out().and_then(|out| out.write_all(text));
+        // stdout may be a caller's save_stdout path, opened lazily after
+        // option validation. Report its first failure even if open failed.
+        if self.out_error.is_none() {
+            self.out_error = self.out().and_then(|out| out.write_all(text)).err();
+        }
     }
 
     /// Prints the help of a command: asked for if the status is 0, else as
@@ -141,6 +146,31 @@ impl Console {
             None | Some(b"-") => self.dash.clone(),
             Some(name) => path(without_index(name)),
         }
+    }
+
+    /// A successful command writing to a separate file still redirects an
+    /// empty stdout. Wait for success, then protect inputs and actual outputs,
+    /// including aliases through symlinks or hard links.
+    fn empty_redirect<'a>(&mut self, paths: impl IntoIterator<Item = &'a Path>) {
+        if self.stdout != self.dash || self.stdout.as_os_str() == "-" || self.out.is_some() {
+            return;
+        }
+        for file in paths {
+            if file == self.stdout {
+                return;
+            }
+            if self.stdout.is_file() && file.is_file() {
+                match crate::common::is_same_file(file, &self.stdout) {
+                    Ok(true) => return,
+                    Ok(false) => {}
+                    Err(error) => {
+                        self.out_error = Some(error);
+                        return;
+                    }
+                }
+            }
+        }
+        self.print(b"");
     }
 
     /// Whether a command without operands reads the standard input.
@@ -651,7 +681,7 @@ fn run_command(
     stderr: PathBuf,
     is_usage: bool,
 ) -> PyResult<Option<i32>> {
-    if collection != "samtools" {
+    if !matches!(collection, "samtools" | "bcftools") {
         return Ok(None);
     }
     let status = py.detach(|| {
@@ -659,13 +689,27 @@ fn run_command(
             stdout,
             dash,
             out: None,
+            out_error: None,
             stderr: Vec::new(),
             is_usage,
         };
-        let mut status = match run(&mut console, &args) {
-            Ok(status) | Err(Stop::Status(status)) => status,
-            Err(Stop::Unsupported) => return Ok(None),
+        let outcome = match collection {
+            "bcftools" => bcftools::run(&mut console, &args),
+            _ => run(&mut console, &args),
         };
+        let mut status = match outcome {
+            Ok(status) | Err(Stop::Status(status)) => status,
+            Err(Stop::Unsupported) => {
+                if collection == "bcftools" {
+                    // Explain a refusal to callers that disallow an external process.
+                    std::fs::write(stderr, &console.stderr)?;
+                }
+                return Ok(None);
+            }
+        };
+        if let Some(error) = console.out_error {
+            return Err(error);
+        }
         if let Some(Err(error)) = console.out.as_mut().map(Write::flush) {
             let command = args
                 .first()

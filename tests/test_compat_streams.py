@@ -552,10 +552,10 @@ def calls(monkeypatch):
 
 def test_the_output_is_an_option(calls):
     for args in (("a.vcf",), ("--", "a.vcf")):
-        pysam.bcftools.view("-H", *args)
+        pysam.bcftools.view("-s", "S", *args)
         argv = calls[-1]
         at = argv.index("-o")
-        assert argv[:at] + argv[at + 2:] == ["view", "-H", *args]
+        assert argv[:at] + argv[at + 2:] == ["view", "-s", "S", *args]
         assert "--" not in argv[:at]
 
 

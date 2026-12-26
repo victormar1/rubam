@@ -239,7 +239,10 @@ pub fn format_one(out: &mut Vec<u8>, kind: u8, data: &[u8]) {
     match kind {
         CHAR => {
             let c = data.first().copied().unwrap_or(0);
-            out.push(if c == CHAR { b'.' } else { c });
+            // Zero terminates a BCF string, even in a one-byte field.
+            if c != 0 {
+                out.push(if c == CHAR { b'.' } else { c });
+            }
         }
         FLOAT => match bits_at(data) {
             FLOAT_VECTOR_END => {}

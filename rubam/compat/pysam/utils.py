@@ -64,6 +64,8 @@ class PysamDispatcher(object):
         catch_stdout -- redirect stdout from the samtools command and
             return as variable (default True)
         save_stdout -- redirect stdout to a filename.
+        native_only -- refuse to launch any external command. The process-wide
+                       RUBAM_NATIVE_ONLY=1 setting also enforces this policy.
         raw -- ignore any parsers associated with this samtools command.
         split_lines -- return stdout (if catch_stdout is True and stderr
                        as a list of strings.
@@ -73,7 +75,8 @@ class PysamDispatcher(object):
             self.dispatch,
             args,
             catch_stdout=kwargs.get("catch_stdout", True),
-            save_stdout=kwargs.get("save_stdout", None))
+            save_stdout=kwargs.get("save_stdout", None),
+            native_only=kwargs.get("native_only", False))
 
         if kwargs.get("split_lines", False):
             stdout = stdout.splitlines()

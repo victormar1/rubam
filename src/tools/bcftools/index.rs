@@ -47,7 +47,7 @@ fn detect_format(path: &Path) -> io::Result<InputKind> {
     ))
 }
 
-fn index_path(input: &Path, kind: IndexKind) -> PathBuf {
+pub(crate) fn index_path(input: &Path, kind: IndexKind) -> PathBuf {
     let mut s = input.as_os_str().to_owned();
     match kind {
         IndexKind::Tbi => s.push(".tbi"),
