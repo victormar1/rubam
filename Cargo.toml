@@ -1,6 +1,6 @@
 [package]
 name = "rubam"
-version = "0.6.0-alpha.1"
+version = "0.6.0-alpha.2"
 edition = "2021"
 rust-version = "1.91"
 authors = ["Victor Marin"]
@@ -36,6 +36,7 @@ include = [
 ]
 
 [dependencies]
+ctrlc = { version = "3.5", features = ["termination"] }
 tempfile = "3"
 noodles = { version = "0.122", features = [
     "bam",

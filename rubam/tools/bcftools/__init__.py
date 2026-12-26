@@ -7,6 +7,8 @@ subcommand whenever possible. `output_type` is 'v' (VCF), 'z' (BGZF VCF.gz) or
 
 from __future__ import annotations
 
+from os import fspath
+
 from rubam._rubam import bcftools_view as _view
 from rubam._rubam import bcftools_sort as _sort_bcf
 from rubam._rubam import bcftools_index as _bcftools_index
@@ -42,13 +44,23 @@ def view(
     )
 
 
-def sort(input: str, output: str, *, output_type: str | None = None) -> int:
-    """bcftools sort equivalent. In-memory sort by (chrom, pos).
+def sort(input: str, output: str, *, output_type: str | None = None,
+         memory_limit: int = 64 << 20, temp_dir=None) -> int:
+    """Stably sort variants by contig declaration order, then position.
 
-    Sorts records by the contig declaration order in the header (not
-    alphabetically), then by position. Returns the number of records written.
+    VCF output places undeclared contigs last in order of first appearance.
+    BCF requires header declarations. Return the number of records written.
+    memory_limit budgets the encoded batch and sort keys
+    in bytes. A larger record gets its own run. Headers, codec and merge
+    buffers are separate. Runs use temp_dir or the output directory
+    (input directory for streams). Only regular files support rollback.
     """
-    return _sort_bcf(input, output, output_type=output_type)
+    if isinstance(memory_limit, bool):
+        raise TypeError("memory_limit must be an integer byte count")
+    if memory_limit <= 0:
+        raise ValueError("memory_limit must be positive")
+    return _sort_bcf(fspath(input), fspath(output), output_type=output_type,
+                     memory_limit=memory_limit, temp_dir=temp_dir)
 
 
 def index(input: str, *, csi: bool = False, force: bool = False) -> str:

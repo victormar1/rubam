@@ -25,7 +25,7 @@ fn print_top_help() {
            concat    Glue sorted VCFs/BCFs together\n  \
            query     Format-string field extraction\n  \
            index     Build TBI / CSI index\n  \
-           sort      Coordinate-sort VCF/BCF\n  \
+           sort      Coordinate-sort VCF/BCF [-m BYTES[K|M|G]] [-T DIR]\n  \
            stats     Per-sample summary (Ts/Tv, het/hom, totals)\n"
     );
 }
@@ -214,15 +214,62 @@ fn sub_index(args: &[String]) -> Outcome {
     Ok(())
 }
 
+fn sort_memory(value: &str) -> Result<usize, Failure> {
+    let (digits, scale) = match value.as_bytes().last() {
+        Some(b'k' | b'K') => (&value[..value.len() - 1], 1 << 10),
+        Some(b'm' | b'M') => (&value[..value.len() - 1], 1 << 20),
+        Some(b'g' | b'G') => (&value[..value.len() - 1], 1 << 30),
+        _ => (value, 1),
+    };
+    digits
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| n.checked_mul(scale))
+        .filter(|&n| n > 0)
+        .ok_or_else(|| {
+            Failure::Usage("expected a positive -m size in bytes or with K, M or G".into())
+        })
+}
+
 fn sub_sort(args: &[String]) -> Outcome {
-    let (opts, files) = options(args, "", "oO", &Output::LONG)?;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static CANCELLED: AtomicBool = AtomicBool::new(false);
+
+    let long = with_output(&[("max-mem", 'm'), ("temp-dir", 'T')]);
+    let (opts, files) = options(args, "", "oOmT", &long)?;
     let mut output = Output::default();
+    let mut limit = bcftools::sort::DEFAULT_MEMORY_LIMIT;
+    let mut temp = None;
     for (c, v) in opts {
-        output.set(c, v)?;
+        match c {
+            'm' => limit = sort_memory(v)?,
+            'T' if v.is_empty() => return usage("expected a temporary directory after -T"),
+            'T' => temp = Some(Path::new(v)),
+            _ => output.set(c, v)?,
+        }
     }
     let input = one(&files)?;
     let (path, format) = output.get()?;
-    let n = bcftools::sort::sort_native(input, path, format)?;
+    // Only the standalone command owns signal handling. Python and Rust
+    // callers keep their own handlers and use the same cancellation points.
+    ctrlc::set_handler(|| CANCELLED.store(true, Ordering::Relaxed))
+        .map_err(|e| Failure::Run(e.to_string()))?;
+    let result = bcftools::sort::sort_with_check(input, path, format, limit, temp, || {
+        if CANCELLED.load(Ordering::Relaxed) {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "sort interrupted",
+            ))
+        } else {
+            Ok(())
+        }
+    });
+    if result.is_err() && CANCELLED.load(Ordering::Relaxed) {
+        // All sort resources have been dropped before exiting.
+        eprintln!("sort: interrupted");
+        std::process::exit(130);
+    }
+    let n = result?;
     eprintln!("sort: wrote {n} records");
     Ok(())
 }

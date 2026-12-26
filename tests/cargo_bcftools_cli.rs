@@ -181,3 +181,76 @@ fn missing_input_exits_nonzero() {
         .unwrap();
     assert_ne!(res.status.code(), Some(0));
 }
+
+#[test]
+fn sort_spills_with_both_option_styles() {
+    let dir = tempfile::tempdir().unwrap();
+    let scratch = dir.path().join("temporary runs");
+    std::fs::create_dir(&scratch).unwrap();
+    let out = dir.path().join("sorted.vcf");
+    let mut previous = Vec::new();
+    for options in [
+        vec![
+            "-m1".to_string(),
+            "-T".into(),
+            scratch.display().to_string(),
+        ],
+        vec![
+            "--max-mem=1K".into(),
+            format!("--temp-dir={}", scratch.display()),
+        ],
+        vec!["-m".into(), "1M".into()],
+        vec!["-m1g".into()],
+    ] {
+        let result = Command::new(binary())
+            .arg("sort")
+            .arg(fixture())
+            .args(options)
+            .arg("-o")
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let data = std::fs::read(&out).unwrap();
+        if previous.is_empty() {
+            previous = data;
+        } else {
+            assert_eq!(data, previous);
+        }
+        assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn sort_rejects_bad_limits_and_unusable_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("previous.vcf");
+    std::fs::write(&out, "old").unwrap();
+    for value in ["0", "-1", "1.5", "M", "1x", "18446744073709551615G", ""] {
+        let result = Command::new(binary())
+            .arg("sort")
+            .arg(fixture())
+            .args(["-m", value, "-o"])
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2), "{value}");
+        assert_eq!(std::fs::read(&out).unwrap(), b"old");
+    }
+    let result = Command::new(binary())
+        .arg("sort")
+        .arg(fixture())
+        .arg("--temp-dir")
+        .arg(dir.path().join("absent"))
+        .arg("-o")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(std::fs::read(&out).unwrap(), b"old");
+}

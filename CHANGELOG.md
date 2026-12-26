@@ -6,6 +6,17 @@ versioning follows [SemVer](https://semver.org/) starting at v0.3.0.
 
 ## [Unreleased]
 
+### 0.6.0-alpha.2
+
+- Sort VCF and BCF in stable batches with a 64 MiB default batch budget.
+  Python accepts `memory_limit` and `temp_dir`. The native CLI accepts
+  `-m` / `--max-mem` and `-T` / `--temp-dir`.
+- Merge up to 16 runs at a time. Records keep their encoded values and
+  equal positions keep their original order across passes.
+- Preserve existing regular files on handled sort errors, including Windows
+  replacement failures. Ctrl+C cancels the sort at a checkpoint and
+  releases temporary runs. See [sorting limits](docs/alpha.md#sorting-vcf-and-bcf-on-disk).
+
 ### 0.6.0-alpha.1
 
 - Stream indexed VCF and BCF regions in `rubam.VariantFile.fetch` and

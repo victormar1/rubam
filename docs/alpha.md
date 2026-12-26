@@ -1,7 +1,7 @@
-# rubam 0.6.0-alpha.1
+# rubam 0.6.0-alpha.2
 
-The Python distribution uses `0.6.0a1`. The native extension and Rust
-crate use `0.6.0-alpha.1`. Run `rubam doctor` to check that the versions match.
+The Python distribution uses `0.6.0a2`. The native extension and Rust
+crate use `0.6.0-alpha.2`. Run `rubam doctor` to check that the versions match.
 
 ## pysam compatibility checks
 
@@ -47,7 +47,7 @@ precedence. BCF still requires its header dictionary. Close writers explicitly o
 
 ## Streaming indexed variants
 
-In 0.6.0-alpha.1, `rubam.VariantFile.fetch` (zero-based, end-exclusive) and
+Since 0.6.0-alpha.1, `rubam.VariantFile.fetch` (zero-based, end-exclusive) and
 `fetch_1based` (one-based, inclusive) return an independent streaming
 iterator for BGZF VCF with TBI or CSI and for BCF with CSI. Calling either
 method leaves the sequential cursor unchanged. Choose samples before the
@@ -254,6 +254,61 @@ sidecars cause an error. Rebuild the index separately on sorted output.
 Recovery retains identifying metadata. Keep recovered files private.
 The temporary file uses owner-only permissions on Unix.
 It cannot reconstruct missing sequence, calls or sections of a file.
+
+## Sorting VCF and BCF on disk
+
+Use `rubam.tools.bcftools.sort` for coordinate sorting. The function returns
+the number of records written. Declared contigs follow the header order.
+For VCF output, other contigs follow in order of first appearance. BCF
+requires a complete contig dictionary. Equal positions within a
+contig keep their input order, including across merge passes.
+
+```python
+from rubam.tools import bcftools
+
+count = bcftools.sort(
+    "input.vcf.gz", "sorted.bcf",
+    memory_limit=32 << 20, temp_dir="scratch",
+)
+```
+
+The example requires an existing writable `scratch` directory and a header
+with the dictionaries needed for BCF output. The native CLI equivalent is
+`rubam-bcftools sort -m 32M -T scratch -o sorted.bcf input.vcf.gz`.
+The Rust entry point `sort_native` uses the defaults. Use `sort_with_options`
+to supply a byte limit and a directory, or `sort_with_check` to cancel by
+returning an error from a callback.
+
+- **Memory.** The positive byte limit defaults to 64 MiB. It covers the
+  allocated capacity of the encoded batch and its sort keys. A record too
+  large to fit with its key is written directly to its own run. Process
+  memory also includes the contig dictionary, headers, the current decoded
+  and encoded record, parser and compression buffers, temporary copies
+  during allocation, and up to sixteen 64 KiB merge readers. Very wide
+  records can exceed the batch limit.
+- **Disk space.** Runs use `temp_dir`, or the destination directory by
+  default. For streams the default is the input directory. Allow space
+  for overlapping merge passes, up to two copies of the uncompressed
+  encoded records with 24 bytes of framing per record per copy.
+  The staged result uses space beside the destination.
+  The source and any previous output also remain on disk during the sort.
+- **Privacy.** Runs contain unencrypted variant data. Choose a directory
+  with appropriate access controls. On Unix the private run directory
+  uses mode 0700 and the files use 0600, subject to the filesystem.
+  Windows inherits permissions from the chosen directory.
+- **Regular files.** The sorter flushes and syncs a staged result before
+  replacing the destination. A lock that prevents replacement causes an
+  error. On a handled failure or interruption before publication, the
+  previous output stays intact and temporary files are removed.
+  Creating a new file requires atomic no-replace rename or a hard link
+  on Unix. Rebuild any output index separately after success.
+- **Streams.** Standard output, pipes and character devices are written
+  directly. Bytes already sent cannot be recalled after an error.
+- **Cancellation.** The CLI handles Ctrl+C, and on Unix also SIGTERM and
+  SIGHUP, at checkpoints and exits with status 130 on cancellation.
+  A single decode, sort or sync can delay cancellation.
+  Forced process termination or power loss can leave temporary files
+  behind.
 
 ## Multi-threaded variants
 

@@ -199,7 +199,12 @@ install_as_pysam()
 | `save_stdout=` | Also gets what `sort`, `view` or `faidx` write to `-`. pysam 0.24.1 leaves the file empty |
 | Not covered | `cimport pysam` from Cython, writing to a remote file, writing CRAM 1 |
 
-## 0.6.0-alpha.1 preview
+## 0.6.0-alpha.2 preview
+
+`rubam.tools.bcftools.sort` now spills sorted batches to disk. Set
+`memory_limit` in bytes and choose an existing `temp_dir` for the runs.
+Equal positions keep their input order. See [sorting VCF and BCF on disk](docs/alpha.md#sorting-vcf-and-bcf-on-disk)
+for the budget, extra memory and temporary space requirements.
 
 In this development version, indexed VCF and BCF queries in
 `rubam.VariantFile` stream records as you iterate. Catch errors around the

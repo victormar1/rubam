@@ -241,6 +241,13 @@ enum Reader {
     Bcf(bcf::io::Reader<bgzf::io::Reader<File>>),
 }
 
+/// Drop unusually large text buffers after processing an outlier.
+fn release_large(buf: &mut Vec<u8>) {
+    if buf.capacity() > 2 << 20 {
+        *buf = Vec::new();
+    }
+}
+
 /// A VCF (plain, gzip or BGZF) or BCF input.
 pub(super) struct Input {
     /// Header as declared, for the output.
@@ -267,6 +274,22 @@ impl Input {
             header,
             reader: Reader::Text(vcf::io::Reader::new(Percent::new(reader.into_inner()))),
         })
+    }
+
+    /// Rebuild the record parser after a very wide row so its internal
+    /// String or Vec is dropped. Keep the underlying decoder and cursor.
+    pub(super) fn release_large_buffers(mut self) -> Self {
+        self.reader = match self.reader {
+            Reader::Text(reader) => {
+                let mut percent = reader.into_inner();
+                if percent.pos == percent.line.len() {
+                    percent = Percent::new(percent.inner);
+                }
+                Reader::Text(vcf::io::Reader::new(percent))
+            }
+            Reader::Bcf(reader) => Reader::Bcf(bcf::io::Reader::from(reader.into_inner())),
+        };
+        self
     }
 
     /// Read the next record. Returns false at the end of the input.
@@ -448,27 +471,39 @@ fn forget_numbers(header: &mut vcf::Header) {
     contigs.for_each(|i| *i = None);
 }
 
+/// Encode once, without transport compression. The sorter can retain the
+/// exact bytes for a record, including the output dictionary's BCF IDs.
 #[allow(clippy::large_enum_variant)]
-pub(crate) enum Writer<W: Write> {
-    Plain(Text<W>),
-    Bgzf(Text<bgzf::io::Writer<W>>),
-    /// Values follow the types used for decoding rather than the stored header.
-    Bcf(bcf::io::Writer<bgzf::io::Writer<W>>, vcf::Header),
+pub(crate) enum Encoder<W> {
+    Text(Text<W>),
+    Bcf(bcf::io::Writer<W>, vcf::Header),
 }
 
-impl<W: Write> Writer<W> {
-    pub(crate) fn new(inner: W, format: OutputFormat) -> Self {
+impl<W: Write> Encoder<W> {
+    pub(super) fn new(inner: W, format: OutputFormat) -> Self {
         match format {
-            OutputFormat::Vcf => Self::Plain(Text::new(inner)),
-            OutputFormat::VcfGz => Self::Bgzf(Text::new(bgzf::io::Writer::new(inner))),
-            OutputFormat::Bcf => Self::Bcf(bcf::io::Writer::new(inner), vcf::Header::default()),
+            OutputFormat::Vcf | OutputFormat::VcfGz => Self::Text(Text::new(inner)),
+            OutputFormat::Bcf => Self::Bcf(bcf::io::Writer::from(inner), vcf::Header::default()),
         }
     }
 
-    pub(crate) fn write_header(&mut self, header: &vcf::Header) -> io::Result<()> {
+    pub(super) fn get_mut(&mut self) -> &mut W {
         match self {
-            Self::Plain(w) => w.write_header(header),
-            Self::Bgzf(w) => w.write_header(header),
+            Self::Text(w) => &mut w.inner,
+            Self::Bcf(w, _) => w.get_mut(),
+        }
+    }
+
+    fn into_inner(self) -> W {
+        match self {
+            Self::Text(w) => w.inner,
+            Self::Bcf(w, _) => w.into_inner(),
+        }
+    }
+
+    pub(super) fn write_header(&mut self, header: &vcf::Header) -> io::Result<()> {
+        match self {
+            Self::Text(w) => w.write_header(header),
             Self::Bcf(w, types) => {
                 *types = super::read_types(header.clone());
                 forget_numbers(types);
@@ -476,6 +511,51 @@ impl<W: Write> Writer<W> {
                 forget_numbers(&mut header);
                 w.write_header(&header)
             }
+        }
+    }
+
+    pub(super) fn write_record(
+        &mut self,
+        header: &vcf::Header,
+        record: &RecordBuf,
+    ) -> io::Result<()> {
+        match self {
+            Self::Text(w) => w.write_record(header, record),
+            Self::Bcf(w, types) => {
+                let marked = mark_missing(types, record);
+                w.write_variant_record(types, &Spanned(&marked))
+            }
+        }
+    }
+}
+
+impl Encoder<Vec<u8>> {
+    pub(super) fn release_large_buffers(&mut self) {
+        release_large(self.get_mut());
+        if let Self::Text(text) = self {
+            release_large(text.row.get_mut());
+            release_large(&mut text.line);
+        }
+    }
+}
+
+pub(crate) enum Writer<W: Write> {
+    Plain(Encoder<W>),
+    Bgzf(Encoder<bgzf::io::Writer<W>>),
+}
+
+impl<W: Write> Writer<W> {
+    pub(crate) fn new(inner: W, format: OutputFormat) -> Self {
+        match format {
+            OutputFormat::Vcf => Self::Plain(Encoder::new(inner, format)),
+            _ => Self::Bgzf(Encoder::new(bgzf::io::Writer::new(inner), format)),
+        }
+    }
+
+    pub(crate) fn write_header(&mut self, header: &vcf::Header) -> io::Result<()> {
+        match self {
+            Self::Plain(w) => w.write_header(header),
+            Self::Bgzf(w) => w.write_header(header),
         }
     }
 
@@ -487,27 +567,21 @@ impl<W: Write> Writer<W> {
         match self {
             Self::Plain(w) => w.write_record(header, record),
             Self::Bgzf(w) => w.write_record(header, record),
-            Self::Bcf(w, types) => {
-                let marked = mark_missing(types, record);
-                w.write_variant_record(types, &Spanned(&marked))
-            }
         }
     }
 
     #[cfg(feature = "python")]
     pub(crate) fn flush(&mut self) -> io::Result<()> {
         match self {
-            Self::Plain(w) => w.inner.flush(),
-            Self::Bgzf(w) => w.inner.flush(),
-            Self::Bcf(w, _) => w.get_mut().flush(),
+            Self::Plain(w) => w.get_mut().flush(),
+            Self::Bgzf(w) => w.get_mut().flush(),
         }
     }
 
     pub(crate) fn finish(self) -> io::Result<()> {
         match self {
-            Self::Plain(mut w) => w.inner.flush(),
-            Self::Bgzf(w) => w.inner.finish()?.flush(),
-            Self::Bcf(w, _) => w.into_inner().finish()?.flush(),
+            Self::Plain(w) => w.into_inner().flush(),
+            Self::Bgzf(w) => w.into_inner().finish()?.flush(),
         }
     }
 }

@@ -1,8 +1,8 @@
-# Native bcftools commands in 0.5.0
+# Native bcftools commands in 0.6.0-alpha.2
 
 `rubam-bcftools` and `rubam.tools.bcftools` implement the subset below. An
-unknown option or subcommand is an error with exit code 2, and a run that fails
-exits with 1 and leaves any previous output untouched.
+unknown option or subcommand gives exit code 2. Ordinary run errors give
+exit code 1. See the interruption and output rules for `sort` below.
 
 | Command | Options | Behavior |
 | --- | --- | --- |
@@ -10,13 +10,19 @@ exits with 1 and leaves any previous output untouched.
 | `norm` | `-m -`, `-f` | `-m -` splits multi-allelic sites with their Number=A, R and G values. `-f` checks REF, trims, left-aligns and sorts again. Symbolic, `*` and breakend alleles are not aligned |
 | `concat` | | Merges the declarations of two or more sorted files with the same samples. Conflicting types and interleaved contigs are errors |
 | `query` | `-f` | `%CHROM`, `%POS`, `%END`, `%ID`, `%REF`, `%ALT`, `%QUAL`, `%FILTER`, `%INFO/KEY` or `%KEY`, and `[...]` loops with `%SAMPLE`, `%GT`, `%TGT` and FORMAT keys. `%KEY{0}` takes one value of a list |
-| `sort` | | In memory, by contig declaration then position. Ties keep the input order |
+| `sort` | `-m` / `--max-mem`, `-T` / `--temp-dir` | [External sort](alpha.md#sorting-vcf-and-bcf-on-disk) by contig declaration then position. Ties keep the input order |
 | `index` | `-t`, `-c`, `-f` | TBI or CSI for a sorted BGZF VCF, CSI for a BCF |
 | `stats` | | Records, no-ALT, SNP, MNP, indel, complex, Ts/Tv and genotype counts per sample, in its own layout |
 
 `-o` is required. `-O v`, `z` or `b` sets the format, which otherwise follows
 the extension of the output. Other bcftools commands and options, including
 filter expressions, `-R`, `-S` and `-m +`, are not implemented.
+
+For `sort`, `-m` takes a positive integer in bytes with an optional binary
+suffix `K`, `M` or `G` (case insensitive). The default is 64 MiB. `-T` names
+an existing directory for the temporary runs. The CLI exits with status
+130 when it handles an interruption. Only regular output files support
+atomic replacement. Streams can carry a partial result on failure.
 
 ## Differences from bcftools
 
