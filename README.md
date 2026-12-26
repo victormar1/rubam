@@ -200,7 +200,13 @@ install_as_pysam()
 | `save_stdout=` | Also gets what `sort`, `view` or `faidx` write to `-`. pysam 0.24.1 leaves the file empty |
 | Not covered | `cimport pysam` from Cython, writing to a remote file, writing CRAM 1 |
 
-## 0.6.0-alpha.3 preview
+## 0.6.0-rc.1 release candidate
+
+For CRAM files backed by a FASTA, pass `reference_filename` to both Python
+readers. The compatibility reader now checks the required reference during
+`count()` and `find_introns()` as it does during iteration. A missing reference
+or a mismatch with a stored slice checksum raises an error. See the
+[CRAM checks and interface differences](docs/alpha.md#cram-reader-contracts).
 
 With `rubam.compat.pysam`, the wheel can index a BGZF file, list sample
 names and extract fields without a separate bcftools installation.

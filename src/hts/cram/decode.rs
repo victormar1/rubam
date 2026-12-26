@@ -391,6 +391,8 @@ pub enum Detail {
     All,
     /// No base nor quality, which spares the reference sequences.
     NoBases,
+    /// Positions for a Python iterator. Validate references as for a full read.
+    CheckedPlaces,
     /// Only the flags, places, CIGARs and mates.
     Places,
 }
@@ -578,7 +580,8 @@ pub fn decode(
     }
     let first = i64::from(head.start) - 1;
     let mut window = None;
-    if head.tid >= 0 && context.detail == Detail::All {
+    let check_reference = matches!(context.detail, Detail::All | Detail::CheckedPlaces);
+    if head.tid >= 0 && check_reference {
         let length = context.refs.length(head.tid)?;
         if head.reference >= 0 {
             let bases = embedded.as_deref();
@@ -618,7 +621,14 @@ pub fn decode(
     let mut wanted = context
         .fields
         .map_or(Set::MAX, |fields| compression.series_of(fields, &streams));
-    if context.detail == Detail::Places && compression.separate {
+    // A single-reference slice has now had the same reference and checksum
+    // checks as a full read. A multi-reference slice instead loads bases on
+    // demand while decoding its records, so keep its normal decoding path.
+    let checked = context.detail == Detail::CheckedPlaces && head.tid != -2;
+    if checked {
+        window = None;
+    }
+    if (context.detail == Detail::Places || checked) && compression.separate {
         wanted &= !(TAGS | set(&[Series::RN, Series::BA, Series::QS]));
     }
     out.clear(head.counter);
@@ -645,7 +655,7 @@ pub fn decode(
         if head.tid == -2 && line.tid >= 0 && current != line.tid {
             current = line.tid;
             let wanted = compression.needs_reference
-                && context.detail == Detail::All
+                && check_reference
                 && context.wants(field::SEQ | field::TLEN)
                 && only.is_none_or(|tid| tid == line.tid);
             let length = context.refs.length(line.tid)?;

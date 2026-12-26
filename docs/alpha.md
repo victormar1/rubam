@@ -1,34 +1,73 @@
-# rubam 0.6.0-alpha.3
+# rubam 0.6.0-rc.1
 
-The Python distribution uses `0.6.0a3`. The native extension and Rust
-crate use `0.6.0-alpha.3`. Run `rubam doctor` to check that the versions match.
+The Python distribution uses `0.6.0rc1`. The native extension and Rust
+crate use `0.6.0-rc.1`. Run `rubam doctor` to check that the versions match.
 
 ## pysam compatibility checks
 
-For 0.5.0 we ran the Python API tests from pysam 0.24.1 with
-`rubam.compat.install_as_pysam()`. These include the command wrappers and
-the four tests in `test_samtools_python.py`. The Cython compilation, linking
-and upstream type stub tests are outside this scope.
+The [upstream workflow](../.github/workflows/pysam-compat.yml) verifies the
+pysam 0.24.1 archive, builds its public test fixtures once on Linux and
+tests a wheel from the current checkout on each platform. The tests import
+`rubam.compat.pysam` using `install_as_pysam()` inside a fresh environment.
+Cython compilation, linking and upstream type stubs are outside the Python
+API checks.
 
-| Platform | Passed | Skipped by upstream | Errors |
-|---|---:|---:|---:|
-| Linux, Python 3.10 | 1019 | 4 | 0 |
-| macOS, Python 3.11 | 1018 | 5 | 0 |
-| Windows, Python 3.11 with test log cleanup | 1018 | 5 | 0 |
+Local RC.1 results using the same fixture archive and test runner follow.
+Skipped cases are upstream skips. External cases excluded on Windows are
+counted separately.
 
-On Windows the three upstream `TestLogging` cases pass their assertions,
-then try to delete a file while their own logging handlers still have it
-open. Running them unchanged yields three teardown errors. Our test runner
-loads [close_test_log.py](../.github/compat/close_test_log.py) with pytest's
-`-p` option to close just those handlers before teardown. The installed
-package never changes application logging. The Windows comparison commands
-used samtools and bcftools through WSL. The Python extension ran natively.
+| Platform | Passed | Skipped | External cases excluded | Failed |
+|---|---:|---:|---:|---:|
+| Linux, Python 3.10 | 1019 | 4 | 0 | 0 |
+| Windows, Python 3.11 | 1006 | 3 | 14 | 0 |
 
-The [macOS workflow](../.github/workflows/pysam-compat.yml) verifies the
-upstream archive and tests a wheel built from the current commit.
-Single-threaded CRAM performance depends on the compression codecs, read
-lengths and reference access. A zero-span CRAM slice is searchable at its
-start in rubam even when pysam would skip it.
+The native group runs with `RUBAM_NATIVE_ONLY=1` and an empty tool
+search path. The workflow checks the split of all 1023 cases and fails
+if more than three native or two external cases are skipped. The 14
+external cases run separately on Linux and macOS. A second Windows run
+with external commands available through WSL passed 1018 tests with
+5 upstream skips.
+The installed Python extension ran natively. The macOS check for this
+candidate still needs a hosted runner.
+
+On Windows the three `TestLogging` cases leave a file handler open at
+teardown. Only that group loads [close_test_log.py](../.github/compat/close_test_log.py)
+to close the handlers created by the tests. The package leaves application
+logging alone. Linux uses Python stream capture to avoid interference
+with tests that operate on file descriptors.
+
+## CRAM reader contracts
+
+`rubam.AlignmentFile` reads versions 3.0 and 3.1. The
+`rubam.compat.pysam.AlignmentFile` interface also writes CRAM. Pass an
+indexed FASTA as `reference_filename` when reading an external-reference
+file. Self-contained files can use embedded bases or no reference.
+
+- The main reader expects the caller to supply an external reference.
+  The compatibility reader can also resolve it through the header URI
+  or a local reference cache. For a multi-reference slice, the main reader
+  can require all referenced contigs to decode the slice. An indexed
+  compatibility query can restrict reference loading to the selected contig.
+- With default fields, `count()` and `find_introns()` in the compatibility
+  reader validate required references before returning a result. A stored
+  MD5 mismatch raises `OSError` unless checking was explicitly disabled.
+  Slices without a reference digest, including multi-reference slices,
+  cannot establish that the supplied bases match the original reference.
+- An indexed query includes a placed, fully clipped read at its position.
+  Its overlap spans one position and it contributes no aligned bases to
+  depth. The main reader rejects malformed CRAI entries with a missing
+  start or a zero span. The compatibility reader searches a zero-span
+  entry at its start, even if pysam would skip it.
+- `count(until_eof=True)` on the compatibility handle consumes the
+  remaining stream. A subsequent sequential read sees EOF. An indexed
+  request can still seek. The main reader uses `fetch(until_eof=True)`
+  for sequential access and takes a contig for `count()`.
+
+The [cross-reader tests](../tests/test_cram_interfaces.py) exercise
+single- and multi-slice containers, clipped and placed reads, long reads,
+missing and incorrect references, and EOF after partial iteration.
+Single-threaded performance depends on codecs, read lengths and reference
+access. Measure the thread count on representative data.
 
 ## Coordinates and file lifetime
 
@@ -341,7 +380,7 @@ Throughput depends on contig balance, storage and record complexity.
 
 ## Native tools and limits
 
-- In 0.6.0-alpha.3 the wheel runs [selected bcftools commands](bcftools_compatibility.md#pysam-command-dispatch)
+- In 0.6.0-rc.1 the wheel runs [selected bcftools commands](bcftools_compatibility.md#pysam-command-dispatch)
   through `rubam.compat.pysam`. Use `native_only=True` for one call or
   `RUBAM_NATIVE_ONLY=1` for the process. `rubam doctor` lists support for
   `index`, `query` and `view` alongside the samtools commands.
@@ -380,8 +419,10 @@ Throughput depends on contig balance, storage and record complexity.
   including for files with an embedded reference. Without a FASTA these
   two derived tags may differ from htslib defaults.
   Codec support outside these fixtures remains experimental.
-  Only versions 3.0 and 3.1 are accepted. CRAM writing and virtual-offset
-  seek/tell remain unsupported. Indexed CRAM `fetch` owns an independent
+  The main `rubam.AlignmentFile` reader accepts versions 3.0 and 3.1.
+  It does not support CRAM writing or virtual-offset seek/tell. Use
+  `rubam.compat.pysam.AlignmentFile` for CRAM writing.
+  Indexed CRAM `fetch` owns an independent
   reader that remains usable after the parent file closes. It holds a
   query plan and decodes one container at a time. A later damaged slice
   can raise an error during iteration. Always consume the iterator before

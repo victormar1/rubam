@@ -6,6 +6,18 @@ versioning follows [SemVer](https://semver.org/) starting at v0.3.0.
 
 ## [Unreleased]
 
+### 0.6.0-rc.1
+
+- Check required CRAM references during `rubam.compat.pysam` counts and
+  intron searches. Previously these operations could return results even
+  when full reads failed due to a missing FASTA or a slice checksum mismatch.
+- Exercise CRAM 3.0 and 3.1 through both Python readers, including long
+  reads, fully clipped alignments, multi-reference slices, region boundaries
+  and sequential reads after a count.
+- Test the upstream pysam 0.24.1 Python API on Linux, macOS and Windows in
+  CI. Report native cases, external command cases and Windows logging
+  cleanup separately for each platform.
+
 ### 0.6.0-alpha.3
 
 - Run local `index`, `query` and simple `view` calls through the Rust

@@ -792,7 +792,7 @@ impl IteratorRow {
                         // remaining records are still readable through the original file.
                         let positions_only = brief && !matches!(rows.mode, Mode::Head(_));
                         reader.set_detail(if positions_only {
-                            Detail::Places
+                            Detail::CheckedPlaces
                         } else {
                             Detail::All
                         });
