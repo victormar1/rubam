@@ -1,4 +1,4 @@
-# Native commands in 0.5.0-rc.1
+# Native commands in 0.5.0
 
 An unknown option or value is an error with exit code 2.
 

@@ -6,6 +6,33 @@ versioning follows [SemVer](https://semver.org/) starting at v0.3.0.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-26
+
+`rubam.compat.pysam` brings the Python API of pysam 0.24.1 to Linux, macOS
+and Windows. Install with `pip install -U rubam` and use
+`from rubam.compat import pysam`. Existing rubam imports keep their behavior.
+
+### Improvements since the release candidate
+
+- Failed opens release file handles even when an exception traceback stays
+  alive. Windows preserves broken pipe errors when a reader exits early.
+- Indexed CRAM queries include a placed record at its starting position even
+  when its slice has zero reference span. Reading after a partial `head`
+  keeps the rest of the CRAM slice available. Explicit FASTA indexes are
+  honored without creating another index next to the reference.
+- The single-threaded CRAM reader reuses slice storage. Decoding bit fields
+  and restoring missing MD and NM tags require less copying.
+- The upstream Python API tests now run on macOS in CI. The
+  [validation notes](https://github.com/victormar1/rubam/blob/v0.5.0/docs/alpha.md#pysam-compatibility-checks)
+  cover the test scope and Windows log cleanup.
+
+### Scope
+
+The compatibility layer supports writing CRAM 2.1, 3.0 and 3.1. Cython
+`cimport pysam`, remote writes and CRAM 1 writing remain unsupported.
+Some commands still require external samtools or bcftools. See the
+[command list](https://github.com/victormar1/rubam/blob/v0.5.0/README.md#use-it-as-pysam).
+
 ## [0.5.0-rc.1] - 2026-12-24
 
 Use rubam in place of pysam, on Windows too. This is a release candidate:

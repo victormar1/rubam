@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "rubam"
-version = "0.5.0rc1"
+version = "0.5.0"
 authors = [
     { name = "Victor Marin" }
 ]

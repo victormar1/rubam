@@ -80,7 +80,7 @@ All numbers are best-of-3 wall-clock on the datasets named in each table heading
 
 ```toml
 [dependencies]
-rubam = "0.4.1"
+rubam = "0.5.0"
 ```
 
 …and use the pure-Rust types directly (no Python, no pyo3):
@@ -177,12 +177,11 @@ rubam depth sample.bam chr1 1000000 1001000 -n 12 -Q 20 -q 20 > depth.tsv
 
 ## Use it as pysam
 
-`rubam.compat.pysam` has the names, arguments, results and messages of pysam
-0.24.1, on Windows too. The rest of `rubam` keeps its own API. It is in the
-release candidate of 0.5, which `pip install rubam` does not select:
+Starting with 0.5.0, `rubam.compat.pysam` implements the Python interface of
+pysam 0.24.1 on Linux, macOS and Windows. The rest of `rubam` keeps its own API.
 
 ```sh
-pip install rubam==0.5.0rc1
+pip install "rubam>=0.5.0"
 ```
 
 ```python

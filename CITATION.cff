@@ -8,8 +8,8 @@ type: software
 authors:
   - given-names: Victor
     family-names: Marin
-version: 0.5.0-rc.1
-date-released: 2026-12-24
+version: 0.5.0
+date-released: 2026-12-26
 license: MIT
 repository-code: "https://github.com/victormar1/rubam"
 url: "https://github.com/victormar1/rubam"

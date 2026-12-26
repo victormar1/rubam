@@ -1,8 +1,34 @@
-# rubam 0.5.0-rc.1
+# rubam 0.5.0
 
-The Python package is version `0.5.0rc1`. The Rust crate and the native extension
-write the same version `0.5.0-rc.1`.
+The Python package, Rust crate and native extension share version `0.5.0`.
 Check the loaded extension with `rubam.__version__`.
+
+## pysam compatibility checks
+
+For 0.5.0 we ran the Python API tests from pysam 0.24.1 with
+`rubam.compat.install_as_pysam()`. These include the command wrappers and
+the four tests in `test_samtools_python.py`. The Cython compilation, linking
+and upstream type stub tests are outside this scope.
+
+| Platform | Passed | Skipped by upstream | Errors |
+|---|---:|---:|---:|
+| Linux, Python 3.10 | 1019 | 4 | 0 |
+| macOS, Python 3.11 | 1018 | 5 | 0 |
+| Windows, Python 3.11 with test log cleanup | 1018 | 5 | 0 |
+
+On Windows the three upstream `TestLogging` cases pass their assertions,
+then try to delete a file while their own logging handlers still have it
+open. Running them unchanged yields three teardown errors. Our test runner
+loads [close_test_log.py](../.github/compat/close_test_log.py) with pytest's
+`-p` option to close just those handlers before teardown. The installed
+package never changes application logging. The Windows comparison commands
+used samtools and bcftools through WSL. The Python extension ran natively.
+
+The [macOS workflow](../.github/workflows/pysam-compat.yml) verifies the
+upstream archive and tests a wheel built from the current commit.
+Single-threaded CRAM performance depends on the compression codecs, read
+lengths and reference access. A zero-span CRAM slice is searchable at its
+start in rubam even when pysam would skip it.
 
 ## Coordinates and file lifetime
 
