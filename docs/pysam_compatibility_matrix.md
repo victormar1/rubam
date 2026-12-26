@@ -1,6 +1,6 @@
 # rubam ↔ pysam compatibility matrix
 
-**0.5.0** · See [verified behavior and limits](alpha.md).
+**0.6.0-alpha.1** · See [verified behavior and limits](alpha.md).
 This page is about the classes of `rubam` itself. `rubam.compat.pysam` has the
 [Python interface of pysam](../README.md#use-it-as-pysam).
 The matrix describes the subset tested by this repository. Historical rows
@@ -104,7 +104,7 @@ Status legend:
 |---|---|---|---|
 | `VariantFile(path)` | full | yes | ordinary gzip supports sequential access. Reads `.vcf`, `.vcf.gz`, `.bcf` |
 | `__iter__()` | full | yes | iterates `VariantRecord` |
-| `fetch(contig, start, end)` | **partial** | yes | indexed VCF/BCF (`.tbi`/`.csi`) only |
+| `fetch(contig, start, end)` | **partial** | yes | [Independent streaming VCF/BCF queries](alpha.md#streaming-indexed-variants). Decoding errors can occur during iteration |
 | `seek` / `tell` / `reset` | partial | yes | uncompressed offsets for plain and gzip VCF, virtual offsets for BGZF and BCF |
 | `index()` | partial | yes | TBI or CSI on disk for BGZF VCF, CSI for BCF |
 | `subset_samples` / `drop_samples` | partial | yes | reader only, before iteration. See the [projection policy](alpha.md) |

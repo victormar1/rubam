@@ -1,7 +1,7 @@
-# rubam 0.5.0
+# rubam 0.6.0-alpha.1
 
-The Python package, Rust crate and native extension share version `0.5.0`.
-Check the loaded extension with `rubam.__version__`.
+The Python distribution uses `0.6.0a1`. The native extension and Rust
+crate use `0.6.0-alpha.1`. Run `rubam doctor` to check that the versions match.
 
 ## pysam compatibility checks
 
@@ -44,6 +44,73 @@ names absent from the source header. The original header stays unchanged.
 The VCF parser uses the reserved integer type for undeclared INFO/END
 when decoding records and building indexes. Explicit definitions take
 precedence. BCF still requires its header dictionary. Close writers explicitly or use `with`.
+
+## Streaming indexed variants
+
+In 0.6.0-alpha.1, `rubam.VariantFile.fetch` (zero-based, end-exclusive) and
+`fetch_1based` (one-based, inclusive) return an independent streaming
+iterator for BGZF VCF with TBI or CSI and for BCF with CSI. Calling either
+method leaves the sequential cursor unchanged. Choose samples before the
+first successful query or sequential iteration, even if the query is empty.
+
+```python
+import rubam
+
+with rubam.VariantFile("input.vcf.gz") as source:
+    query = source.fetch("chr1", 99, 200)
+
+# The query owns its reader and survives the parent closing.
+try:
+    first = next(query, None)
+finally:
+    query.close()
+```
+
+The iterator releases its file on exhaustion, error or explicit close. Close
+it when stopping early, especially before replacing files on Windows. Returned
+records remain valid. Give each concurrent consumer a separate query and
+reopen the source in child processes. Each active query retains the header,
+the selected index chunks and decoding buffers. Memory also depends on the
+size of a record and on any results the caller retains. `list(query)` still
+accumulates all matches.
+
+Argument and index setup errors are raised when calling the method.
+**Decoding and sample selection can fail after valid records have been
+delivered.** Consume the iterator to completion before treating the result
+as complete. A failed iterator raises `OSError` on subsequent reads. Create a
+new query to retry. An index older than its input triggers a `RuntimeWarning`.
+Rebuild it before relying on the result. Checks on timestamps, sizes, headers
+and offsets cannot detect every missing or mismatched index entry. Keep both
+files unchanged throughout the read.
+
+### Export a region safely
+
+```python
+with rubam.VariantFile("input.vcf.gz") as source:
+    source.subset_samples(["sample_b", "sample_a"])
+    count = source.export_region("chr1", 99, 200, "region.vcf.gz")
+```
+
+`export_region` uses the same overlap rules and coordinates as `fetch`.
+It writes the selected header and records to a temporary file beside the
+destination. It closes and syncs the output before publishing it under the
+requested name. An empty result writes the header and returns zero. The
+suffix selects plain VCF (`.vcf`), BGZF VCF (`.vcf.gz` or `.vcf.bgz`) or
+BCF (`.bcf`). A BCF needs complete header dictionaries. Build the result's
+index separately. A failed export leaves the option to select samples open
+if no earlier read or query has started.
+
+The method refuses an older input index, an existing destination or an
+existing destination index. A late read or write error leaves no partial
+export under the destination name. On Unix filesystems that enforce file
+permissions, only the owner can read the newly exported file by default.
+Sample selection alone does not anonymize the output.
+
+The general-purpose `VariantFile` writer still opens its destination
+immediately. A loop copying records to it can leave a partial file with a
+valid BGZF end marker after an exception. Use `export_region` for direct
+regional exports. For custom transformations, write to a temporary path
+and publish only after iteration and writer finalization both succeed.
 
 ## Selecting and checking variants
 
@@ -257,9 +324,9 @@ Throughput depends on contig balance, storage and record complexity.
   reader that remains usable after the parent file closes. It holds a
   query plan and decodes one container at a time. A later damaged slice
   can raise an error during iteration. Always consume the iterator before
-  treating its results as complete. Indexed variant queries still buffer
-  returned records. Retained BAM and CRAM reads share an immutable header
-  within each iterator. Count and coverage consume records as they are decoded.
+  treating its results as complete. Retained BAM and CRAM reads share an
+  immutable header within each iterator. Count and coverage consume records
+  as they are decoded.
 - `FastxFile` detects gzip and BGZF by content. FASTQ sequences and
   qualities may wrap onto multiple lines. Short or extra qualities raise
   an error. Memory use scales with the largest record.

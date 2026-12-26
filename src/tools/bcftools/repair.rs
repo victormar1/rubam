@@ -277,20 +277,7 @@ pub fn repair_native(input: &Path, output: &Path, latin1_metadata: bool) -> io::
             "expected a .vcf.gz destination",
         ));
     }
-    for suffix in ["", ".tbi", ".csi"] {
-        let mut path = output.as_os_str().to_owned();
-        path.push(suffix);
-        match std::fs::symlink_metadata(path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e),
-            Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "destination or index exists",
-                ))
-            }
-        }
-    }
+    super::io::check_new_output(output)?;
     let mut counts = Counts::new();
     let mut src = open(input)?;
     let raw = read_metadata(&mut src, latin1_metadata, &mut counts)?;

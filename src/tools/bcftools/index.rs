@@ -37,17 +37,13 @@ fn detect_format(path: &Path) -> io::Result<InputKind> {
             return Ok(InputKind::Bcf);
         }
     }
-    // VCF.gz: name ends in ".vcf.gz"
-    if path
-        .to_string_lossy()
-        .to_ascii_lowercase()
-        .ends_with(".vcf.gz")
-    {
+    let name = path.to_string_lossy().to_ascii_lowercase();
+    if name.ends_with(".vcf.gz") || name.ends_with(".vcf.bgz") {
         return Ok(InputKind::VcfGz);
     }
     Err(io::Error::new(
         io::ErrorKind::InvalidInput,
-        "input must be .vcf.gz or .bcf for indexing",
+        "input must be .vcf.gz, .vcf.bgz or .bcf for indexing",
     ))
 }
 

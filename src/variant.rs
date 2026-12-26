@@ -2,12 +2,13 @@
 //! `noodles-bcf`, with a streaming iterator and an indexed query path.
 
 use crate::tools::bcftools::io::{
-    decode_value, encode_value, indexed_end, variant_end, OutputFormat, Percent, Writer,
+    decode_value, encode_value, variant_end, OutputFormat, Percent, Writer,
 };
 use crate::tools::bcftools::repair;
+mod indexed;
 mod parallel;
 mod text;
-use std::cell::RefCell;
+pub use indexed::VariantFileFetchIter;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::sync::{
@@ -18,8 +19,6 @@ use std::sync::{
 use crate::tools::bcftools::view::Projection;
 use noodles::bcf;
 use noodles::bgzf;
-use noodles::csi::{self, BinningIndex};
-use noodles::tabix;
 use noodles::vcf;
 use noodles::vcf::header::record::value::map::info::{Number, Type};
 use noodles::vcf::variant::record::samples::series::Value;
@@ -93,9 +92,9 @@ pub struct VariantFile {
     mode: String,
     inner: Mutex<Option<VariantIo>>,
     compression: &'static str,
-    header: Option<vcf::Header>,
+    header: Arc<vcf::Header>,
     closed: AtomicBool,
-    projection: Option<Projection>,
+    projection: Option<Arc<Projection>>,
     started: AtomicBool,
     threads: usize,
 }
@@ -153,12 +152,10 @@ impl VariantFile {
     }
 
     #[getter]
-    fn header(&self) -> PyResult<VariantHeader> {
-        let h = self
-            .header
-            .as_ref()
-            .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-        Ok(VariantHeader { inner: h.clone() })
+    fn header(&self) -> VariantHeader {
+        VariantHeader {
+            inner: (*self.header).clone(),
+        }
     }
 
     /// Counts of compatibility changes applied to the input VCF header.
@@ -221,17 +218,14 @@ impl VariantFile {
         Ok(VariantFileIter {
             source,
             inner,
-            header: Arc::new(slf.header()?.inner),
+            header: slf.header.clone(),
             projection: slf.projection.clone(),
         })
     }
 
     /// Write a single `VariantRecord` to the file (write modes only).
     fn write(&self, record: &VariantRecord) -> PyResult<()> {
-        let header = self
-            .header
-            .as_ref()
-            .ok_or_else(|| PyIOError::new_err("file is closed"))?;
+        let header = &self.header;
         if !record
             .header
             .sample_names()
@@ -255,14 +249,22 @@ impl VariantFile {
         }
     }
 
-    /// Zero-based, half-open. Use fetch_1based for the older inclusive convention.
-    fn fetch(&self, contig: &str, start: usize, end: usize) -> PyResult<VariantFileFetchIter> {
+    /// Stream a zero-based, half-open interval using an independent reader.
+    /// Data errors surface during iteration. Use fetch_1based for inclusive positions.
+    fn fetch(
+        &self,
+        py: Python<'_>,
+        contig: &str,
+        start: usize,
+        end: usize,
+    ) -> PyResult<VariantFileFetchIter> {
         self.ensure_reader()?;
-        self.query_interval(contig, start, end)
+        self.query_interval(py, contig, start, end)
     }
 
     fn fetch_1based(
         &self,
+        py: Python<'_>,
         contig: &str,
         start: usize,
         end: usize,
@@ -271,82 +273,7 @@ impl VariantFile {
         if start == 0 || end < start {
             return Err(PyValueError::new_err("require 1 <= start <= end"));
         }
-        self.query_interval(contig, start - 1, end)
-    }
-}
-impl VariantFile {
-    fn query_interval(
-        &self,
-        contig: &str,
-        start: usize,
-        end: usize,
-    ) -> PyResult<VariantFileFetchIter> {
-        if self.ordinary_gzip() {
-            return Err(PyIOError::new_err(
-                "indexed fetch requires canonical BGZF, use repair_vcf and build an index",
-            ));
-        }
-        self.started.store(true, Ordering::Relaxed);
-        let header = self.header()?.inner;
-        let index: Box<dyn BinningIndex> = if self.is_bcf() {
-            Box::new(csi::fs::read(format!("{}.csi", self.path))?)
-        } else {
-            let tbi = format!("{}.tbi", self.path);
-            if std::path::Path::new(&tbi).try_exists()? {
-                Box::new(tabix::fs::read(tbi)?)
-            } else {
-                Box::new(csi::fs::read(format!("{}.csi", self.path))?)
-            }
-        };
-        // VCF contig declarations are optional. A Tabix index can supply
-        // a missing name, but cannot supply a sequence length. BCF record
-        // IDs always require the actual header dictionary.
-        let id = if self.is_bcf() {
-            header.string_maps().contigs().get_index_of(contig)
-        } else {
-            index
-                .header()
-                .and_then(|h| h.reference_sequence_names().get_index_of(contig.as_bytes()))
-        };
-        if !header.contigs().contains_key(contig) && (self.is_bcf() || id.is_none()) {
-            return Err(PyValueError::new_err("contig not in header or index"));
-        }
-        let mut records = Vec::new();
-        // A declared contig without any record is absent from a Tabix index.
-        // Records can lie past the declared length, never past the index
-        let last = 1 << (index.min_shift() + 3 * index.depth());
-        if let (Some(id), Some((a, b))) = (id, crate::common::interval(start, end, Some(last))?) {
-            let (first, last) = (crate::common::position(a)?, crate::common::position(b)?);
-            let mut chunks = crate::common::Chunks::new(index.query(id, (first..=last).into())?);
-            let (mut reader, source, _) = Source::open(&self.path)?;
-            let source = reader.record_types(source);
-            if let Some(p) = &self.projection {
-                p.check(&source)?;
-            }
-            while reader.next_chunk(&mut chunks)? {
-                let mut record = RecordBuf::default();
-                if reader.read(&source, &mut record)? == 0 {
-                    break;
-                }
-                if record.reference_sequence_name() != contig {
-                    continue;
-                }
-                if record.variant_start().is_some_and(|start| start > last) {
-                    break;
-                }
-                if indexed_end(&source, &record)? < first {
-                    continue;
-                }
-                if let Some(p) = &self.projection {
-                    p.apply(&mut record)?;
-                }
-                records.push(record);
-            }
-        }
-        Ok(VariantFileFetchIter {
-            records: RefCell::new(records.into_iter()),
-            header: Arc::new(header),
-        })
+        self.query_interval(py, contig, start - 1, end)
     }
 }
 
@@ -386,7 +313,7 @@ impl VariantFile {
             mode: "r".into(),
             compression,
             inner: Mutex::new(Some(VariantIo::Reader(Arc::new(Mutex::new(stream))))),
-            header: Some(header),
+            header: Arc::new(header),
             closed: AtomicBool::new(false),
             projection: None,
             started: AtomicBool::new(false),
@@ -422,7 +349,7 @@ impl VariantFile {
                 "BGZF"
             },
             inner: Mutex::new(Some(VariantIo::Writer(Box::new(writer)))),
-            header: Some(header),
+            header: Arc::new(header),
             closed: AtomicBool::new(false),
             projection: None,
             started: AtomicBool::new(false),
@@ -481,11 +408,11 @@ impl VariantFile {
     fn is_cram(&self) -> bool {
         false
     }
-    /// pysam `is_vcf` — True if path ends with .vcf or .vcf.gz.
+    /// pysam `is_vcf` — True for .vcf, .vcf.gz and .vcf.bgz paths.
     #[getter]
     fn is_vcf(&self) -> bool {
         let p = self.path.to_ascii_lowercase();
-        p.ends_with(".vcf") || p.ends_with(".vcf.gz")
+        p.ends_with(".vcf") || p.ends_with(".vcf.gz") || p.ends_with(".vcf.bgz")
     }
     /// pysam `is_bcf` — True if path ends with .bcf.
     #[getter]
@@ -505,7 +432,7 @@ impl VariantFile {
     #[getter]
     fn format(&self) -> &'static str {
         let p = self.path.to_ascii_lowercase();
-        if p.ends_with(".vcf.gz") {
+        if p.ends_with(".vcf.gz") || p.ends_with(".vcf.bgz") {
             "VCF.gz"
         } else if p.ends_with(".vcf") {
             "VCF"
@@ -554,7 +481,7 @@ impl VariantFile {
     /// Count unstructured or custom header entries without returning their contents.
     #[getter]
     fn metadata_groups(&self) -> PyResult<usize> {
-        Ok(self.header()?.inner.other_records().len())
+        Ok(self.header.other_records().len())
     }
 
     fn flush(&self) -> PyResult<()> {
@@ -729,7 +656,7 @@ impl Source {
 #[pyclass]
 pub struct VariantFileIter {
     source: vcf::Header,
-    projection: Option<Projection>,
+    projection: Option<Arc<Projection>>,
     inner: Stream,
     header: Arc<vcf::Header>,
 }
@@ -801,31 +728,6 @@ impl VariantFileIter {
             inner: Arc::new(record),
             header: self.header.clone(),
         }))
-    }
-}
-
-/// Eagerly-buffered iterator returned by `VariantFile.fetch`.
-///
-/// Holds an owned `Vec<vcf::variant::RecordBuf>` to avoid lifetime entanglement with the
-/// IndexedReader (mirrors the BAM-side `AlignmentFileFetchIter`).
-#[pyclass(unsendable)]
-pub struct VariantFileFetchIter {
-    records: RefCell<std::vec::IntoIter<vcf::variant::RecordBuf>>,
-    header: Arc<vcf::Header>,
-}
-
-#[pymethods]
-impl VariantFileFetchIter {
-    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
-        slf
-    }
-
-    fn __next__(&self) -> Option<VariantRecord> {
-        self.records.borrow_mut().next().map(|rec| VariantRecord {
-            recycle: None,
-            inner: Arc::new(rec),
-            header: self.header.clone(),
-        })
     }
 }
 
@@ -2054,9 +1956,6 @@ impl VariantFile {
         id: Option<&str>,
         qual: Option<f32>,
     ) -> PyResult<VariantRecord> {
-        let hdr = self.header.clone().ok_or_else(|| {
-            PyValueError::new_err("VariantFile has no header to bind the new record to")
-        })?;
         let mut rec = vcf::variant::RecordBuf::default();
         if let Some(c) = contig {
             *rec.reference_sequence_name_mut() = c.to_string();
@@ -2096,7 +1995,7 @@ impl VariantFile {
         Ok(VariantRecord {
             recycle: None,
             inner: Arc::new(rec),
-            header: Arc::new(hdr),
+            header: self.header.clone(),
         })
     }
 
@@ -2106,12 +2005,9 @@ impl VariantFile {
         if self.started.load(Ordering::Relaxed) || self.projection.is_some() {
             return Err(PyValueError::new_err("select samples once, before reading"));
         }
-        let h = self
-            .header
-            .as_mut()
-            .ok_or_else(|| PyValueError::new_err("file is closed"))?;
-        self.projection =
-            Some(Projection::new(h, &samples).map_err(|e| PyValueError::new_err(e.to_string()))?);
+        let projection = Projection::new(Arc::make_mut(&mut self.header), &samples)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        self.projection = Some(Arc::new(projection));
         Ok(())
     }
     fn drop_samples(&mut self) -> PyResult<()> {
@@ -2165,15 +2061,8 @@ impl VariantFile {
         let mut f = Self::open_read(&self.path)?;
         f.threads = self.threads;
         if let Some(p) = &self.projection {
-            p.check(&f.header()?.inner)?;
-            f.subset_samples(
-                self.header()?
-                    .inner
-                    .sample_names()
-                    .iter()
-                    .cloned()
-                    .collect(),
-            )?;
+            p.check(&f.header)?;
+            f.subset_samples(self.header.sample_names().iter().cloned().collect())?;
         }
         Ok(f)
     }
@@ -2212,29 +2101,20 @@ impl VariantFile {
     }
     /// pysam `get_tid(name)` — contig index by name; -1 if unknown.
     fn get_tid(&self, name: &str) -> i64 {
-        match &self.header {
-            Some(h) => h
-                .contigs()
-                .keys()
-                .position(|n| n == name)
-                .map(|i| i as i64)
-                .unwrap_or(-1),
-            None => -1,
-        }
+        self.header
+            .contigs()
+            .get_index_of(name)
+            .map_or(-1, |i| i as i64)
     }
     /// pysam `get_reference_name(rid)` — contig name by index.
     fn get_reference_name(&self, rid: usize) -> PyResult<String> {
-        match &self.header {
-            Some(h) => h
-                .contigs()
-                .keys()
-                .nth(rid)
-                .map(|k: &String| k.clone())
-                .ok_or_else(|| {
-                    pyo3::exceptions::PyIndexError::new_err(format!("rid {rid} out of range"))
-                }),
-            None => Err(PyIOError::new_err("no header available")),
-        }
+        self.header
+            .contigs()
+            .get_index(rid)
+            .map(|(name, _)| name.clone())
+            .ok_or_else(|| {
+                pyo3::exceptions::PyIndexError::new_err(format!("rid {rid} out of range"))
+            })
     }
     /// pysam `is_valid_reference_name(name)`.
     fn is_valid_reference_name(&self, name: &str) -> bool {
@@ -2245,10 +2125,7 @@ impl VariantFile {
         if rid < 0 {
             return false;
         }
-        match &self.header {
-            Some(h) => (rid as usize) < h.contigs().len(),
-            None => false,
-        }
+        (rid as usize) < self.header.contigs().len()
     }
     /// pysam `open(path, mode='r', ...)` — classmethod wrapper around `__new__`.
     /// For symmetry we provide it on the instance too (pysam exposes both forms).

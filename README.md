@@ -199,6 +199,14 @@ install_as_pysam()
 | `save_stdout=` | Also gets what `sort`, `view` or `faidx` write to `-`. pysam 0.24.1 leaves the file empty |
 | Not covered | `cimport pysam` from Cython, writing to a remote file, writing CRAM 1 |
 
+## 0.6.0-alpha.1 preview
+
+In this development version, indexed VCF and BCF queries in
+`rubam.VariantFile` stream records as you iterate. Catch errors around the
+entire loop. To write a region to a new file, use `export_region`, which
+publishes the output after a successful read and write.
+See [streaming queries and regional exports](docs/alpha.md#streaming-indexed-variants).
+
 ## Features
 
 ### Stable (v0.1)

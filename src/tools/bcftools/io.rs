@@ -512,6 +512,25 @@ impl<W: Write> Writer<W> {
     }
 }
 
+/// Never overwrite a destination or leave a stale index next to new data.
+pub(crate) fn check_new_output(output: &Path) -> io::Result<()> {
+    for suffix in ["", ".tbi", ".csi"] {
+        let mut path = output.as_os_str().to_owned();
+        path.push(suffix);
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "destination or index exists",
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Write records, after a header if any, to a file exposed only once complete.
 pub(super) fn write_file<T>(
     inputs: &[&str],

@@ -6,6 +6,18 @@ versioning follows [SemVer](https://semver.org/) starting at v0.3.0.
 
 ## [Unreleased]
 
+### 0.6.0-alpha.1
+
+- Stream indexed VCF and BCF regions in `rubam.VariantFile.fetch` and
+  `fetch_1based`. Queries have independent cursors and an explicit `close()`.
+- **Migration**. Handle errors around the entire iteration. A decoding error
+  can now follow valid records and persists on the failed iterator. The
+  sequential cursor and other queries remain usable.
+- Add `VariantFile.export_region(contig, start, end, output)` for exports to
+  new files. A failed query cannot publish a valid-looking partial result.
+- Reject inconsistent index chunks and changed sample order. An older
+  index triggers a warning during reads and prevents regional exports.
+
 ## [0.5.0] - 2026-12-26
 
 `rubam.compat.pysam` brings the Python API of pysam 0.24.1 to Linux, macOS
