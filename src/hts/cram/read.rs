@@ -399,7 +399,12 @@ impl CramReader {
             }
             match self.next_slice() {
                 Ok(Some(slice)) => (self.pending.current, self.pending.next) = (slice, 0),
-                Ok(None) => return Ok(false),
+                Ok(None) => {
+                    // A count may have decoded only positions. Once consumed,
+                    // that slice must not make a subsequent full read fail.
+                    self.stop();
+                    return Ok(false);
+                }
                 Err(e) => {
                     if e.kind() != io::ErrorKind::UnexpectedEof {
                         error!("cram_next_slice", "{e}");

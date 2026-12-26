@@ -102,6 +102,28 @@ def described(module, path, fasta):
     return seen
 
 
+def test_zero_span_cram_written_by_pysam(tmp_path):
+    # htslib can write a zero span for an entirely clipped read. The
+    # indexed lookup should agree with the position in the sequential scan.
+    ref = str(tmp_path / "short.fa")
+    (tmp_path / "short.fa").write_bytes(b">chr1\n" + b"A" * 100 + b"\n")
+    real.faidx(ref)
+    path = str(tmp_path / "short.cram")
+    with real.AlignmentFile(
+        path, "wc", reference_names=["chr1"], reference_lengths=[100],
+        reference_filename=ref, format_options=[b"seqs_per_slice=1"],
+    ) as out:
+        for line in [
+            "clip\t0\tchr1\t31\t60\t4S\t*\t0\t0\tAAAA\tIIII",
+            "next\t0\tchr1\t50\t60\t4M\t*\t0\t0\tAAAA\tIIII",
+        ]:
+            out.write(real.AlignedSegment.fromstring(line, out.header))
+    real.index(path)
+    with ours.AlignmentFile(path, reference_filename=ref) as file:
+        assert [r.query_name for r in file.fetch("chr1", 30, 31)] == ["clip"]
+        assert not list(file.fetch("chr1", 31, 32))
+
+
 @pytest.mark.parametrize("kind", ["bam", "cram"])
 def test_alignments_are_the_same(files, kind):
     sam, fasta, folder = files

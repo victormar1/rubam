@@ -816,6 +816,9 @@ impl Encoder<'_> {
         columns[Series::FN as usize].integer(count);
         md.end_matches();
         let mismatches = md.count;
+        // Match Record::end even when the entire read is clipped or inserted.
+        // Its position must remain inside both the slice and container spans.
+        let at = at.max(record.pos + 1);
         let end = window.map_or(at, |window| at.min(window.length));
         self.bases = bases;
         self.md = text;

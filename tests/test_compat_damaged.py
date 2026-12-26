@@ -209,17 +209,29 @@ def test_cram_partial_head_keeps_the_rest_of_the_slice(tmp_path, threads):
     with pysam.AlignmentFile(path, threads=threads) as file:
         assert not file.find_introns(file.head(2, multiple_iterators=False))
         assert [read.to_string() for read in file] == reads[2:]
+    with pysam.AlignmentFile(path, threads=threads) as file:
+        assert file.count(until_eof=True) == len(reads)
+        assert next(file, None) is None
+        assert list(file) == []
 
 
 @pytest.mark.parametrize("threads", [1, 3])
-def test_cram_fetch_at_a_zero_span_slice(tmp_path, threads):
+@pytest.mark.parametrize("per_slice, per_container", [(1, 1), (1, 2), (2, 1)])
+def test_cram_fetch_at_a_zero_span_read(tmp_path, threads, per_slice, per_container):
     path = str(tmp_path / "placed.cram")
     reads = [
+        "first\t0\tchr1\t10\t60\t4M\t*\t0\t0\tACGT\tIIII",
         "clip\t0\tchr1\t31\t60\t4S\t*\t0\t0\tACGT\tIIII",
         "next\t0\tchr1\t50\t60\t4M\t*\t0\t0\tACGT\tIIII",
     ]
-    write(path, "wc", reads, [b"seqs_per_slice=1"])
+    write(path, "wc", reads, [
+        b"seqs_per_slice=%d" % per_slice,
+        b"slices_per_container=%d" % per_container,
+    ])
     pysam.index(path)
+    with gzip.open(path + ".crai", "rt") as index:
+        spans = [tuple(map(int, row.split()[1:3])) for row in index]
+    assert any(first <= 31 < first + span for first, span in spans)
     with pysam.AlignmentFile(path, threads=threads) as file:
         assert [r.query_name for r in file.fetch("chr1", 30, 31)] == ["clip"]
         assert not list(file.fetch("chr1", 31, 32))

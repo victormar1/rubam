@@ -16,10 +16,11 @@ and Windows. Install with `pip install -U rubam` and use
 
 - Failed opens release file handles even when an exception traceback stays
   alive. Windows preserves broken pipe errors when a reader exits early.
-- Indexed CRAM queries include a placed record at its starting position even
-  when its slice has zero reference span. Reading after a partial `head`
-  keeps the rest of the CRAM slice available. Explicit FASTA indexes are
-  honored without creating another index next to the reference.
+- CRAM indexes cover fully clipped reads at the ends of slices. Indexed
+  queries also find reads in zero-span slices. A partial `head` leaves the
+  rest of the slice readable, and a complete count now ends cleanly at EOF.
+- Opening a reference with an explicit FASTA index no longer creates another
+  index next to the reference.
 - The single-threaded CRAM reader reuses slice storage. Decoding bit fields
   and restoring missing MD and NM tags require less copying.
 - The upstream Python API tests now run on macOS in CI. The
