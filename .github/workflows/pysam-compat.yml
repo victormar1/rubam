@@ -1,0 +1,57 @@
+name: Upstream pysam API
+
+on:
+  push:
+    branches: [main, 'validation/**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: pysam 0.24.1 on macOS
+    runs-on: macos-latest
+    timeout-minutes: 20
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.11'
+      - uses: dtolnay/rust-toolchain@b3b07ba8b418998c39fb20f53e8b695cdcc8de1b # stable
+        with:
+          toolchain: stable
+
+      - name: Prepare the upstream test data
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o pysam.tgz https://github.com/pysam-developers/pysam/archive/refs/tags/v0.24.1.tar.gz
+          echo '78d65401f5dac1533167b20e8f697572a4aac5471fdca2abc699c6c8a101215b  pysam.tgz' | shasum -a 256 -c -
+          tar xzf pysam.tgz pysam-0.24.1/tests
+          brew install samtools bcftools htslib
+          for directory in pysam_data tabix_data cbcf_data; do
+            make -C "pysam-0.24.1/tests/$directory"
+          done
+
+      - name: Install the wheel built from this checkout
+        run: |
+          python -m pip install 'maturin>=1,<2' 'pytest>=8,<10'
+          maturin build --locked --release --out "$RUNNER_TEMP/wheels" --interpreter python
+          python -m pip install "$RUNNER_TEMP"/wheels/*.whl
+
+      - name: Run the unmodified Python API tests against rubam
+        run: |
+          mkdir -p "$RUNNER_TEMP/alias/pysam"
+          printf '%s\n' 'from rubam.compat import install_as_pysam' 'install_as_pysam()' > "$RUNNER_TEMP/alias/pysam/__init__.py"
+          export PYTHONPATH="$RUNNER_TEMP/alias"
+          cd "$RUNNER_TEMP/pysam-0.24.1/tests"
+          python -c 'import pysam, rubam.compat; assert pysam is rubam.compat.pysam'
+          # The Cython extension ABI and the upstream type stubs are outside the Python API.
+          python -m pytest -q -rs --tb=short --ignore=compile_test.py --ignore=linking_test.py --ignore=typechecking_test.py
