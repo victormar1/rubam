@@ -67,7 +67,11 @@ class FastaFile(_pysam.FastaCore):
 
     def __new__(cls, *args, **kwargs):
         self = super().__new__(cls)
-        self._open(*args, **kwargs)
+        try:
+            self._open(*args, **kwargs)
+        except BaseException:
+            self.close()
+            raise
         return self
 
     def __len__(self):
@@ -203,7 +207,11 @@ class FastxFile(_pysam.FastxCore):
 
     def __new__(cls, *args, **kwargs):
         self = super().__new__(cls)
-        self._open(*args, **kwargs)
+        try:
+            self._open(*args, **kwargs)
+        except BaseException:
+            self.close()
+            raise
         return self
 
     def _open(self, filename, persist=True):

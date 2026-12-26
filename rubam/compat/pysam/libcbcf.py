@@ -388,21 +388,24 @@ class VariantFile(HTSFile, _pysam.VariantStream):
         except OSError:
             raise ValueError("Cannot re-open htsfile") from None
 
-        # minimize overhead by reusing header and index.
-        vars._attach(
-            vars.htsfile,
-            self.header,
-            _display(self.filename),
-            self.drop_samples,
-            self.is_reading,
-            self.header_written,
-        )
+        try:
+            # minimize overhead by reusing header and index.
+            vars._attach(
+                vars.htsfile,
+                self.header,
+                _display(self.filename),
+                self.drop_samples,
+                self.is_reading,
+                self.header_written,
+            )
 
-        if self.htsfile.format == "BCF":
-            vars.seek(self.tell())
-        elif _pysam.read_variant_header(vars.htsfile) is None:
-            raise ValueError("Cannot create VariantHeader")
-
+            if self.htsfile.format == "BCF":
+                vars.seek(self.tell())
+            elif _pysam.read_variant_header(vars.htsfile) is None:
+                raise ValueError("Cannot create VariantHeader")
+        except BaseException:
+            vars._abort_open()
+            raise
         return vars
 
     def open(self, filename, mode="r",
@@ -471,6 +474,18 @@ class VariantFile(HTSFile, _pysam.VariantStream):
             index_filename = encode_filename(index_filename)
         self.index_filename = index_filename
 
+        try:
+            self._open_variant(filename, mode, index_filename, header, drop_samples, ignore_truncation)
+        except BaseException:
+            self._abort_open()
+            raise
+
+    def _abort_open(self):
+        self._index = None
+        self._attach()
+        super()._abort_open()
+
+    def _open_variant(self, filename, mode, index_filename, header, drop_samples, ignore_truncation):
         if mode.startswith(b"w"):
             # open file for writing
             if index_filename is not None:

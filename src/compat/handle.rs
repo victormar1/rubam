@@ -106,6 +106,9 @@ pub(super) fn from_python(error: PyErr) -> io::Error {
             .getattr("errno")
             .and_then(|v| v.extract::<i32>());
         let failure = match code {
+            // Python's EPIPE is 32 even on Windows, where raw OS error 32
+            // would mean a sharing violation.
+            Ok(32) => io::ErrorKind::BrokenPipe.into(),
             Ok(ESPIPE) => io::ErrorKind::Unsupported.into(),
             Ok(EAGAIN) => io::ErrorKind::WouldBlock.into(),
             Ok(code) if cfg!(unix) => io::Error::from_raw_os_error(code),
@@ -379,7 +382,11 @@ impl HtsHandle {
         let threads = usize::try_from(threads.0).unwrap_or(1);
         let text = name.to_string_lossy().into_owned();
         let options = Options {
-            prefix: text.rsplit('/').next().unwrap_or(&text).into(),
+            prefix: text
+                .rsplit(std::path::is_separator)
+                .next()
+                .unwrap_or(&text)
+                .into(),
             ..Options::default()
         };
         let by_name = stream.is_none();

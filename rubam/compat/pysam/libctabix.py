@@ -126,7 +126,11 @@ class TabixFile(HTSFile):
         self._parser = parser
         self._index = None
         self._encoding = encoding
-        self._open(filename, mode, index, *(args or (threads,)), **kwargs)
+        try:
+            self._open(filename, mode, index, *(args or (threads,)), **kwargs)
+        except BaseException:
+            self._abort_open()
+            raise
         return self
 
     def _open(self, filename, mode="r", index=None, threads=1):

@@ -17,6 +17,66 @@ from rubam.compat.pysam import _commands, _http, _remote
 READS = 30_000
 
 
+@pytest.mark.parametrize("kind", ["alignment", "variant", "tabix"])
+def test_failed_open_releases_file_with_live_traceback(tmp_path, monkeypatch, kind):
+    from rubam.compat.pysam import libchtslib
+
+    path = tmp_path / "input.sam"
+    path.write_bytes(b"@HD\tVN:1.6\n")
+    opened = []
+    handle = libchtslib._pysam.HtsHandle
+
+    def track(*args):
+        opened.append(handle(*args))
+        return opened[-1]
+
+    monkeypatch.setattr(libchtslib._pysam, "HtsHandle", track)
+    with pytest.raises((ValueError, OSError)) as failure:
+        if kind == "alignment":
+            pysam.AlignmentFile(path)
+        elif kind == "variant":
+            pysam.VariantFile(path)
+        else:
+            index = tmp_path / "bad.tbi"
+            index.write_bytes(b"broken")
+            pysam.TabixFile(path, index=str(index))
+    assert failure.value.__traceback__ is not None
+    assert len(opened) == 1 and opened[0].closed
+    path.unlink()
+
+
+def test_variant_reopen_after_failure(tmp_path):
+    path = tmp_path / "input.vcf"
+    path.write_bytes(b"##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n")
+    bad = tmp_path / "not-variants.sam"
+    bad.write_bytes(b"@HD\tVN:1.6\n")
+    with pysam.VariantFile(path) as variants:
+        with pytest.raises(ValueError) as failure:
+            variants.open(bad)
+        assert failure.value.__traceback__ is not None
+        assert variants.closed and variants.index is None
+        bad.unlink()
+        variants.open(path)
+        assert variants.tell() == path.stat().st_size
+        assert list(variants) == []
+
+
+def test_failed_handle_only_closes_the_duplicate(tmp_path, monkeypatch):
+    from rubam.compat.pysam import libchtslib
+
+    def reject(name, mode, threads, stream):
+        streams.append(stream)
+        raise OSError("failed to open")
+
+    streams = []
+    monkeypatch.setattr(libchtslib._pysam, "HtsHandle", reject)
+    with (tmp_path / "a.sam").open("w+b") as source:
+        with pytest.raises((ValueError, OSError)) as failure:
+            pysam.AlignmentFile(source)
+        assert failure.value.__traceback__ is not None
+        assert streams[0].closed and not source.closed
+
+
 @pytest.fixture(scope="module")
 def big(tmp_path_factory):
     """A file of more blocks than what is read before threads start."""
@@ -123,6 +183,24 @@ class Sink(io.RawIOBase):
         if self.calls == 0:
             raise self.failure
         return len(data)
+
+
+def test_alignment_close_after_a_pipe_reader_exits():
+    class Pipe(io.BytesIO):
+        reader_gone = False
+        broken = False
+
+        def flush(self):
+            if self.reader_gone:
+                self.broken = True
+                raise BrokenPipeError(errno.EPIPE, "broken pipe")
+            super().flush()
+
+    sink = Pipe()
+    out = pysam.AlignmentFile(sink, "wh", reference_names=["a"], reference_lengths=[10])
+    sink.reader_gone = True
+    out.close()
+    assert sink.broken
 
 
 @pytest.mark.parametrize("threads", [1, 4])

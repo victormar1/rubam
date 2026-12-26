@@ -324,6 +324,14 @@ class HTSFile(object):
         if htsfile is not None:
             htsfile.close()
 
+    def _abort_open(self):
+        # A saved traceback can keep self alive. Release the handle now, without
+        # running subclass finalizers such as writing a pending VCF header.
+        try:
+            HTSFile.close(self)
+        except OSError:
+            pass
+
     def __del__(self):
         try:
             self.close()
@@ -496,10 +504,18 @@ class HTSFile(object):
         """Open ``self.filename`` with ``self.mode``. Raises OSError on failure."""
         mode = force_str(self.mode)
         if not isinstance(self.filename, bytes):
-            stream = _raw_stream(self.filename, mode[0], self.duplicate_filehandle)
             name = getattr(self.filename, "name", self.filename)
             name = f"<fd:{name}>" if isinstance(name, int) else str(name)
-            return _pysam.HtsHandle(name, mode, self.threads, stream)
+            stream = _raw_stream(self.filename, mode[0], self.duplicate_filehandle)
+            try:
+                return _pysam.HtsHandle(name, mode, self.threads, stream)
+            except BaseException:
+                if self.duplicate_filehandle and stream is not self.filename:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+                raise
         return open_handle(self.filename, mode, self.threads)
 
     def add_hts_options(self, format_options):

@@ -228,7 +228,11 @@ class AlignmentFile(_pysam.AlignmentCore, HTSFile):
         self = super().__new__(cls)
         if "filename" in kwargs:
             args = [kwargs.pop("filename")]
-        self._open(*args, **kwargs)
+        try:
+            self._open(*args, **kwargs)
+        except BaseException:
+            self._abort_open()
+            raise
         return self
 
     def check_index(self):
