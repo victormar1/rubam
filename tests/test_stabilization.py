@@ -474,8 +474,10 @@ def test_installed_package_smoke_check():
 
 def test_doctor_release_versions():
     from rubam.reports import _version_key
-    assert rubam.__version__ == "0.6.0-rc.2"
-    assert _version_key(rubam.__version__) == "0.6.0rc2"
+    from importlib.metadata import version
+    assert rubam.__version__ == "0.6.0"
+    assert _version_key(rubam.__version__) == version("rubam") == "0.6.0"
+    assert _version_key("0.6.0-rc.2") == "0.6.0rc2"
     assert _version_key("0.6.0-rc.1") == "0.6.0rc1"
     assert _version_key("0.6.0-alpha.3") == "0.6.0a3"
     assert _version_key("0.6.0-alpha.2") == "0.6.0a2"

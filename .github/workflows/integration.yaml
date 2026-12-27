@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - 'validation/release-*'
   pull_request:
     branches:
       - main

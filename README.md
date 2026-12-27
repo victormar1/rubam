@@ -80,7 +80,7 @@ All numbers are best-of-3 wall-clock on the datasets named in each table heading
 
 ```toml
 [dependencies]
-rubam = "0.5.0"
+rubam = "0.6.0"
 ```
 
 …and use the pure-Rust types directly (no Python, no pyo3):
@@ -181,7 +181,7 @@ Starting with 0.5.0, `rubam.compat.pysam` implements the Python interface of
 pysam 0.24.1 on Linux, macOS and Windows. The rest of `rubam` keeps its own API.
 
 ```sh
-pip install "rubam>=0.5.0"
+pip install "rubam>=0.6.0"
 ```
 
 ```python
@@ -200,18 +200,18 @@ install_as_pysam()
 | `save_stdout=` | Also gets what `sort`, `view` or `faidx` write to `-`. pysam 0.24.1 leaves the file empty |
 | Not covered | `cimport pysam` from Cython, writing to a remote file, writing CRAM 1 |
 
-## 0.6.0-rc.2 release candidate
+## Changes in 0.6.0
 
 For wide VCF files, `rubam.VariantFile(path, threads=4)` groups several
 rows per worker and limits read-ahead across workers. Sample selection
-keeps the original column order. See [parallel variant reads](docs/alpha.md#multi-threaded-variants)
+keeps the original column order. See [parallel variant reads](https://github.com/victormar1/rubam/blob/v0.6.0/docs/alpha.md#multi-threaded-variants)
 for memory limits and cursor behavior.
 
 For CRAM files backed by a FASTA, pass `reference_filename` to both Python
 readers. The compatibility reader now checks the required reference during
 `count()` and `find_introns()` as it does during iteration. A missing reference
 or a mismatch with a stored slice checksum raises an error. See the
-[CRAM checks and interface differences](docs/alpha.md#cram-reader-contracts).
+[CRAM checks and interface differences](https://github.com/victormar1/rubam/blob/v0.6.0/docs/alpha.md#cram-reader-contracts).
 
 With `rubam.compat.pysam`, the wheel can index a BGZF file, list sample
 names and extract fields without a separate bcftools installation.
@@ -226,18 +226,18 @@ Run `rubam doctor` to see the supported options and detected programs.
 Set `RUBAM_NATIVE_ONLY=1` to disable external commands process-wide.
 For `view`, use `-H` for records or `--no-version` to include a header.
 Sample selection with `-s` still needs bcftools.
-See [command dispatch and output handling](docs/bcftools_compatibility.md#pysam-command-dispatch).
+See [command dispatch and output handling](https://github.com/victormar1/rubam/blob/v0.6.0/docs/bcftools_compatibility.md#pysam-command-dispatch).
 
 `rubam.tools.bcftools.sort` now spills sorted batches to disk. Set
 `memory_limit` in bytes and choose an existing `temp_dir` for the runs.
-Equal positions keep their input order. See [sorting VCF and BCF on disk](docs/alpha.md#sorting-vcf-and-bcf-on-disk)
+Equal positions keep their input order. See [sorting VCF and BCF on disk](https://github.com/victormar1/rubam/blob/v0.6.0/docs/alpha.md#sorting-vcf-and-bcf-on-disk)
 for the budget, extra memory and temporary space requirements.
 
-In this development version, indexed VCF and BCF queries in
+Indexed VCF and BCF queries in
 `rubam.VariantFile` stream records as you iterate. Catch errors around the
 entire loop. To write a region to a new file, use `export_region`, which
 publishes the output after a successful read and write.
-See [streaming queries and regional exports](docs/alpha.md#streaming-indexed-variants).
+See [streaming queries and regional exports](https://github.com/victormar1/rubam/blob/v0.6.0/docs/alpha.md#streaming-indexed-variants).
 
 ## Features
 

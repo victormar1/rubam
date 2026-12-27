@@ -1,7 +1,7 @@
-# rubam 0.6.0-rc.2
+# rubam 0.6.0
 
-The Python distribution uses `0.6.0rc2`. The native extension and Rust
-crate use `0.6.0-rc.2`. Run `rubam doctor` to check that the versions match.
+The Python distribution, native extension and Rust crate all use `0.6.0`.
+Run `rubam doctor` to check the installed versions and available commands.
 
 ## pysam compatibility checks
 
@@ -14,7 +14,7 @@ API checks.
 
 The workflow first tests the installed wheel against rubam's CRAM and
 parallel variant tests, then reports upstream API results separately.
-The [RC.2 validation run](https://github.com/victormar1/rubam/actions/runs/52087454867)
+The [RC.2 validation run](https://github.com/victormar1/rubam/actions/runs/52088209816)
 used Python 3.11 on all three platforms. Excluded Windows cases are
 counted separately from skips issued by the upstream tests.
 
@@ -86,7 +86,7 @@ precedence. BCF still requires its header dictionary. Close writers explicitly o
 
 ## Streaming indexed variants
 
-Since 0.6.0-alpha.1, `rubam.VariantFile.fetch` (zero-based, end-exclusive) and
+Since 0.6.0, `rubam.VariantFile.fetch` (zero-based, end-exclusive) and
 `fetch_1based` (one-based, inclusive) return an independent streaming
 iterator for BGZF VCF with TBI or CSI and for BCF with CSI. Calling either
 method leaves the sequential cursor unchanged. Choose samples before the
@@ -362,11 +362,13 @@ number of workers and then the block size to limit scheduled blocks to
 if it alone exceeds that limit. Above 16,384 samples a single worker
 decodes text even when more were requested. The `threads` property
 reports the request. A block also ends after 1 MiB of text. A single
-line may exceed that target.
+line may exceed that target. Each text worker can also retain up to one
+batch plus one record for reuse outside the read-ahead budget.
 
-Indexed BCF uses physical contig boundaries from CSI. Batches contain up
-to 64 records. Their size decreases with the number of samples and active
-contigs. When the same sample budget cannot accommodate all queues, the
+Indexed BCF uses physical contig boundaries from CSI. Parallel reads
+accept empty BGZF blocks between contigs and reject index boundaries
+inside a record. Batches contain up to 64 records. Their size decreases
+with the number of samples and active contigs. When the same sample budget cannot accommodate all queues, the
 reader shares one cursor and decodes bounded batches in parallel, as for
 unindexed BCF. These limits govern read-ahead. Memory also depends on
 FORMAT values, reusable buffers and records retained by the caller.
@@ -397,7 +399,7 @@ Throughput depends on contig balance, storage and record complexity.
 
 ## Native tools and limits
 
-- In 0.6.0-rc.2 the wheel runs [selected bcftools commands](bcftools_compatibility.md#pysam-command-dispatch)
+- In 0.6.0 the wheel runs [selected bcftools commands](bcftools_compatibility.md#pysam-command-dispatch)
   through `rubam.compat.pysam`. Use `native_only=True` for one call or
   `RUBAM_NATIVE_ONLY=1` for the process. `rubam doctor` lists support for
   `index`, `query` and `view` alongside the samtools commands.

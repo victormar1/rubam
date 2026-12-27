@@ -7,6 +7,7 @@ on:
   push:
     branches:
       - main
+      - 'validation/release-*'
   schedule:
     # Weekly — Monday 06:17 UTC. Off-peak to avoid runner contention.
     - cron: '17 6 * * 1'

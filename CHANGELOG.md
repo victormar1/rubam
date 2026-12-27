@@ -6,63 +6,46 @@ versioning follows [SemVer](https://semver.org/) starting at v0.3.0.
 
 ## [Unreleased]
 
-### 0.6.0-rc.2
+## [0.6.0] - 2026-12-27
 
-- Batch wide text VCF records for parallel decoding and limit read-ahead
-  across VCF and BCF workers by sample count. Share the decoding header and move selected
-  sample columns without cloning the whole cohort.
-- Reject a replacement BCF file when a parallel reader reopens it. Accept
-  equivalent BGZF offsets at contig boundaries and reject offsets inside
-  records. Check sequential sample counts against the header.
-- Exercise the installed wheel on wide VCF, parallel BCF and CRAM cases
-  alongside the upstream Python API suite on Linux, Windows and macOS.
+This release streams regional variant queries, sorts large files on disk and
+runs selected bcftools commands inside the Python extension. Install with
+`python -m pip install -U rubam`. Existing pysam users can import
+`from rubam.compat import pysam`.
 
-### 0.6.0-rc.1
+### Changes for callers
 
-- Check required CRAM references during `rubam.compat.pysam` counts and
-  intron searches. Previously these operations could return results even
-  when full reads failed due to a missing FASTA or a slice checksum mismatch.
-- Exercise CRAM 3.0 and 3.1 through both Python readers, including long
-  reads, fully clipped alignments, multi-reference slices, region boundaries
-  and sequential reads after a count.
-- Test the upstream pysam 0.24.1 Python API on Linux, macOS and Windows in
-  CI. Report native cases, external command cases and Windows logging
-  cleanup separately for each platform.
+- **Handle errors around the entire loop.** Indexed `VariantFile.fetch()`
+  and `fetch_1based()` yield VCF and BCF records as they are decoded.
+  A damaged record can raise after valid records have been returned.
+  Each query owns a cursor. Call `close()` if you stop early.
+- `VariantFile.export_region(contig, start, end, output)` writes to a new
+  file only after a successful read and write. An index older than the
+  data triggers a warning on reads and prevents regional exports.
+- The compatibility reader checks required FASTA references and available
+  slice checksums during CRAM `count()` and `find_introns()`. Supply
+  `reference_filename` for files that depend on an external reference.
 
-### 0.6.0-alpha.3
+### Variant processing
 
-- Run local `index`, `query` and simple `view` calls through the Rust
-  extension in `rubam.compat.pysam.bcftools`. Keep external execution for
-  commands with unsupported options, including `view -s` and version stamps.
-- Add `native_only=True` to compatibility commands and `RUBAM_NATIVE_ONLY=1`
-  for process-wide use. `rubam doctor` reports capabilities, executable
-  availability and the active policy.
-- Stage native bcftools file outputs, report redirection failures and delay
-  output creation until the command accepts its options. Preserve existing
-  files on an unsupported request. Handle slash separators in query formats.
-
-### 0.6.0-alpha.2
-
+- Limit read-ahead for wide VCF and BCF cohorts, share the decoding header
+  and keep the original column order when selecting samples.
+- Detect replacement BCF files when parallel workers reopen the input.
+  Accept equivalent BGZF offsets at contig boundaries, including empty
+  blocks between contigs, and reject boundaries inside a record.
 - Sort VCF and BCF in stable batches with a 64 MiB default batch budget.
-  Python accepts `memory_limit` and `temp_dir`. The native CLI accepts
-  `-m` / `--max-mem` and `-T` / `--temp-dir`.
-- Merge up to 16 runs at a time. Records keep their encoded values and
-  equal positions keep their original order across passes.
-- Preserve existing regular files on handled sort errors, including Windows
-  replacement failures. Ctrl+C cancels the sort at a checkpoint and
-  releases temporary runs. See [sorting limits](docs/alpha.md#sorting-vcf-and-bcf-on-disk).
+  Set `memory_limit` and `temp_dir` in Python or `-m` and `-T` with
+  `rubam-bcftools sort`. Equal positions keep their input order.
+- Run local `index`, `query` and simple `view` calls directly in
+  `rubam.compat.pysam.bcftools`. Use `native_only=True` or
+  `RUBAM_NATIVE_ONLY=1` to disable fallback to external tools.
+  Run `rubam doctor` to inspect the available commands.
 
-### 0.6.0-alpha.1
+### Compatibility
 
-- Stream indexed VCF and BCF regions in `rubam.VariantFile.fetch` and
-  `fetch_1based`. Queries have independent cursors and an explicit `close()`.
-- **Migration**. Handle errors around the entire iteration. A decoding error
-  can now follow valid records and persists on the failed iterator. The
-  sequential cursor and other queries remain usable.
-- Add `VariantFile.export_region(contig, start, end, output)` for exports to
-  new files. A failed query cannot publish a valid-looking partial result.
-- Reject inconsistent index chunks and changed sample order. An older
-  index triggers a warning during reads and prevents regional exports.
+The installed wheel is tested against the pysam 0.24.1 Python API on
+Linux, Windows and macOS. See the [validation scope and limits](https://github.com/victormar1/rubam/blob/v0.6.0/docs/alpha.md)
+and [native bcftools options](https://github.com/victormar1/rubam/blob/v0.6.0/docs/bcftools_compatibility.md).
 
 ## [0.5.0] - 2026-12-26
 

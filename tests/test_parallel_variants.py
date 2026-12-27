@@ -366,3 +366,47 @@ def test_bcf_contig_boundary_at_end_of_bgzf_block(tmp_path, inside_record):
         assert [(r.contig, r.pos) for r in it] == [("B", i) for i in range(1, 9)]
         f.seek(canonical)
         assert next(it).contig == "B"
+
+
+@pytest.mark.parametrize("empty_blocks,skip", [(1, 1), (2, 2), (2, 1)])
+def test_bcf_contig_after_empty_bgzf_blocks(tmp_path, empty_blocks, skip):
+    """A concatenated BCF can index the next data block after empty blocks."""
+    p = _make_short_bcf(tmp_path)
+    with rubam.VariantFile(str(p)) as f:
+        it = iter(f)
+        for _ in range(8):
+            next(it)
+        split = f.tell()
+    raw = gzip.decompress(p.read_bytes())
+    assert 0 < split < len(raw) < 65536
+    with rubam.BGZFile(p, "wb") as out:
+        out.write(raw[:split])
+        out.flush()
+        out.write(raw[split:])
+    data = p.read_bytes()
+    boundary = int.from_bytes(data[16:18], "little") + 1
+    assert gzip.decompress(data[:boundary]) == raw[:split]
+    empty = data[-28:]
+    assert gzip.decompress(empty) == b""
+    p.write_bytes(data[:boundary] + empty * empty_blocks + data[boundary:])
+    rubam.tools.bcftools.index(str(p), csi=True)
+    index = Path(str(p) + ".csi")
+    payload = gzip.decompress(index.read_bytes())
+    # The CSI can point inside the gap or directly to the next data block.
+    after = boundary + len(empty) * skip
+    offset = (after << 16).to_bytes(8, "little")
+    payload = payload.replace((boundary << 16).to_bytes(8, "little"), offset)
+    assert offset in payload
+    with rubam.BGZFile(index, "wb") as out:
+        out.write(payload)
+    for threads in (1, 4):
+        with rubam.VariantFile(str(p), threads=threads) as f:
+            it = iter(f)
+            assert [(r.contig, r.pos) for r in (next(it) for _ in range(8))] == [
+                ("A", i) for i in range(1, 9)
+            ]
+            mark = f.tell()
+            assert mark == boundary << 16
+            assert [(r.contig, r.pos) for r in it] == [("B", i) for i in range(1, 9)]
+            f.seek(mark)
+            assert next(iter(f)).contig == "B"

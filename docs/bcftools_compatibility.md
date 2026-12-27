@@ -1,4 +1,4 @@
-# Native bcftools commands in 0.6.0-rc.2
+# Native bcftools commands in 0.6.0
 
 ## pysam command dispatch
 

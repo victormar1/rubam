@@ -91,6 +91,30 @@ impl Drop for Shards {
     }
 }
 
+// tell() on the previous row can point to an empty BGZF block. A CSI
+// may instead name the next nonempty block, for example after concatenation.
+// Look ahead without consuming a record or changing the delivered cursor.
+fn at_shard_end(reader: &mut Source, cursor: u64, stop: u64) -> io::Result<bool> {
+    let mut pos = cursor;
+    if pos < stop && pos & 0xffff == 0 {
+        let Source::Bcf(bcf) = reader else {
+            return Err(io::Error::other("expected a BCF stream"));
+        };
+        if io::BufRead::fill_buf(bcf.get_mut())?.is_empty() {
+            return Err(io::Error::other("premature EOF before indexed contig"));
+        }
+        pos = reader.tell()?;
+    }
+    if pos > stop {
+        // The index can also name an earlier empty block in the same gap.
+        reader.seek(stop)?;
+        if reader.tell()? != pos {
+            return Err(io::Error::other("index boundary is not a record boundary"));
+        }
+    }
+    Ok(pos >= stop)
+}
+
 impl Shards {
     fn schedule(&mut self) -> io::Result<()> {
         let Some((start, end)) = self.ranges.pop_front() else {
@@ -116,8 +140,15 @@ impl Shards {
             let mut cursor = reader.tell()?;
             let mut batch = Vec::with_capacity(size);
             loop {
-                if Some(cursor) == end {
-                    break;
+                if let Some(stop) = end {
+                    match at_shard_end(&mut reader, cursor, stop) {
+                        Ok(true) => break,
+                        Ok(false) => {}
+                        Err(e) => {
+                            batch.push(Err(e));
+                            break;
+                        }
+                    }
                 }
                 let mut record = returned.try_recv().unwrap_or_default();
                 match reader.read(&header, &mut record) {
