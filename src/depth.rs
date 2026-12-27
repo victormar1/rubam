@@ -17,6 +17,9 @@ use rayon::prelude::*;
 use crate::common::{open_indexed, read_header_indexed, validate_chrom};
 use crate::common::{BaseFilter, FLAG_FILTER_DEFAULT};
 
+#[cfg(feature = "python")]
+type DepthArrays<'py> = (Bound<'py, PyArray1<u64>>, Bound<'py, PyArray1<u32>>);
+
 /// Memory-vs-throughput tradeoff hint for `get_depths`.
 ///
 /// Default ("fast") preserves v0.3.x behaviour: use every worker the caller
@@ -261,7 +264,7 @@ pub fn get_depths_numpy<'py>(
     memory_mode: Option<&str>,
     reference_filename: Option<&str>,
     max_memory: Option<u64>,
-) -> PyResult<(Bound<'py, PyArray1<u64>>, Bound<'py, PyArray1<u32>>)> {
+) -> PyResult<DepthArrays<'py>> {
     py.import("numpy")?;
     crate::common::check_budget(start, end, step, 16, max_memory)?;
     let (positions, depths) = compute_depths_internal(
@@ -357,7 +360,7 @@ pub fn get_depths_regions(
     let header_ref = header.clone();
     let bam_path_ref = bam_path.clone();
 
-    let results: Result<Vec<(Vec<u64>, Vec<u32>)>, PyErr> = pool.install(|| {
+    pool.install(|| {
         regions
             .par_iter()
             .map(|(chrom, start, end)| {
@@ -384,9 +387,7 @@ pub fn get_depths_regions(
                 Ok((positions, depths))
             })
             .collect()
-    });
-
-    results
+    })
 }
 
 /// Pure-Rust depth computation, no pyo3 dependency. Used by the
@@ -535,7 +536,7 @@ fn process_depth_chunk_native(
                         if p > chunk_end_pos {
                             break;
                         }
-                        if (p - sample_origin) % step != 0 {
+                        if !(p - sample_origin).is_multiple_of(step) {
                             continue;
                         }
                         if !filter.pass(qbytes.get(query_pos + k)) {
@@ -642,7 +643,7 @@ fn process_depth_chunk(
                         if p > chunk_end_pos {
                             break;
                         }
-                        if (p - sample_origin) % step != 0 {
+                        if !(p - sample_origin).is_multiple_of(step) {
                             continue;
                         }
                         if !filter.pass(qbytes.get(query_pos + k)) {

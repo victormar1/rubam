@@ -5,8 +5,6 @@
 //! returning the subsequence as a Python `str`. The 0-based half-open
 //! coordinate convention matches pysam.
 
-#![cfg(feature = "python")]
-
 use std::cell::RefCell;
 use std::path::PathBuf;
 

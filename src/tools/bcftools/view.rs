@@ -129,22 +129,22 @@ impl Projection {
         Ok(())
     }
     pub(crate) fn apply(&self, r: &mut vcf::variant::RecordBuf) -> io::Result<()> {
-        let rows: Vec<_> = r
-            .samples()
-            .values()
-            .map(|sample| sample.values().to_vec())
-            .collect();
-        if rows.len() != self.names.len() {
+        if r.samples().values().count() != self.names.len() {
             return Err(io::Error::other("sample column count differs from header"));
         }
-        *r.samples_mut() = if self.columns.is_empty() {
-            Default::default()
-        } else {
-            vcf::variant::record_buf::Samples::new(
-                r.samples().keys().clone(),
-                self.columns.iter().map(|&i| rows[i].clone()).collect(),
-            )
-        };
+        // Move selected columns without cloning the cohort. Also release
+        // the outer vector so retained records only hold the chosen samples.
+        if self.columns.is_empty() {
+            *r.samples_mut() = Default::default();
+        } else if self.columns.len() != self.names.len() {
+            let (keys, mut rows): (_, Vec<_>) = std::mem::take(r.samples_mut()).into();
+            let kept = self
+                .columns
+                .iter()
+                .map(|&i| std::mem::take(&mut rows[i]))
+                .collect();
+            *r.samples_mut() = vcf::variant::record_buf::Samples::new(keys, kept);
+        }
         // All other INFO, including cohort counts and arbitrary strings, is
         // discarded. END is needed to preserve structural variant spans.
         let end = r.info().get("END").flatten().cloned();

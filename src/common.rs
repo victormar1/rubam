@@ -287,32 +287,24 @@ pub fn open_indexed(path: &str) -> io::Result<IndexedBamReader> {
     warn_if_truncated(Path::new(path));
     bam::io::indexed_reader::Builder::default()
         .build_from_path(path)
-        .map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::Other,
-                format!("failed to open indexed BAM at {path}: {e}"),
-            )
-        })
+        .map_err(|e| io::Error::other(format!("failed to open indexed BAM at {path}: {e}")))
 }
 
 pub fn open_streaming(path: &str) -> io::Result<StreamingBamReader> {
     warn_if_truncated(Path::new(path));
-    bam::io::reader::Builder.build_from_path(path).map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::Other,
-            format!("failed to open BAM at {path}: {e}"),
-        )
-    })
+    bam::io::reader::Builder
+        .build_from_path(path)
+        .map_err(|e| io::Error::other(format!("failed to open BAM at {path}: {e}")))
 }
 
 pub fn read_header_indexed(reader: &mut IndexedBamReader) -> io::Result<noodles::sam::Header> {
     read_bam_header_tolerant(reader.get_mut())
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("failed to read header: {e}")))
+        .map_err(|e| io::Error::other(format!("failed to read header: {e}")))
 }
 
 pub fn read_header_streaming(reader: &mut StreamingBamReader) -> io::Result<noodles::sam::Header> {
     read_bam_header_tolerant(reader.get_mut())
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("failed to read header: {e}")))
+        .map_err(|e| io::Error::other(format!("failed to read header: {e}")))
 }
 
 fn read_i32_le<R: Read>(r: &mut R) -> io::Result<i32> {

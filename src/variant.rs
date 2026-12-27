@@ -177,9 +177,8 @@ impl VariantFile {
             stream.cancel_parallel();
         }
         self.closed.store(true, Ordering::Relaxed);
-        match io.take() {
-            Some(VariantIo::Writer(w)) => w.finish()?,
-            _ => {}
+        if let Some(VariantIo::Writer(w)) = io.take() {
+            w.finish()?
         }
         Ok(())
     }
@@ -304,7 +303,7 @@ impl VariantFile {
             failed: false,
             closed: false,
             parallel: None,
-            source: reader.record_types(header.clone()),
+            source: Arc::new(reader.record_types(header.clone())),
             reader,
             start,
         };
@@ -488,9 +487,8 @@ impl VariantFile {
         if self.closed.load(Ordering::Relaxed) {
             return Err(PyValueError::new_err("file is closed"));
         }
-        match access(&self.inner)?.as_mut() {
-            Some(VariantIo::Writer(w)) => w.flush()?,
-            _ => {}
+        if let Some(VariantIo::Writer(w)) = access(&self.inner)?.as_mut() {
+            w.flush()?
         }
         Ok(())
     }
@@ -525,7 +523,7 @@ struct VariantStream {
     closed: bool,
     reader: Source,
     parallel: Option<parallel::Parallel>,
-    source: vcf::Header,
+    source: Arc<vcf::Header>,
     start: u64,
 }
 impl VariantStream {
@@ -655,7 +653,7 @@ impl Source {
 /// Streaming iterator over VariantRecord. Constructed by `VariantFile.__iter__`.
 #[pyclass]
 pub struct VariantFileIter {
-    source: vcf::Header,
+    source: Arc<vcf::Header>,
     projection: Option<Arc<Projection>>,
     inner: Stream,
     header: Arc<vcf::Header>,
@@ -717,6 +715,10 @@ impl VariantFileIter {
         };
         if let Some(p) = &self.projection {
             p.apply(&mut record)?;
+        } else if record.samples().values().count() != self.source.sample_names().len() {
+            return Err(PyIOError::new_err(
+                "sample column count differs from header",
+            ));
         }
         *cursor = end;
         *failed = false;
@@ -779,6 +781,10 @@ impl VariantRecord {
     /// ```
     #[new]
     #[pyo3(signature = (header, reference_name, position, reference, alternates, *, quality = None, ids = None, filters = None))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "preserve the Python constructor signature"
+    )]
     fn new(
         header: &VariantHeader,
         reference_name: &str,
@@ -919,7 +925,7 @@ impl VariantRecord {
             let a = entry.map_err(|e| PyIOError::new_err(format!("alt: {e}")))?;
             items.push(a.unwrap_or(".").to_string());
         }
-        Ok(PyTuple::new(py, items)?)
+        PyTuple::new(py, items)
     }
 
     /// pysam-compatible alias.
@@ -937,7 +943,7 @@ impl VariantRecord {
         for entry in self.inner.ids().iter() {
             items.push(entry.to_string());
         }
-        Ok(PyTuple::new(py, items)?)
+        PyTuple::new(py, items)
     }
 
     /// QUAL column as `Option<f32>`. `None` if QUAL is `.`.
@@ -962,7 +968,7 @@ impl VariantRecord {
             let s = entry.map_err(|e| PyIOError::new_err(format!("filter: {e}")))?;
             items.push(s.to_string());
         }
-        Ok(PyTuple::new(py, items)?)
+        PyTuple::new(py, items)
     }
 
     /// Dict-like container mapping sample names → per-sample field values.
@@ -1330,7 +1336,7 @@ impl VariantHeader {
             .iter()
             .map(String::as_str)
             .collect();
-        Ok(PyTuple::new(py, names)?)
+        PyTuple::new(py, names)
     }
 
     /// File format version string, e.g. "VCFv4.3".
@@ -1394,7 +1400,7 @@ impl VariantHeader {
     #[getter]
     fn filters<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let names: Vec<&str> = self.inner.filters().keys().map(String::as_str).collect();
-        Ok(PyTuple::new(py, names)?)
+        PyTuple::new(py, names)
     }
 }
 

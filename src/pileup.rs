@@ -300,7 +300,7 @@ fn process_pileup_chunk(
                         if p > chunk_end_pos {
                             break;
                         }
-                        if (p - sample_origin) % step != 0 {
+                        if !(p - sample_origin).is_multiple_of(step) {
                             continue;
                         }
                         if !bq.pass(qbytes.get(query_pos + k)) {

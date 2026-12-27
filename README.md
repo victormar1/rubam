@@ -200,7 +200,12 @@ install_as_pysam()
 | `save_stdout=` | Also gets what `sort`, `view` or `faidx` write to `-`. pysam 0.24.1 leaves the file empty |
 | Not covered | `cimport pysam` from Cython, writing to a remote file, writing CRAM 1 |
 
-## 0.6.0-rc.1 release candidate
+## 0.6.0-rc.2 release candidate
+
+For wide VCF files, `rubam.VariantFile(path, threads=4)` groups several
+rows per worker and limits read-ahead across workers. Sample selection
+keeps the original column order. See [parallel variant reads](docs/alpha.md#multi-threaded-variants)
+for memory limits and cursor behavior.
 
 For CRAM files backed by a FASTA, pass `reference_filename` to both Python
 readers. The compatibility reader now checks the required reference during

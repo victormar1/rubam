@@ -296,3 +296,73 @@ worker.join()
 assert result == [16383]
 f.close()
 """, path], check=True, timeout=20)
+
+
+def test_bcf_shards_do_not_reopen_a_replacement(tmp_path):
+    """The reopened file can have exactly the same header and valid offsets."""
+    p = _make_short_bcf(tmp_path)
+    rubam.tools.bcftools.index(str(p), csi=True)
+    other = tmp_path / "replacement.bcf"
+    with rubam.VariantFile(str(p), threads=4) as f:
+        # Keep record lengths identical, but change the positions.
+        with rubam.VariantFile(str(p)) as src, rubam.VariantFile(str(other), "wb", header=src.header) as out:
+            for r in src:
+                r.set_position(r.pos + 10)
+                out.write(r)
+        try:
+            other.replace(p)
+        except PermissionError:
+            pytest.skip("platform locks open readers")
+        mark = f.tell()
+        with pytest.raises(OSError, match="changed"):
+            next(iter(f))
+        assert f.tell() == mark
+        with pytest.raises(OSError):
+            list(f)
+
+
+@pytest.mark.parametrize("inside_record", [False, True])
+def test_bcf_contig_boundary_at_end_of_bgzf_block(tmp_path, inside_record):
+    """A CSI can name the same boundary by the end of the preceding block."""
+    p = _make_short_bcf(tmp_path)
+    with rubam.VariantFile(str(p)) as f:
+        it = iter(f)
+        for _ in range(8):
+            assert next(it).contig == "A"
+        split = f.tell()
+    raw = gzip.decompress(p.read_bytes())
+    assert 0 < split < len(raw) < 65536
+    with rubam.BGZFile(p, "wb") as out:
+        out.write(raw[:split])
+        out.flush()
+        out.write(raw[split:])
+    with rubam.VariantFile(str(p)) as f:
+        it = iter(f)
+        for _ in range(8):
+            next(it)
+        canonical = f.tell()
+        assert canonical > split and canonical & 0xffff == 0
+    rubam.tools.bcftools.index(str(p), csi=True)
+    index = Path(str(p) + ".csi")
+    payload = gzip.decompress(index.read_bytes())
+    encoded = canonical.to_bytes(8, "little")
+    assert encoded in payload
+    with rubam.BGZFile(index, "wb") as out:
+        boundary = split - 1 if inside_record else split
+        out.write(payload.replace(encoded, boundary.to_bytes(8, "little")))
+    with rubam.VariantFile(str(p), threads=4) as f:
+        it = iter(f)
+        for pos in range(1, 8):
+            r = next(it)
+            assert (r.contig, r.pos) == ("A", pos)
+        if inside_record:
+            mark = f.tell()
+            with pytest.raises(OSError, match="record boundary"):
+                next(it)
+            assert f.tell() == mark
+            return
+        assert next(it).pos == 8
+        assert f.tell() == canonical
+        assert [(r.contig, r.pos) for r in it] == [("B", i) for i in range(1, 9)]
+        f.seek(canonical)
+        assert next(it).contig == "B"

@@ -73,6 +73,16 @@ def prepare(archive, wheels, work):
         "print('Testing rubam', rubam.__version__, 'on Python', sys.version.split()[0])"
     )
     subprocess.run([str(python), "-B", "-c", verify], cwd=tests, env=env, check=True)
+    # Exercise the installed wheel on each host, outside the upstream alias
+    # and counts. -I excludes PYTHONPATH and the checkout from imports.
+    local = Path(__file__).resolve().parents[2] / "tests"
+    subprocess.run(
+        [str(python), "-I", "-B", "-m", "pytest", "-q", "--tb=short",
+         "--import-mode=importlib", "-p", "no:cacheprovider",
+         str(local / "test_cram_interfaces.py"), str(local / "test_parallel_variants.py"),
+         str(local / "test_wide_variant_stream.py")],
+        cwd=work, env=dict(env, RUBAM_NATIVE_ONLY="1"), check=True, timeout=300,
+    )
     return python, tests, env
 
 

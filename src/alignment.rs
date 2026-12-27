@@ -21,6 +21,8 @@ use noodles::sam::alignment::RecordBuf;
 use crate::common::{open_indexed, open_streaming, read_header_indexed, read_header_streaming};
 use crate::stats::count_reads;
 
+type BaseCoverage = (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>);
+
 fn tag_value_to_py<'py>(py: Python<'py>, v: TagValue<'_>) -> PyResult<Bound<'py, PyAny>> {
     use TagValue as V;
     Ok(match v {
@@ -475,7 +477,7 @@ impl AlignmentFile {
         self.cursor
             .set(Some(reader.get_ref().virtual_position().into()));
         Ok(AlignmentFileStreamIter {
-            reader: StreamReader::Bam(RefCell::new(reader)),
+            reader: StreamReader::Bam(Box::new(RefCell::new(reader))),
             header: header.into(),
             cursor: self.cursor.clone(),
         })
@@ -695,7 +697,7 @@ impl AlignmentFile {
             .iter()
             .map(|(name, _)| String::from_utf8_lossy(name).into_owned())
             .collect();
-        Ok(PyTuple::new(py, names)?)
+        PyTuple::new(py, names)
     }
 
     #[getter]
@@ -710,7 +712,7 @@ impl AlignmentFile {
             .iter()
             .map(|(_, ref_seq)| ref_seq.length().get())
             .collect();
-        Ok(PyTuple::new(py, lens)?)
+        PyTuple::new(py, lens)
     }
 
     #[getter]
@@ -832,7 +834,7 @@ impl AlignmentFile {
                     records: RefCell::new(Vec::<AnyRecord>::new().into_iter()),
                     header: header.into(),
                 };
-                return Ok(Py::new(py, empty)?.into_any().into());
+                return Ok(Py::new(py, empty)?.into_any());
             };
             let id = header
                 .reference_sequences()
@@ -949,6 +951,10 @@ impl AlignmentFile {
     /// so `count_reads(...)` and `samfile.count(...)` can return different
     /// totals on the same region by default. This is intentional, not a bug.
     #[pyo3(signature = (contig, start = None, end = None, *, read_callback = "nofilter", min_mapq = 0, flag_required = 0, flag_filtered = None))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "preserve the Python keyword arguments"
+    )]
     fn count(
         &self,
         contig: &str,
@@ -987,6 +993,10 @@ impl AlignmentFile {
     #[pyo3(signature = (contig, start, end, *,
                         min_mapq = 0, min_bq = 13, max_depth = 8000,
                         truncate = true, num_threads = 4))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "preserve the Python keyword arguments"
+    )]
     fn pileup(
         &self,
         contig: &str,
@@ -1087,7 +1097,7 @@ impl AlignmentFile {
         quality_threshold: u8,
         read_callback: &str,
         num_threads: usize,
-    ) -> PyResult<(Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>)> {
+    ) -> PyResult<BaseCoverage> {
         self.ensure_reader()?;
         let length = self
             .get_reference_length(contig)
@@ -2717,7 +2727,7 @@ impl IndexedBamIter {
 }
 
 enum StreamReader {
-    Bam(RefCell<crate::common::StreamingBamReader>),
+    Bam(Box<RefCell<crate::common::StreamingBamReader>>),
     Cram(CramCursor),
 }
 
@@ -3320,7 +3330,7 @@ impl AlignmentFile {
                 match op {
                     3 => {
                         // N — intron
-                        let key = pyo3::types::PyTuple::new(py, &[tid, r, r + len])?;
+                        let key = pyo3::types::PyTuple::new(py, [tid, r, r + len])?;
                         let prev: u64 = match d.get_item(&key)? {
                             Some(v) => v.extract()?,
                             None => 0,

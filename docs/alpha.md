@@ -1,7 +1,7 @@
-# rubam 0.6.0-rc.1
+# rubam 0.6.0-rc.2
 
-The Python distribution uses `0.6.0rc1`. The native extension and Rust
-crate use `0.6.0-rc.1`. Run `rubam doctor` to check that the versions match.
+The Python distribution uses `0.6.0rc2`. The native extension and Rust
+crate use `0.6.0-rc.2`. Run `rubam doctor` to check that the versions match.
 
 ## pysam compatibility checks
 
@@ -12,9 +12,11 @@ tests a wheel from the current checkout on each platform. The tests import
 Cython compilation, linking and upstream type stubs are outside the Python
 API checks.
 
-Local RC.1 results using the same fixture archive and test runner follow.
-Skipped cases are upstream skips. External cases excluded on Windows are
-counted separately.
+The workflow first tests the installed wheel against rubam's CRAM and
+parallel variant tests, then reports upstream API results separately.
+The table shows the local RC.1 baseline for those upstream cases. See
+[workflow runs](https://github.com/victormar1/rubam/actions/workflows/pysam-compat.yml)
+for hosted results. External cases excluded on Windows are counted separately.
 
 | Platform | Passed | Skipped | External cases excluded | Failed |
 |---|---:|---:|---:|---:|
@@ -26,9 +28,7 @@ search path. The workflow checks the split of all 1023 cases and fails
 if more than three native or two external cases are skipped. The 14
 external cases run separately on Linux and macOS. A second Windows run
 with external commands available through WSL passed 1018 tests with
-5 upstream skips.
-The installed Python extension ran natively. The macOS check for this
-candidate still needs a hosted runner.
+5 upstream skips. The Python extension ran natively on Windows.
 
 On Windows the three `TestLogging` cases leave a file handler open at
 teardown. Only that group loads [close_test_log.py](../.github/compat/close_test_log.py)
@@ -352,13 +352,22 @@ returning an error from a callback.
 ## Multi-threaded variants
 
 `VariantFile(path, threads=4)` enables parallel sequential decoding.
-The default is one worker. Valid counts are 1 through 64. Text VCF workers
-decode complete lines in file order, including repeated positions. Each
-worker accepts one block at a time, up to 256 rows with fewer rows for
-wide sample sets. The reader starts a new block after 1 MiB of text,
-allowing an individual line to exceed that target. Indexed BCF uses
-physical contig boundaries from CSI, falling back to batches of 64. A missing
-or unreadable index does not prevent sequential decoding. Region queries
+The default is one thread. Valid requests are 1 through 64. Parallel text
+VCF readers deliver complete lines in file order, including repeated
+positions. Each worker accepts one block at a time, up to 256 rows. For
+large cohorts the reader groups four rows when possible. It reduces the
+number of workers and then the block size to limit scheduled blocks to
+131,072 sample columns in total (rows × samples × workers), or one row
+if it alone exceeds that limit. A block also ends after 1 MiB of text.
+A single line may exceed that target. These limits govern read-ahead.
+Memory also depends on FORMAT values, reusable buffers and retained records.
+
+Indexed BCF uses physical contig boundaries from CSI, falling back to
+batches of 64. When reopening the input for another contig, the reader
+checks the file identity and header. Equivalent offsets at the end of one
+BGZF block and the start of the next are valid. An offset inside a record
+raises an error. A missing or unreadable index does not prevent sequential
+decoding. Region queries
 still require a valid index. Rebuild stale indexes before use.
 The stream tracks the last delivered offset for `tell`. Seeking, resetting
 or closing cancels read-ahead. Indexed fetch uses a separate reader.
@@ -380,7 +389,7 @@ Throughput depends on contig balance, storage and record complexity.
 
 ## Native tools and limits
 
-- In 0.6.0-rc.1 the wheel runs [selected bcftools commands](bcftools_compatibility.md#pysam-command-dispatch)
+- In 0.6.0-rc.2 the wheel runs [selected bcftools commands](bcftools_compatibility.md#pysam-command-dispatch)
   through `rubam.compat.pysam`. Use `native_only=True` for one call or
   `RUBAM_NATIVE_ONLY=1` for the process. `rubam doctor` lists support for
   `index`, `query` and `view` alongside the samtools commands.

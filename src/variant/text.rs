@@ -43,7 +43,7 @@ impl Worker {
     fn new(header: Arc<vcf::Header>, size: usize) -> io::Result<Self> {
         let (input, blocks) = sync_channel::<Block>(1);
         let (results, output) = sync_channel(1);
-        let (recycle, returned) = sync_channel::<RecordBuf>(2 * size);
+        let (recycle, returned) = sync_channel::<RecordBuf>(size + 1);
         let handle = thread::Builder::new().spawn(move || {
             while let Ok(block) = blocks.recv() {
                 let mut parser = vcf::io::Reader::new(Percent::new(&block.bytes[..]));
@@ -87,10 +87,21 @@ pub(super) struct Text {
     error: Option<io::Error>,
 }
 
+// One or two rows per block makes handing records between threads more
+// expensive than decoding them on wide VCFs. Keep at least four together
+// when possible. Bound total read-ahead by sample count as well as bytes:
+// a short GT string expands into several allocations per sample.
+fn layout(samples: usize, threads: usize) -> (usize, usize) {
+    const SAMPLE_BUDGET: usize = 128 * 1024;
+    let width = samples.max(1);
+    let rows = (SAMPLE_BUDGET / width).max(1);
+    let size = (2048 / width).clamp(4, 256).min(rows);
+    (size, threads.min(rows / size))
+}
+
 impl Text {
-    pub(super) fn new(header: vcf::Header, threads: usize, offset: u64) -> io::Result<Self> {
-        let header = Arc::new(header);
-        let size = (2048 / header.sample_names().len().max(1)).clamp(1, 256);
+    pub(super) fn new(header: Arc<vcf::Header>, threads: usize, offset: u64) -> io::Result<Self> {
+        let (size, threads) = layout(header.sample_names().len(), threads);
         let idle = (0..threads)
             .map(|_| Worker::new(header.clone(), size))
             .collect::<io::Result<Vec<_>>>()?;
@@ -113,6 +124,7 @@ impl Text {
         bytes.clear();
         let mut ends = Vec::with_capacity(self.size);
         while ends.len() < self.size && bytes.len() < 1024 * 1024 {
+            let before = bytes.len();
             let result = match source {
                 Source::Bgzf(r) => {
                     let input = r.get_mut().get_mut();
@@ -142,6 +154,8 @@ impl Text {
                     self.offset = end;
                 }
                 Err(e) => {
+                    // Preserve just the complete lines preceding a failed read.
+                    bytes.truncate(before);
                     self.error = Some(e);
                     self.eof = true;
                     break;

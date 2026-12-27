@@ -40,8 +40,31 @@ impl Shard {
     }
 }
 
+// Compare open handles rather than rechecking the path. A replacement can
+// preserve the header, file size, mtime and even the CSI offsets.
+#[cfg(unix)]
+type FileId = (u64, u64);
+#[cfg(not(unix))]
+type FileId = same_file::Handle;
+
+fn bcf_identity(source: &Source) -> io::Result<FileId> {
+    let Source::Bcf(reader) = source else {
+        return Err(io::Error::other("expected a BCF stream"));
+    };
+    let file = reader.get_ref().get_ref();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata()?;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    same_file::Handle::from_file(file.try_clone()?)
+}
+
 struct Shards {
     path: String,
+    identity: Arc<FileId>,
     ranges: VecDeque<(u64, Option<u64>)>,
     active: VecDeque<Shard>,
     header: Arc<vcf::Header>,
@@ -60,18 +83,22 @@ impl Shards {
             return Ok(());
         };
         let path = self.path.clone();
+        let identity = self.identity.clone();
         let header = self.header.clone();
         let (tx, rx) = sync_channel(2);
         let (recycle, returned) = sync_channel::<RecordBuf>(2 * BATCH);
         let handle = std::thread::Builder::new().spawn(move || {
             let (mut reader, source, _) = Source::open(&path)?;
+            if bcf_identity(&reader)? != *identity {
+                return Err(io::Error::other("BCF file changed during parallel read"));
+            }
             if reader.record_types(source) != *header {
                 return Err(io::Error::other(
                     "variant header changed during parallel read",
                 ));
             }
             reader.seek(start)?;
-            let mut cursor = start;
+            let mut cursor = reader.tell()?;
             let mut batch = Vec::with_capacity(BATCH);
             loop {
                 if Some(cursor) == end {
@@ -99,10 +126,16 @@ impl Shards {
                         break;
                     }
                 };
-                if end.is_some_and(|stop| cursor > stop) {
-                    batch.push(Err(io::Error::other(
-                        "index boundary is not a record boundary",
-                    )));
+                if let Some(stop) = end.filter(|&stop| cursor > stop) {
+                    // BGZF may represent the end of one block as the start
+                    // of the next. Accept that alias only at this exact row.
+                    match reader.seek(stop).and_then(|_| reader.tell()) {
+                        Ok(pos) if pos == cursor => batch.push(Ok((cursor, record))),
+                        Ok(_) => batch.push(Err(io::Error::other(
+                            "index boundary is not a record boundary",
+                        ))),
+                        Err(e) => batch.push(Err(e)),
+                    }
                     break;
                 }
                 batch.push(Ok((cursor, record)));
@@ -190,7 +223,8 @@ impl Parallel {
         let engine = if starts.len() > 1 {
             let mut shards = Shards {
                 path: path.into(),
-                header: Arc::new(stream.source.clone()),
+                identity: Arc::new(bcf_identity(&stream.reader)?),
+                header: stream.source.clone(),
                 active: VecDeque::new(),
                 ranges: starts
                     .iter()
