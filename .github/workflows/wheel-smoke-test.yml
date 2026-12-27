@@ -5,8 +5,8 @@ name: Wheel smoke test
 # `python -m rubam.smoke_test`. This proves that the published artifact
 # itself is functional, independent of the source checkout.
 #
-# We rely on pyo3 abi3-py38: a single wheel per OS covers all of Python
-# 3.8 -> 3.13, so the matrix is OS-only.
+# Build once per platform and install that same cleaned abi3 wheel on
+# every interpreter in the integration matrix.
 
 on:
   push:
@@ -50,7 +50,7 @@ jobs:
           # macos-latest builds a universal2 wheel (arm64 + x86_64); Linux
           # runs inside manylinux for portable wheels; others build natively.
           target: ${{ matrix.os == 'macos-latest' && 'universal2-apple-darwin' || '' }}
-          args: --release --out dist --interpreter 3.11
+          args: --release --locked --out dist --interpreter 3.11
           sccache: "true"
           manylinux: ${{ matrix.os == 'ubuntu-latest' && 'auto' || '' }}
 
@@ -60,19 +60,26 @@ jobs:
       - name: Upload wheel artifact
         uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
         with:
-          name: wheel-${{ matrix.os }}
+          name: wheel-${{ runner.os }}
           path: dist/*.whl
           if-no-files-found: error
           retention-days: 7
 
   smoke:
-    name: smoke / ${{ matrix.os }}
+    name: smoke / ${{ matrix.os }} / Python ${{ matrix.python-version }}
     needs: build
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+        # No 3.8 on hosted macOS arm64. Use the older Windows image for 3.8.
+        include:
+          - os: ubuntu-24.04
+            python-version: "3.8"
+          - os: windows-2022
+            python-version: "3.8"
     steps:
       # We deliberately do NOT check out the source tree on POSIX so the
       # rubam package can only come from the installed wheel. On Windows
@@ -81,12 +88,12 @@ jobs:
       - name: Install Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python-version }}
 
       - name: Download wheel artifact
         uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:
-          name: wheel-${{ matrix.os }}
+          name: wheel-${{ runner.os }}
           path: wheelhouse
 
       - name: Create clean venv and install wheel (POSIX)

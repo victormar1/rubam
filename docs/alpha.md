@@ -368,9 +368,9 @@ batch plus one record for reuse outside the read-ahead budget.
 Indexed BCF uses physical contig boundaries from CSI. Parallel reads
 accept empty BGZF blocks between contigs and reject index boundaries
 inside a record. Batches contain up to 64 records. Their size decreases
-with the number of samples and active contigs. When the same sample budget cannot accommodate all queues, the
-reader shares one cursor and decodes bounded batches in parallel, as for
-unindexed BCF. These limits govern read-ahead. Memory also depends on
+with the number of samples and active contigs. When the same sample
+budget cannot accommodate all queues, the reader shares one cursor and
+decodes bounded batches in parallel, as for unindexed BCF. These limits govern read-ahead. Memory also depends on
 FORMAT values, reusable buffers and records retained by the caller.
 
 When reopening the input for another contig, the reader

@@ -32,6 +32,11 @@ need an external program. So do sample selection with `view -s` and headers
 with bcftools version and command text. The standalone sample filter has
 different rules for INFO and metadata.
 
+Native query formats use ASCII letters and digits in tag names regardless
+of the process locale. In `%INFO/DPµ`, rubam prints the DP value followed
+by a literal `µ`. Some builds of pysam on macOS read `DPµ` as the tag
+name. Use `%INFO/DP µ` to separate the tag and unit portably.
+
 ### Capture and errors
 
 - For `view` and formatted `query`, default capture adds a final `-o` to

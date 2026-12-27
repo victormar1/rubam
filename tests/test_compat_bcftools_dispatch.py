@@ -1,6 +1,7 @@
 """Policy, redirection, diagnostics and comparisons with the real dispatcher."""
 import gzip
 import json
+import locale
 import os
 from pathlib import Path
 import subprocess
@@ -231,13 +232,30 @@ def test_fields_status_and_headers_against_pysam(source, kind, tmp_path):
         ("query", ["-f", r"%CHROM:%POS\t%ID\t%REF\t%ALT\t%QUAL\t%FILTER\t%END\n"]),
         ("query", ["-f", r"%INFO/DP\t%INFO/VAL\t%INFO/TAG\t%INFO/AF[\t%SAMPLE=%GT:%DP]"]),
         ("query", ["-f", "%POS", "-N"]),
-        ("query", ["-f", "%REF/%ALT %INFO/DP/100 %INFO/DPµ"]),
+        ("query", ["-f", "%REF/%ALT %INFO/DP/100 %INFO/DP µ"]),
         ("query", []),
     ]:
         argv = [*args, source]
         expected = reference("bcftools", cmd, argv.copy())
         actual = _pysam_dispatch("bcftools", cmd, argv, native_only=True)
         assert actual == expected, (cmd, args)
+
+    # bcftools uses isalnum() on individual bytes. Some macOS locales
+    # consume the UTF-8 bytes of µ as part of the INFO key. Compare the
+    # same unseparated suffix against the ASCII grammar in the C locale,
+    # then exercise rubam under the host locale. Restore it even on error.
+    argv = ["-f", "%REF/%ALT %INFO/DP/100 %INFO/DPµ", source]
+    previous = locale.setlocale(locale.LC_CTYPE)
+    try:
+        locale.setlocale(locale.LC_CTYPE, "C")
+        status, errors, output = reference("bcftools", "query", argv.copy())
+    finally:
+        locale.setlocale(locale.LC_CTYPE, previous)
+    # pysam can return bytes when the C locale cannot decode UTF-8.
+    if isinstance(output, bytes):
+        output = output.decode("utf-8")
+    assert (status, errors, output) == (0, "", "A/G 2/100 2µ\nA/G,T 4/100 4µ\n")
+    assert _pysam_dispatch("bcftools", "query", argv, native_only=True) == (status, errors, output)
 
 
 def test_save_stdout_failure_propagates(tmp_path):
