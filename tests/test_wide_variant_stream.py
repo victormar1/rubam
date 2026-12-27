@@ -206,7 +206,7 @@ def test_tell_seek_and_reset_mid_stream(wide, fmt, threads):
 
 @pytest.mark.parametrize("threads", THREADS)
 @pytest.mark.parametrize("fmt", FORMATS)
-@pytest.mark.parametrize("width,damage", [(1024, 24), (1024, 26), (2100, 27)])
+@pytest.mark.parametrize("width,damage", [(1024, 24), (1024, 25), (2100, 27)])
 def test_late_error_keeps_valid_prefix(wide, width, fmt, threads, damage):
     """Every record before a damaged line is delivered, in order and intact,
     then the error is raised, again on retry, and the cursor stays put."""
@@ -274,3 +274,32 @@ def test_lines_larger_than_a_block(tmp_path, threads):
             assert call["GT"] == _gt(i, width - 1) and call["DP"] == _dp(i, width - 1)
             got.append(i)
         assert got == list(range(6))
+
+
+@pytest.mark.parametrize("width", [2100, 16385])
+def test_wide_bcf_shards_and_shared_cursor(tmp_path, width):
+    """Cover both sides of the budget for two simultaneously active contigs."""
+    indices = [0, 1, 2, 3, 4, 5, 6, 7, 8, 20, 21, 22, 23, 24, 25, 26, 27, 28]
+    cols = _ends(width)
+    src = _write(tmp_path / "cohort", _header(width) + "".join(_line(i, width) for i in indices), "vcf")
+    bcf = str(tmp_path / "cohort.bcf")
+    with rubam.VariantFile(src, threads=8) as f, rubam.VariantFile(bcf, "wb", header=f.header) as out:
+        for record in f:
+            out.write(record)
+    for indexed in (False, True):
+        if indexed:
+            rubam.tools.bcftools.index(bcf, csi=True)
+        with rubam.VariantFile(bcf, threads=8) as f:
+            assert f.threads == 8
+            f.subset_samples(["S%d" % j for j in reversed(cols)])
+            it = iter(f)
+            kept = next(it)
+            mark = f.tell()
+            for i in indices[1:]:
+                _check(next(it), i, width, cols, projected=True)
+            assert not list(it)
+            f.seek(mark)
+            _check(next(it), indices[1], width, cols, projected=True)
+            f.reset()
+            assert [_key(r) for r in f] == [_expected_key(i) for i in indices]
+        _check(kept, indices[0], width, cols, projected=True)

@@ -20,7 +20,20 @@ use vcf::variant::RecordBuf;
 
 type Row = io::Result<(u64, RecordBuf)>;
 pub(super) type Batch = Vec<Row>;
-const BATCH: usize = 64;
+const MAX_BATCH: usize = 64;
+
+// The count is a read-ahead budget, not an RSS estimate. Always allow a
+// single record, even when it contains more than the entire sample budget.
+pub(super) fn row_budget(samples: usize) -> usize {
+    (131_072 / samples.max(1)).max(1)
+}
+
+fn shard_batch(rows: usize, active: usize) -> usize {
+    // At most two queued batches, one being filled, one being consumed
+    // and one in the recycle channel per active shard. If even one row
+    // per batch would exceed the budget, use the shared BCF reader.
+    (rows / active / 5).min(MAX_BATCH)
+}
 // Hand finished records back to the decoding thread. Cross-thread frees
 // of thousands of FORMAT/INFO allocations otherwise dominate iteration.
 pub(super) type Recycle = std::sync::mpsc::SyncSender<RecordBuf>;
@@ -65,6 +78,7 @@ fn bcf_identity(source: &Source) -> io::Result<FileId> {
 struct Shards {
     path: String,
     identity: Arc<FileId>,
+    batch_size: usize,
     ranges: VecDeque<(u64, Option<u64>)>,
     active: VecDeque<Shard>,
     header: Arc<vcf::Header>,
@@ -85,8 +99,9 @@ impl Shards {
         let path = self.path.clone();
         let identity = self.identity.clone();
         let header = self.header.clone();
+        let size = self.batch_size;
         let (tx, rx) = sync_channel(2);
-        let (recycle, returned) = sync_channel::<RecordBuf>(2 * BATCH);
+        let (recycle, returned) = sync_channel::<RecordBuf>(size);
         let handle = std::thread::Builder::new().spawn(move || {
             let (mut reader, source, _) = Source::open(&path)?;
             if bcf_identity(&reader)? != *identity {
@@ -99,7 +114,7 @@ impl Shards {
             }
             reader.seek(start)?;
             let mut cursor = reader.tell()?;
-            let mut batch = Vec::with_capacity(BATCH);
+            let mut batch = Vec::with_capacity(size);
             loop {
                 if Some(cursor) == end {
                     break;
@@ -139,11 +154,11 @@ impl Shards {
                     break;
                 }
                 batch.push(Ok((cursor, record)));
-                if batch.len() == BATCH {
+                if batch.len() == size {
                     if tx.send(batch).is_err() {
                         return Ok(());
                     }
-                    batch = Vec::with_capacity(BATCH);
+                    batch = Vec::with_capacity(size);
                 }
             }
             if !batch.is_empty() {
@@ -220,9 +235,13 @@ impl Parallel {
         }
         // A damaged index cannot block a sequential read.
         let starts = boundaries(path, cursor).unwrap_or_else(|_| vec![cursor]);
-        let engine = if starts.len() > 1 {
+        let rows = row_budget(stream.source.sample_names().len());
+        let active = threads.min(starts.len());
+        let batch_size = shard_batch(rows, active);
+        let engine = if active > 1 && batch_size != 0 {
             let mut shards = Shards {
                 path: path.into(),
+                batch_size,
                 identity: Arc::new(bcf_identity(&stream.reader)?),
                 header: stream.source.clone(),
                 active: VecDeque::new(),
@@ -232,14 +251,14 @@ impl Parallel {
                     .map(|(i, &s)| (s, starts.get(i + 1).copied()))
                     .collect(),
             };
-            for _ in 0..threads.min(starts.len()) {
+            for _ in 0..active {
                 shards.schedule()?;
             }
             Engine::Contigs(shards)
         } else {
             Engine::Records(
                 rayon::ThreadPoolBuilder::new()
-                    .num_threads(threads)
+                    .num_threads(threads.min(rows))
                     .build()
                     .map_err(io::Error::other)?,
             )
@@ -301,9 +320,10 @@ fn decode_batch(
     let Source::Bcf(r) = reader else {
         return Err(io::Error::other("expected a BCF stream"));
     };
-    let mut raw = Vec::with_capacity(BATCH);
+    let size = row_budget(header.sample_names().len()).min(MAX_BATCH);
+    let mut raw = Vec::with_capacity(size);
     let mut error = None;
-    for _ in 0..BATCH {
+    for _ in 0..size {
         let mut record = bcf::Record::default();
         match r.read_record(&mut record) {
             Ok(0) => break,
@@ -326,4 +346,24 @@ fn decode_batch(
         rows.push(Err(e));
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_ahead_respects_cohort_width() {
+        for width in [0, 1, 512, 2048, 2100, 16_385, 100_000, 131_073, usize::MAX] {
+            let rows = row_budget(width);
+            assert!(rows > 0);
+            for workers in 1..=64 {
+                let size = shard_batch(rows, workers);
+                assert!(5 * size * workers <= rows);
+            }
+        }
+        assert_eq!(shard_batch(row_budget(1), 8), 64);
+        assert_eq!(shard_batch(row_budget(100_000), 8), 0);
+        assert_eq!(row_budget(100_000), 1);
+    }
 }

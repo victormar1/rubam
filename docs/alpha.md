@@ -14,21 +14,21 @@ API checks.
 
 The workflow first tests the installed wheel against rubam's CRAM and
 parallel variant tests, then reports upstream API results separately.
-The table shows the local RC.1 baseline for those upstream cases. See
-[workflow runs](https://github.com/victormar1/rubam/actions/workflows/pysam-compat.yml)
-for hosted results. External cases excluded on Windows are counted separately.
+The [RC.2 validation run](https://github.com/victormar1/rubam/actions/runs/52087454867)
+used Python 3.11 on all three platforms. Excluded Windows cases are
+counted separately from skips issued by the upstream tests.
 
 | Platform | Passed | Skipped | External cases excluded | Failed |
 |---|---:|---:|---:|---:|
-| Linux, Python 3.10 | 1019 | 4 | 0 | 0 |
-| Windows, Python 3.11 | 1006 | 3 | 14 | 0 |
+| Linux | 1018 | 5 | 0 | 0 |
+| macOS | 1018 | 5 | 0 | 0 |
+| Windows | 1006 | 3 | 14 | 0 |
 
 The native group runs with `RUBAM_NATIVE_ONLY=1` and an empty tool
 search path. The workflow checks the split of all 1023 cases and fails
 if more than three native or two external cases are skipped. The 14
-external cases run separately on Linux and macOS. A second Windows run
-with external commands available through WSL passed 1018 tests with
-5 upstream skips. The Python extension ran natively on Windows.
+external cases run separately on Linux and macOS. Windows collects them
+without requiring POSIX commands or third-party HTS executables.
 
 On Windows the three `TestLogging` cases leave a file handler open at
 teardown. Only that group loads [close_test_log.py](../.github/compat/close_test_log.py)
@@ -354,16 +354,24 @@ returning an error from a callback.
 `VariantFile(path, threads=4)` enables parallel sequential decoding.
 The default is one thread. Valid requests are 1 through 64. Parallel text
 VCF readers deliver complete lines in file order, including repeated
-positions. Each worker accepts one block at a time, up to 256 rows. For
+positions. The first request decodes one row before read-ahead starts.
+Each worker accepts one block at a time, up to 256 rows. For
 large cohorts the reader groups four rows when possible. It reduces the
 number of workers and then the block size to limit scheduled blocks to
 131,072 sample columns in total (rows × samples × workers), or one row
-if it alone exceeds that limit. A block also ends after 1 MiB of text.
-A single line may exceed that target. These limits govern read-ahead.
-Memory also depends on FORMAT values, reusable buffers and retained records.
+if it alone exceeds that limit. Above 16,384 samples a single worker
+decodes text even when more were requested. The `threads` property
+reports the request. A block also ends after 1 MiB of text. A single
+line may exceed that target.
 
-Indexed BCF uses physical contig boundaries from CSI, falling back to
-batches of 64. When reopening the input for another contig, the reader
+Indexed BCF uses physical contig boundaries from CSI. Batches contain up
+to 64 records. Their size decreases with the number of samples and active
+contigs. When the same sample budget cannot accommodate all queues, the
+reader shares one cursor and decodes bounded batches in parallel, as for
+unindexed BCF. These limits govern read-ahead. Memory also depends on
+FORMAT values, reusable buffers and records retained by the caller.
+
+When reopening the input for another contig, the reader
 checks the file identity and header. Equivalent offsets at the end of one
 BGZF block and the start of the next are valid. An offset inside a record
 raises an error. A missing or unreadable index does not prevent sequential

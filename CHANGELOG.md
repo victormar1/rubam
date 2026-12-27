@@ -9,7 +9,7 @@ versioning follows [SemVer](https://semver.org/) starting at v0.3.0.
 ### 0.6.0-rc.2
 
 - Batch wide text VCF records for parallel decoding and limit read-ahead
-  across workers by sample count. Share the decoding header and move selected
+  across VCF and BCF workers by sample count. Share the decoding header and move selected
   sample columns without cloning the whole cohort.
 - Reject a replacement BCF file when a parallel reader reopens it. Accept
   equivalent BGZF offsets at contig boundaries and reject offsets inside

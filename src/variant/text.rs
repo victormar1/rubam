@@ -82,6 +82,7 @@ pub(super) struct Text {
     pending: VecDeque<Worker>,
     current: Option<Worker>,
     size: usize,
+    first: bool,
     offset: u64,
     eof: bool,
     error: Option<io::Error>,
@@ -92,9 +93,8 @@ pub(super) struct Text {
 // when possible. Bound total read-ahead by sample count as well as bytes:
 // a short GT string expands into several allocations per sample.
 fn layout(samples: usize, threads: usize) -> (usize, usize) {
-    const SAMPLE_BUDGET: usize = 128 * 1024;
     let width = samples.max(1);
-    let rows = (SAMPLE_BUDGET / width).max(1);
+    let rows = super::parallel::row_budget(samples);
     let size = (2048 / width).clamp(4, 256).min(rows);
     (size, threads.min(rows / size))
 }
@@ -110,6 +110,7 @@ impl Text {
             pending: VecDeque::new(),
             current: None,
             size,
+            first: true,
             offset,
             eof: false,
             error: None,
@@ -120,10 +121,10 @@ impl Text {
         self.current.as_ref().map(|w| w.recycle.clone())
     }
 
-    fn frame(&mut self, source: &mut Source, mut bytes: Vec<u8>) -> Block {
+    fn frame(&mut self, source: &mut Source, mut bytes: Vec<u8>, limit: usize) -> Block {
         bytes.clear();
-        let mut ends = Vec::with_capacity(self.size);
-        while ends.len() < self.size && bytes.len() < 1024 * 1024 {
+        let mut ends = Vec::with_capacity(limit);
+        while ends.len() < limit && bytes.len() < 1024 * 1024 {
             let before = bytes.len();
             let result = match source {
                 Source::Bgzf(r) => {
@@ -170,11 +171,15 @@ impl Text {
             self.idle.push(w);
         }
         let failed = || io::Error::other("VCF worker stopped unexpectedly");
+        // Deliver the first record without waiting for all workers to
+        // fill their batches. A one-record preview needs no read-ahead.
+        let first = std::mem::take(&mut self.first);
+        let limit = if first { 1 } else { self.size };
         while !self.eof {
             let Some(mut w) = self.idle.pop() else {
                 break;
             };
-            let block = self.frame(source, std::mem::take(&mut w.buffer));
+            let block = self.frame(source, std::mem::take(&mut w.buffer), limit);
             if block.ends.is_empty() {
                 break;
             }
@@ -184,6 +189,9 @@ impl Text {
                 .send(block)
                 .map_err(|_| failed())?;
             self.pending.push_back(w);
+            if first {
+                break;
+            }
         }
         let Some(mut w) = self.pending.pop_front() else {
             return self.error.take().map_or_else(|| Ok(Vec::new()), Err);
@@ -195,5 +203,24 @@ impl Text {
         }
         self.current = Some(w);
         Ok(batch)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_text_layout_always_makes_progress() {
+        assert_eq!(layout(0, 8), (256, 8));
+        assert_eq!(layout(2100, 8), (4, 8));
+        for n in [1, 2048, 2100, 16_384, 16_385, 100_000, 131_073, usize::MAX] {
+            for threads in 1..=64 {
+                let (size, workers) = layout(n, threads);
+                assert!((1..=threads).contains(&workers));
+                assert!((1..=256).contains(&size));
+                assert!(size * workers <= crate::variant::parallel::row_budget(n));
+            }
+        }
     }
 }
