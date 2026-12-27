@@ -20,7 +20,7 @@ pub fn index(input: &str, csi: bool) -> PyResult<()> {
     index_native(input).map_err(|e| PyIOError::new_err(format!("index: {e}")))
 }
 
-/// Pure-Rust entry point used by the rubam-samtools shadow CLI in Phase C.
+/// Write a BAI for a coordinate-sorted BAM. Use CSI for longer references.
 pub fn index_native(input: &str) -> std::io::Result<()> {
     let bam::Index::Bai(index) = build(input, false)? else {
         return Err(std::io::Error::other("reference too long for BAI, use CSI"));

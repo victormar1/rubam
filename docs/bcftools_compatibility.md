@@ -1,4 +1,6 @@
-# Native bcftools commands in 0.6.0
+# Native bcftools commands in 0.6.1
+
+[Guide index](README.md) · [Installing the standalone commands](rust.md#install-the-commands)
 
 ## pysam command dispatch
 
@@ -80,9 +82,18 @@ exit code 1. See the interruption and output rules for `sort` below.
 | `index` | `-t`, `-c`, `-f` | TBI or CSI for a sorted BGZF VCF, CSI for a BCF |
 | `stats` | | Records, no-ALT, SNP, MNP, indel, complex, Ts/Tv and genotype counts per sample, in its own layout |
 
-`-o` is required. `-O v`, `z` or `b` sets the format, which otherwise follows
-the extension of the output. Other bcftools commands and options, including
-filter expressions, `-R`, `-S` and `-m +`, are not implemented.
+The CLI requires `-o` for `view`, `norm`, `concat`, `sort` and `query`.
+For the four commands that write variants, `-O v`, `-O z` or `-O b` sets
+the format. Otherwise the output extension selects it. `query` writes text.
+`stats` prints to stdout and includes the input path and sample names.
+Review both before sharing a report.
+
+Standalone `index` writes next to its input and defaults to TBI. For BCF,
+select CSI with `rubam-bcftools index -c calls.bcf` or the Python function
+`rubam.tools.bcftools.index("calls.bcf", csi=True)`. The compatibility
+wrapper at the top of this page defaults to CSI.
+
+Filter expressions, `-R`, `-S` and `-m +` are outside the standalone subset.
 
 For `sort`, `-m` takes a positive integer in bytes with an optional binary
 suffix `K`, `M` or `G` (case insensitive). The default is 64 MiB. `-T` names
@@ -104,4 +115,8 @@ atomic replacement. Streams can carry a partial result on failure.
 
 ## Checks
 
-`tests/test_variant_correctness.py` holds values obtained with bcftools 1.13.
+The [standalone comparisons](../tests/test_variant_correctness.py) include
+values from bcftools 1.13. The [dispatch tests](../tests/test_compat_bcftools_dispatch.py)
+compare the compatibility wrapper with pysam 0.24.1 where available.
+[Native-only tests](../tests/test_compat_bcftools_native.py) cover calls
+that must work without executables on `PATH`.

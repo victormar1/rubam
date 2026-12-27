@@ -1,7 +1,15 @@
-# rubam 0.6.0
+# Reading, writing and validating files in rubam 0.6.1
 
-The Python distribution, native extension and Rust crate all use `0.6.0`.
-Run `rubam doctor` to check the installed versions and available commands.
+[Guide index](README.md) · [Coordinates](#coordinates-and-file-lifetime) ·
+[CRAM](#cram-reader-contracts) · [VCF and BCF queries](#streaming-indexed-variants) ·
+[Sample selection](#selecting-and-checking-variants) ·
+[Analytics](#analytics-and-memory-budgets) · [VCF recovery](#recovering-text-vcf) ·
+[Disk sorting](#sorting-vcf-and-bcf-on-disk) · [Parallel reads](#multi-threaded-variants)
+
+This guide describes the main `rubam` API unless a compatibility class
+is named explicitly. The filename `alpha.md` is retained for existing links.
+The 0.6.1 documentation release preserves the behavior of 0.6.0.
+Run `rubam doctor` to check the installed distribution, extension and tools.
 
 ## pysam compatibility checks
 
@@ -14,7 +22,7 @@ API checks.
 
 The workflow first tests the installed wheel against rubam's CRAM and
 parallel variant tests, then reports upstream API results separately.
-The [RC.2 validation run](https://github.com/victormar1/rubam/actions/runs/52088209816)
+The [0.6.0 validation run](https://github.com/victormar1/rubam/actions/runs/52097249347)
 used Python 3.11 on all three platforms. Excluded Windows cases are
 counted separately from skips issued by the upstream tests.
 
@@ -69,9 +77,41 @@ missing and incorrect references, and EOF after partial iteration.
 Single-threaded performance depends on codecs, read lengths and reference
 access. Measure the thread count on representative data.
 
+### CRAI queries and reader lifetime
+
+Sequential CRAM reads use one container at a time.
+Iteration, `head`, `reset` and `fetch(until_eof=True)` work without CRAI.
+Indexed CRAM queries, `count`, `count_coverage`, `pileup` and depth require CRAI.
+Provide `reference_filename` for externally referenced CRAM. Free depth,
+pileup and count functions also accept that keyword. CRAM decoding uses a
+single reader per query. The test matrix covers CRAM 3.0 and 3.1,
+embedded and external references, reference-free data, multiple slices
+per container and mixed-reference slices. Indexed queries select each
+matching physical container once. Only matching slices are decoded.
+A selected offset, length or reference inconsistent with the container
+raises an error. So does a missing start or zero span on the requested
+reference. The reader allows a one-base margin for short CRAI spans
+before applying the exact overlap filter to each record. An index that
+omits entire slices can still miss records. Rebuild the CRAI whenever
+the data changes.
+
+Stored tags are returned as decoded. Supply the matching FASTA to derive missing MD and NM tags,
+including for files with an embedded reference. Without a FASTA these
+two derived tags may differ from htslib defaults.
+Codec support outside these fixtures remains experimental.
+The main reader does not support virtual-offset seek or tell on CRAM.
+
+Indexed CRAM `fetch` owns an independent reader that remains usable after the parent file closes. It holds a
+query plan and decodes one container at a time. A later damaged slice
+can raise an error during iteration. Always consume the iterator before
+treating its results as complete. Retained BAM and CRAM reads share an
+immutable header within each iterator. Count and coverage consume records
+as they are decoded.
+
 ## Coordinates and file lifetime
 
-See [Migration from 0.3.13](regressions.md). Numeric fetches are zero-based and
+See the [coordinate examples and count filters](README.md#coordinates-and-filters) and
+[migration notes](regressions.md). Numeric fetches are zero-based and
 end-exclusive. Use `fetch_1based` for inclusive VCF positions. Sequential
 iteration uses a cursor. Save positions with `tell()` and restore them with
 `seek(offset)` on the same input, or use `reset()`. Offsets are BGZF virtual
@@ -125,7 +165,12 @@ mismatched index entry. Keep both files unchanged throughout the read.
 
 ### Export a region safely
 
+Use an indexed input containing samples `sample_a` and `sample_b`. Choose
+a fresh output path and keep the original file and its index unchanged.
+
 ```python
+import rubam
+
 with rubam.VariantFile("input.vcf.gz") as source:
     source.subset_samples(["sample_b", "sample_a"])
     count = source.export_region("chr1", 99, 200, "region.vcf.gz")
@@ -198,7 +243,9 @@ threshold, in BED coordinates. Empty intervals have null summary statistics.
 
 Use the `numpy` extra for arrays, `analytics` for pandas and PyArrow, or
 `polars` for the Polars adapter. These packages are optional. The legacy
-list-returning functions remain available at the top level.
+list-returning functions remain available at the top level. The following
+example needs `python -m pip install "rubam[analytics]"` and an indexed BAM
+whose `chr1` spans at least 100,000 bases. Choose fresh output names.
 
 ```python
 from rubam import analytics
@@ -399,14 +446,14 @@ Throughput depends on contig balance, storage and record complexity.
 
 ## Native tools and limits
 
-- In 0.6.0 the wheel runs [selected bcftools commands](bcftools_compatibility.md#pysam-command-dispatch)
+- The wheel runs [selected bcftools commands](bcftools_compatibility.md#pysam-command-dispatch)
   through `rubam.compat.pysam`. Use `native_only=True` for one call or
   `RUBAM_NATIVE_ONLY=1` for the process. `rubam doctor` lists support for
   `index`, `query` and `view` alongside the samtools commands.
 
-- Install the standalone Windows, Linux or macOS executables from the source
-  checkout using `cargo install --path . --locked --no-default-features --bins`.
-  The Python wheel includes the Python CLI. The legacy `rubam.samtools` and
+- [Install the standalone commands](rust.md#install-the-commands) from
+  crates.io or build them in the source checkout. The Python wheel supplies
+  `rubam`. The legacy `rubam.samtools` and
   `rubam.bcftools` subprocess wrappers still require a matching external executable.
 - `rubam-samtools depth -a -b targets.bed -q 13 -Q 0 -o out.tsv in.bam`
   accepts a BED union or `-r chr1:1-100`, one indexed BAM or CRAM, `-@` BAM workers
@@ -418,36 +465,8 @@ Throughput depends on contig balance, storage and record complexity.
   space for runs. Final replacement happens beside the destination.
   The merge command requires sorted inputs and compatible dictionaries and
   metadata. Rebuild indexes after replacing data.
-- `AlignmentFile.fetch` streams BAM via BAI or CSI. The Rust API also exposes
-  `fetch_with_index`. Sequential CRAM reads use one container at a time.
-  Iteration, `head`, `reset` and `fetch(until_eof=True)` work without CRAI.
-  Indexed CRAM queries, count, count_coverage, pileup and depth require CRAI.
-  Provide `reference_filename` for externally referenced CRAM. Free depth,
-  pileup and count functions also accept that keyword. CRAM decoding uses a
-  single reader per query. The test matrix covers CRAM 3.0 and 3.1,
-  embedded and external references, reference-free data, multiple slices
-  per container and mixed-reference slices. Indexed queries select each
-  matching physical container once. Only matching slices are decoded.
-  A selected offset, length or reference inconsistent with the container
-  raises an error. So does a missing start or zero span on the requested
-  reference. The reader allows a one-base margin for short CRAI spans
-  before applying the exact overlap filter to each record. An index that
-  omits entire slices can still miss records. Rebuild the CRAI whenever
-  the data changes. Stored tags are returned as
-  decoded. Supply the matching FASTA to derive missing MD and NM tags,
-  including for files with an embedded reference. Without a FASTA these
-  two derived tags may differ from htslib defaults.
-  Codec support outside these fixtures remains experimental.
-  The main `rubam.AlignmentFile` reader accepts versions 3.0 and 3.1.
-  It does not support CRAM writing or virtual-offset seek/tell. Use
-  `rubam.compat.pysam.AlignmentFile` for CRAM writing.
-  Indexed CRAM `fetch` owns an independent
-  reader that remains usable after the parent file closes. It holds a
-  query plan and decodes one container at a time. A later damaged slice
-  can raise an error during iteration. Always consume the iterator before
-  treating its results as complete. Retained BAM and CRAM reads share an
-  immutable header within each iterator. Count and coverage consume records
-  as they are decoded.
+- `AlignmentFile.fetch` streams BAM via BAI or CSI. The [Rust API](rust.md)
+  also exposes `fetch_with_index`. For CRAM, see [CRAI queries and reader lifetime](#crai-queries-and-reader-lifetime).
 - `FastxFile` detects gzip and BGZF by content. FASTQ sequences and
   qualities may wrap onto multiple lines. Short or extra qualities raise
   an error. Memory use scales with the largest record.
@@ -466,8 +485,9 @@ Throughput depends on contig balance, storage and record complexity.
 
 ## Reproducible checks
 
-Run `cargo test --locked --no-default-features`, build the standalone binaries,
-then `maturin develop --release --locked` and `python -m pytest -q`.
+Follow the [contributor instructions](https://github.com/victormar1/rubam/blob/main/CONTRIBUTING.md)
+to run the Rust tests, build the binaries and install the extension.
+Check the [installed wheel](wheel_smoke_test.md) from outside the repository.
 For distribution, run `python .github/clean_wheel.py dist` on the unsigned
 wheels before signing. It removes local Cargo URIs from CycloneDX metadata
 and refreshes the wheel manifest. Also remap local source paths at compile

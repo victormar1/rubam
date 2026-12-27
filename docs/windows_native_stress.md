@@ -1,64 +1,54 @@
-# Windows-native stress tests
+# Windows paths and file handles
 
-**Last updated: 2026-05-14 (against rubam v0.3.2 / Python 3.11.10).**
+The [Windows tests](../tests/test_windows_native_stress.py) exercise the
+native Python extension in a Windows process. Running them under Linux
+or WSL skips the module's seven Windows cases.
 
-Lightweight pytest suite at `tests/test_windows_native_stress.py` that
-validates `rubam`'s behavior under the path/filesystem conditions a real
-clinical/hospital Windows user encounters — not just the "pip install
-succeeds" baseline.
+## Run the checks
 
-Every case is auto-skipped on non-Windows, and every weird path is created
-inside a `tempfile.TemporaryDirectory` so nothing is left on disk after the run.
-
-## What is tested
-
-All cases exercise the **real public API** — `rubam.AlignmentFile(...)`
-*and* `rubam.get_depths(...)` — so the file is genuinely opened and
-parsed, not just `os.stat`-ed.
-
-| # | Case                                  | What it proves                                                                                                  |
-|---|---------------------------------------|-----------------------------------------------------------------------------------------------------------------|
-| a | Path containing **spaces**            | `C:\Users\X\Path With Space\test.bam` opens and yields the expected references / depths.                       |
-| b | Path containing **accents / non-ASCII** | `<tmp>\é_ü_中\test.bam` opens (NTFS is UTF-16 — but Rust's `std::fs` canonicalization is worth a check).        |
-| c | **Forward-slash vs back-slash** equivalence | The same file opens via `D:/...` and `D:\\...`.                                                                |
-| d | **Win32 `\\?\` long-path prefix**     | Verbatim Win32 path form (used to bypass `MAX_PATH` in deep clinical pipelines) opens correctly.                |
-| e | **Relative path** resolution          | `./smoke.bam` and `smoke.bam` resolve against the current working directory.                                    |
-| f | **`pathlib.Path`** object accepted directly | API ergonomics parity with pysam (which accepts `Path` everywhere).                                            |
-| g | **Open / close / reopen** in same process | Per-sample loops can reopen the same BAM after a clean `close()` — no Windows handle-lifecycle quirks.         |
-
-## Source fixture
-
-- `tests/fixtures/smoke.bam`     — single-contig synthetic BAM (`chr1`, length 1000)
-- `tests/fixtures/smoke.bam.bai` — companion index
-
-Copied into each test's `TemporaryDirectory` under the weird path; cleaned up
-on test exit.
-
-## How to run
+Use PowerShell with a Windows Python environment. From a matching source
+checkout, set up the [development build](https://github.com/victormar1/rubam/blob/main/CONTRIBUTING.md)
+and install NumPy and pytest. To check a published wheel instead, install
+it in a fresh environment and run against the test file from outside the
+checkout.
 
 ```powershell
-# from the repo root, inside your activated venv
-python -m pytest tests/test_windows_native_stress.py -v
+python -m pip install "rubam[numpy]==0.6.1" pytest
+python -I -m pytest -q .\rubam\tests\test_windows_native_stress.py
 ```
 
-## Results — rubam v0.3.2 (Windows 11, Python 3.11.10)
+The example assumes the checkout is named `rubam` and the current directory
+is its parent. The tests copy the synthetic BAM and its BAI into temporary
+directories. Set `TEMP` and `TMP` to a writable directory on the desired
+drive before starting Python if the system drive is constrained.
 
-```
-7 passed
-```
+## What is checked
 
-| # | Case                                   | Outcome  |
-|---|----------------------------------------|----------|
-| a | Path with spaces                       | PASS     |
-| b | Path with accents / non-ASCII          | PASS     |
-| c | Forward-slash vs back-slash            | PASS     |
-| d | Win32 `\\?\` long-path prefix          | PASS     |
-| e | Relative path resolution               | PASS     |
-| f | `pathlib.Path` accepted directly       | PASS     |
-| g | Open / close / reopen same file        | PASS     |
+| Case | Assertion |
+|---|---|
+| Spaces in a directory name | Open the BAM and read indexed depth |
+| Directory named `é_ü_中` | Resolve the non-ASCII path and its companion index |
+| Forward and backward slashes | Open the same BAM with both spellings |
+| Verbatim Win32 path prefix `\\?\` | Open a local absolute path using the prefix |
+| Relative paths | Resolve both `./smoke.bam` and `smoke.bam` from the temporary working directory |
+| `pathlib.Path` | Pass a path object directly to `AlignmentFile`, `get_depths`, `get_depths_numpy` and `depth_chunks` |
+| Close and reopen | Confirm `is_open` changes, reopen the same path and compare reference names across three opens |
 
-All seven cases — including the gnarly ones (accents, `\\?\` prefix,
-forward/backslash mixing, native `pathlib.Path` acceptance) — pass
-cleanly on the current build. PyO3 signatures now use `PathBuf`,
-which derives `FromPyObject` over `os.PathLike` and therefore
-accepts `pathlib.Path` directly, matching pysam ergonomics.
+The first five cases verify the `chr1` reference, its length of 1,000 bases
+and positive coverage somewhere in the first 100 bases. The path-object
+case checks the lengths and shapes of the outputs. The final case checks
+the handle lifecycle. These cases do not establish support for network
+shares, every path longer than 260 characters or all Python path arguments.
+
+## Results and practical limits
+
+All seven cases passed on Windows with CPython 3.11.10 using both the
+0.6.0 wheel and the 0.6.1 release build from source. The [integration workflow](../.github/workflows/integration.yaml)
+also runs these tests on Windows for Python 3.8–3.13. See the separate
+[wheel matrix](wheel_smoke_test.md) for clean installations.
+
+Use a context manager for readers and writers. An independent
+[variant query](alpha.md#streaming-indexed-variants) can keep its own handle
+after the parent closes. Exhaust the iterator or call `query.close()` before
+replacing the file. A successful reopen alone does not prove that another
+process can replace the file while a reader is active.

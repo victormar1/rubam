@@ -1,9 +1,9 @@
-//! Pure-Rust ports of bcftools subcommands.
+//! Operations on VCF and BCF files.
 //!
-//! Mirrors `src/tools/` (samtools side). Each subcommand file exposes a
-//! `_native` Rust function (`io::Result`) and a pyfunction wrapper. The
-//! `rubam-bcftools` shadow CLI binary in `src/bin/bcftools.rs` calls the
-//! native fns.
+//! [`sort`] orders records using temporary files, [`index`] builds TBI and
+//! CSI indexes, and [`query`] writes formatted fields. See the
+//! [command guide](https://github.com/victormar1/rubam/blob/main/docs/bcftools_compatibility.md)
+//! for file formats and options.
 
 pub mod concat;
 pub mod index;

@@ -1,4 +1,4 @@
-//! Crate error type. Public so HARMOS can match on it.
+//! Errors returned by the BAM reader and record accessors.
 
 use thiserror::Error;
 

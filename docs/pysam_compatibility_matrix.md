@@ -1,191 +1,88 @@
-# rubam ↔ pysam compatibility matrix
+# Choosing a Python API in rubam 0.6.1
 
-**0.6.0** · See [verified behavior and limits](alpha.md).
-This page is about the classes of `rubam` itself. `rubam.compat.pysam` has the
-[Python interface of pysam](../README.md#use-it-as-pysam).
-The matrix describes the subset tested by this repository. Historical rows
-outside that subset are retained for context. Check the exact options before
-substituting rubam for another reader.
+[User guide](README.md) · [Reader contracts](alpha.md) · [Migration notes](regressions.md)
 
-Status legend:
+## Choose the import
 
-| status | meaning |
+| If you need to… | Use | Scope |
+|---|---|---|
+| Run code written for the pysam 0.24.1 Python API | `from rubam.compat import pysam` | File objects, records and command wrappers with pysam calling conventions |
+| Calculate depth, stream indexed variants or export a region | `import rubam` | rubam's own readers and functions, with the defaults below |
+| Compare the implementations | Import the upstream `pysam` package and `from rubam.compat import pysam as compat` | Keep the modules separate and use the same files, filters and intervals |
+
+For a script you can edit, import the compatibility module directly.
+
+```python
+from rubam.compat import pysam
+
+with pysam.AlignmentFile("sample.bam", "rb") as bam:
+    for read in bam.fetch("chr1", 100, 200):
+        print(read.reference_start, read.mapping_quality)
+```
+
+If a dependency imports `pysam` itself, install the alias at application
+startup, before importing that dependency or pysam.
+
+```python
+from rubam.compat import install_as_pysam
+
+install_as_pysam()
+import pysam
+```
+
+The alias affects imports in the current Python process. Use a fresh
+process to switch back. Cython `cimport pysam`, linking against the
+pysam C libraries and upstream type stubs are outside the compatibility
+contract.
+
+## Files and commands
+
+| Task | `rubam.compat.pysam` | Main `rubam` API |
+|---|---|---|
+| Alignment files | SAM, BAM and CRAM. CRAM writing supports 2.1, 3.0 and 3.1 | Read and write BAM. Read [CRAM 3.0 and 3.1](alpha.md#cram-reader-contracts) with the tested codecs |
+| Sequential reads | Use `fetch(until_eof=True)` to consume the remaining alignment stream | Iterate the file or use `fetch(until_eof=True)`. Indexed queries have independent readers |
+| Reference and text files | `FastaFile`, `FastxFile`, `TabixFile` and `BGZFile` | Use `TabixFile.fetch` for indexed intervals. Prefer the compatibility classes for existing pysam scripts |
+| Variants | `VariantFile` and pysam-style headers, records and samples | `VariantFile` with [parallel iteration](alpha.md#multi-threaded-variants), `fetch_1based` and `export_region` |
+| Remote files | Read supported URLs with a server and index suitable for the requested access. Write locally | Use local files for the indexed examples here |
+| Commands | [samtools](samtools_compatibility.md) and [bcftools](bcftools_compatibility.md) wrappers, with optional external execution | `rubam.tools` functions take Python arguments. `rubam.samtools` and `rubam.bcftools` launch external programs |
+
+Set `RUBAM_NATIVE_ONLY=1` to prevent external command execution. A
+compatibility command also accepts `native_only=True` for one call.
+The setting concerns command dispatch. It does not disable network
+access by a remote reader.
+
+## Alignment methods on the main API
+
+For numeric arguments, `fetch("chr1", 100, 200)` includes bases 101
+through 200. A read overlapping the interval can start before it. See
+[coordinates and filters](README.md#coordinates-and-filters) for a
+runnable comparison.
+
+| Operation | Behavior to check |
 |---|---|
-| **full** | API parity, tested, no known divergence |
-| **partial** | works for the documented subset, divergence elsewhere documented |
-| **experimental** | API exists but may fail or panic on real inputs; not production-ready |
-| **none** | not implemented; will raise `NotImplementedError` |
-| **roadmap** | scheduled for a future rubam version |
+| `AlignmentFile.count` | Takes a contig and defaults to `read_callback="nofilter"`. The free `count_reads` function takes one-based inclusive coordinates and excludes flags `0x704` by default |
+| `count_coverage` | Returns A, C, G and T counts. The default base quality threshold is 15 and the default callback is `"all"` |
+| `pileup` | Defaults to `min_bq=13`, `max_depth=8000` and `truncate=True`. Both mates can contribute in an overlap. Deletions and reference skips add no bases. For comparisons use the same filters and distinguish qualifying bases from pysam's `nsegments` |
+| `find_introns(reads)` | Counts skipped regions in CIGAR strings. Keys include the reference ID, start and end |
+| `tell`, `seek`, `reset` | BAM uses BGZF virtual offsets. The main CRAM reader has no virtual-offset seek or tell |
+| `AlignedSegment` | `query_sequence` includes soft clips. `query_alignment_sequence` and `query_alignment_qualities` cover the aligned part. Use `get_forward_sequence()` for sequencing orientation |
+| CIGAR and tags | `cigartuples`, `get_cigar_stats()`, `get_aligned_pairs()`, `get_tag()`, `has_tag()`, `modified_bases` and `modified_bases_forward` are available. Reference-derived fields depend on the input tags and reference |
 
-## `pysam.AlignmentFile`
+## Variant methods on the main API
 
-| pysam member | rubam status | tested | notes |
-|---|---|---|---|
-| `AlignmentFile(path, "rb")` | **full** (BAM) | yes | indexed (.bai/.csi) or streaming (no index) |
-| `AlignmentFile(path, "wb", template=...)` | **full (BAM)** | yes | Header copied from the source. Since v0.3.3, mutated and synthetic records (built via `rubam.AlignedSegment(header=...)`) are accepted in addition to pass-through reads |
-| `AlignmentFile(path, "wb", header=Header)` | **full (BAM)** | yes | Same as `template=` form, but the header is supplied explicitly |
-| `AlignmentFile.write(segment)` | **full (BAM)** | yes | Validated by `tests/test_bam_write_path.py` (samtools-cross-validated record count) + `tests/test_bam_write_field_level.py` (field-level roundtrip on every record) + `tests/test_aligned_segment_setters.py` (synthetic + mutated records) + `tests/test_bam_write_builder.py` (full mutation/builder + `to_dict`/`from_dict` roundtrip, samtools-cross-validated). CRAM write remains roadmap |
-| `AlignmentFile.close()` | **full** | yes | Writes the BGZF EOF block on writers (so `samtools view` accepts the output as well-formed) |
-| `AlignmentFile(path, "rb", reference_filename=...)` | experimental | yes | CRAM iteration without CRAI, indexed queries with CRAI, matching external FASTA where required. CRAM 3.0/3.1 fixture matrix includes multi-slice containers |
-| `fetch(contig=None, start=0, end=None, *, until_eof=False)` | **full** (BAM), **experimental** (CRAM) | yes | `(contig, start, end)` indexed query OR `until_eof=True` for sequential BAM or CRAM iteration |
-| `__iter__()` | **full** (BAM), **experimental** (CRAM) | yes | streaming reader for BAM or CRAM |
-| `pileup(contig, start, end)` | **partial** | yes | returns rubam's samtools-depth-conformant counts; differs from `pysam.pileup().nsegments` on indel-rich data (see Sup. S4) |
-| `count_coverage(contig, start, end)` | **full** | yes | matches `pysam.count_coverage` on the tested datasets |
-| `count(contig, start=None, end=None, ...)` | **full** (BAM), **experimental** (CRAM) | yes | when `start`/`end` are omitted, defaults to the whole contig (1..reference_length). Default `read_callback='nofilter'` matches pysam; `read_callback='all'` / `min_mapq` / `flag_required` / `flag_filtered` knobs supported |
-| `get_reference_length(contig)` | **full** | yes | raises `KeyError` on unknown contig (matches pysam) |
-| `head(n)` | **full** (BAM), **experimental** (CRAM) | yes | streaming read of first N records |
-| `head_index` | **none** | n/a | roadmap |
-| `references` (getter) | **full** | yes | tuple of contig names |
-| `lengths` (getter) | **full** | yes | tuple of contig lengths |
-| `nreferences` (getter) | **full** | yes | |
-| `header` (getter) | **partial** | yes | `to_dict()` exposes `SQ` only; `@HD`, `@RG`, `@PG`, `@CO` parsing not exposed yet |
-| `has_index()` | **full** | yes | checks `.bai`/`.csi`/`.crai` |
-| `check_index()` | **full** | yes | |
-| `get_index_statistics()` | **partial** (BAM only) | yes | CRAM raises `PyIOError` |
-| `close()` | **full** | yes | |
-| `__enter__`/`__exit__` | **full** | yes | context manager |
-| `write(segment)` | **full (BAM)** | yes | Live in v0.3.2 for BAM read-pass-through, extended to mutated and synthetic records in v0.3.3. CRAM write still roadmap v1.0 |
-| `mate(segment)` | partial | yes | indexed BAM, independent of the sequential cursor |
-| `seek` / `tell` / `reset` | partial | yes | sequential BAM, virtual offsets |
-| `find_introns(reads)` | partial | yes | returns contig ID with each interval |
+| Operation | Behavior to check |
+|---|---|
+| `fetch` and `fetch_1based` | Both stream overlapping records. Use BGZF VCF with TBI or CSI, or BCF with CSI. Handle exceptions around the entire loop. Close a query when stopping early |
+| `VariantRecord` | `pos` is one-based. `start` is zero-based and `stop` is exclusive. Check `ref`, `alts`, `filter`, `info` and `samples` against the header declarations |
+| Genotypes | Read `sample["GT"]` and `sample.phased` separately. See the [VCF conformance fixtures](vcf_conformance_matrix.md) for missing values and array fields |
+| `subset_samples` | Select once, before reading. Check the resulting header order and retained metadata [before sharing](alpha.md#selecting-and-checking-variants) |
+| `export_region` | Choose a new output name. The method returns a record count. Build a fresh index after [successful export](alpha.md#export-a-region-safely) |
 
-## `pysam.AlignedSegment`
+## What the tests cover
 
-| pysam member | rubam status | tested |
-|---|---|---|
-| `query_name` | full | yes |
-| `query_sequence` | full | yes |
-| `query_qualities` | full | yes |
-| `query_length` | full | yes |
-| `cigarstring` | full | yes |
-| `cigartuples` | full | yes |
-| `flag` | full | yes |
-| `is_paired` / `is_proper_pair` / `is_unmapped` / `is_mate_unmapped` / `is_reverse` / `is_mate_reverse` / `is_read1` / `is_read2` / `is_secondary` / `is_qcfail` / `is_duplicate` / `is_supplementary` | full | yes |
-| `mapping_quality` | full | yes |
-| `reference_id` | full | yes |
-| `reference_name` | full | yes |
-| `reference_start` | full | yes |
-| `reference_end` | full | yes |
-| `template_length` | full | yes |
-| `get_blocks()` | full | yes |
-| `get_reference_positions()` | full | yes |
-| `get_overlap(start, end)` | full | yes |
-| `tags` (list) | partial | yes | scalar tags and seven BAM array subtypes |
-| `has_tag(name)` | full | yes |
-| `get_tag(name)` | partial | yes | arrays are returned as Python `array.array` |
-| `set_tag(name, value)` | partial | yes | scalar tags and typed arrays |
-| `remove_tag(name)` | **full** | yes | no-op when tag absent (matches pysam) |
-| `query_name` (setter) | **full** | yes | property assignment |
-| `flag` (setter) | **full** | yes | property assignment |
-| `reference_id` (setter) | **full** | yes | property assignment; 0-based; `None` to unset |
-| `reference_start` (setter) | **full** | yes | property assignment; 0-based external, converted to 1-based internally |
-| `mapping_quality` (setter) | **full** | yes | property assignment; 255 stored as the SAM "missing" sentinel |
-| `template_length` (setter) | **full** | yes | property assignment |
-| `mate_reference_id` (setter) | **full** | yes | property assignment |
-| `mate_reference_start` (setter) | **full** | yes | property assignment; 0-based external |
-| `query_sequence` (setter) | **full** | yes | property assignment |
-| `query_qualities` (setter) | **full** | yes | property assignment from a `list[int]` |
-| `cigarstring` (setter) | **full** | yes | parses pysam-style "10S140M" strings |
-| `cigartuples` (setter) | **full** | yes | accepts list of `(op_code, len)` tuples (pysam codes 0..=8) |
-| `set_is_*` (12 flag-bit helpers) | **full** | yes | `set_is_paired`, `set_is_proper_pair`, `set_is_unmapped`, `set_mate_is_unmapped`, `set_is_reverse`, `set_mate_is_reverse`, `set_is_read1`, `set_is_read2`, `set_is_secondary`, `set_is_qcfail`, `set_is_duplicate`, `set_is_supplementary` |
-| `AlignedSegment(header=...)` constructor | **full** | yes | synthesise records from scratch then `out.write(seg)` |
-| `next_reference_id` / `next_reference_start` (setters) | **full** | yes | pysam aliases for `mate_reference_id` / `mate_reference_start` |
-| `tags` (bulk setter) | **full** | yes | `seg.tags = [(name, value), ...]` clears existing tags first |
-| `to_dict()` / `from_dict(header, d)` | **full** | yes | round-trip via the pysam-compatible dict surface (name / flag / ref_name / ref_pos / map_quality / cigar / next_ref_name / next_ref_pos / length / seq / qual / tags) |
-| `query_alignment_sequence` | **none** | n/a | roadmap |
-| `query_alignment_qualities` | partial | yes |
-| `get_aligned_pairs(with_seq=True)` / `get_reference_sequence` | partial, requires MD | yes |
-| `get_cigar_stats` | bases then blocks, including NM | yes |
-| `modified_bases` / `modified_bases_forward` | partial, malformed tags raise | yes |
-
-## `pysam.VariantFile`
-
-| pysam member | rubam status | tested | notes |
-|---|---|---|---|
-| `VariantFile(path)` | full | yes | ordinary gzip supports sequential access. Reads `.vcf`, `.vcf.gz`, `.bcf` |
-| `__iter__()` | full | yes | iterates `VariantRecord` |
-| `fetch(contig, start, end)` | **partial** | yes | [Independent streaming VCF/BCF queries](alpha.md#streaming-indexed-variants). Decoding errors can occur during iteration |
-| `seek` / `tell` / `reset` | partial | yes | uncompressed offsets for plain and gzip VCF, virtual offsets for BGZF and BCF |
-| `index()` | partial | yes | TBI or CSI on disk for BGZF VCF, CSI for BCF |
-| `subset_samples` / `drop_samples` | partial | yes | reader only, before iteration. See the [projection policy](alpha.md) |
-| `header` | partial | yes | basic fields exposed |
-| `close()` | full | yes |
-| `write(record)` | **full** | yes | wired in v0.3.0, validated end-to-end in v0.3.3 (220/220 records roundtrip via `tests/test_variant_file.py::test_write_*_round_trip` covering plain VCF, BGZF VCF, BCF, and constructed-record-then-write) |
-
-## `pysam.VariantRecord`
-
-| pysam member | rubam status | tested | notes |
-|---|---|---|---|
-| `chrom` / `pos` / `id` / `ref` / `alts` / `qual` / `filter` | full | yes | the 7-tuple validated on 319 349 GIAB records (100 %) |
-| `info` dict | partial | yes | scalar INFO fields parsed; Number=A/R/G see `vcf_conformance_matrix.md` |
-| `samples` dict | partial | yes | GT/DP/AD/GQ scalars; PL arrays subject to Number=G limitation |
-| `samples["X"]["GT"]` | partial | yes | unphased and phased both parse; includes a phased triploid example |
-| `start` / `stop` / `rlen` | full | yes | |
-| `format` | partial | yes | FORMAT header reads ok; missing values represented as `None` |
-| BND (symbolic alleles `<DEL>`/`<DUP>`/`[contig:pos[` etc.) | **none** | n/a | parsed as opaque strings; no semantic support |
-| Polyploid genotypes | partial | yes | tested on phased triploid GT, no general validation of ploidy-dependent fields |
-
-## Command compatibility
-
-| Interface | In-process support | External programs |
-| --- | --- | --- |
-| `rubam.compat.pysam.bcftools` | [Local index, query and simple view](bcftools_compatibility.md#pysam-command-dispatch) | Other options, sample selection and versioned headers use bcftools |
-| `rubam.compat.pysam.samtools` | [Selected commands and options](samtools_compatibility.md) | Other calls use samtools |
-| `rubam.bcftools` and `rubam.samtools` | Legacy subprocess wrappers | Require a system or companion executable |
-
-Use `native_only=True` on compatibility commands or `RUBAM_NATIVE_ONLY=1`
-for the process to disallow external execution. The global setting also
-disables the legacy wrappers. `rubam doctor` reports capabilities and
-the availability of external programs.
-
-## `pysam.TabixFile`
-
-| pysam member | rubam status | tested | notes |
-|---|---|---|---|
-| `TabixFile(path, index=None)` | partial | yes | native TBI/CSI, UTF-8 BED, GFF and VCF lines, no subprocess |
-| `fetch(reference, start, end)` | **full** | yes | 0-based half-open, decoded lines as `str`. |
-| `contigs` (property) | **full** | yes | read from the native index header. |
-
-## Shadow CLIs
-
-| binary | covered subcommands | scope |
-|---|---|---|
-| `rubam-samtools` | `view`, `index`, `flagstat`, `merge`, `idxstats`, `calmd`, `faidx`, `sort`, `depth` | partial, see the [depth options](samtools_compatibility.md) |
-| `rubam-depth` | standalone depth extraction | one region, dense output |
-| `rubam-bcftools` | `view`, `query`, `sort`, `index`, `head` | partial — see `bcftools_compatibility.md` |
-
-These are **not full re-implementations**. They cover the option subsets
-exercised by the bench scripts and downstream consumers. Anything beyond
-that subset will exit non-zero with
-`feature X not implemented in rubam-{samtools,bcftools}`.
-
-## Rust crate API (`rubam::api::*`, no pyo3)
-
-| Type | Status | Notes |
-|---|---|---|
-| `AlignmentFile` | full (BAM) | read-side parity with `rust_htslib::bam::Reader` for the indexed-fetch path |
-| `AlignedSegment` | full | flag/cigar/seq/qual/tags |
-| `Header` | partial | `@SQ` only currently |
-| `Cigar`, `Aux`, `Error` | full | type names match `rust_htslib::bam::record` variants for drop-in pattern matching |
-
-## Limits
-
-CRAM writing, all-codec coverage, structural variant interpretation, and
-full samtools or bcftools command parity remain outside the tested scope.
-The pileup iterator counts qualifying bases. Both mates contribute to
-overlaps and deletions and introns add no bases. Its depth differs from
-pysam's raw `nsegments`.
-
-## How this matrix is maintained
-
-- Each pysam-shaped method has at least one row.
-- Status reflects test results, not aspirational behaviour.
-- When a row changes from `none` → `partial` → `full`, the relevant test
-  in `tests/test_alignment_file.py` or `tests/vcf_conformance/` is the
-  evidence and must be linked in the PR.
-- The reviewer "rubam is a drop-in pysam replacement" claim is **false**
-  and the manuscript must not state it. The correct phrasing since
-  v0.3.3 is *"a pysam-compatible read+write subset for BAM (read-side
-  parity, write-side covering the property setters, tag setters, flag
-  setters, and a synthetic-record constructor) plus pysam-shaped VCF
-  iteration, with strongest support for indexed coverage extraction"*.
+The [upstream results](alpha.md#pysam-compatibility-checks) cover the
+compatibility module under the `pysam` alias. They separate native tests,
+external commands and Windows logging. They do not measure feature coverage
+of the main API. For that API, see the [alignment tests](../tests/test_alignment_file.py),
+[CRAM comparisons](../tests/test_cram_interfaces.py) and
+[variant streaming tests](../tests/test_variant_streaming.py).

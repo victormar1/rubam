@@ -35,7 +35,7 @@ pub fn idxstats<'py>(py: Python<'py>, input: &str) -> PyResult<Bound<'py, PyList
     Ok(pylist)
 }
 
-/// Pure-Rust entry point used by the rubam-samtools shadow CLI in Phase C.
+/// Report reference lengths and alignment counts from the BAM index.
 /// Writes one tab-separated line per contig to `out`:
 /// `chrom\tlength\tmapped\tunmapped\n`, then `*` for reads without coordinates.
 pub fn idxstats_native<W: Write>(input: &str, out: &mut W) -> std::io::Result<()> {

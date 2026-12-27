@@ -1,16 +1,11 @@
-//! Aux — typed enum mirroring rust_htslib::bam::record::Aux.
-//!
-//! Bridge from noodles' Value (untyped Cow-based) to a typed enum keeps
-//! HARMOS's pattern-matching code drop-in.
+//! Typed BAM auxiliary tags and errors from tag lookup.
 
 use thiserror::Error;
 
 /// A typed BAM auxiliary tag value.
 ///
-/// Variant names and shapes match `rust_htslib::bam::record::Aux` so
-/// HARMOS's `record.aux(b"SA") -> Aux::String(s)` pattern works
-/// unchanged. Borrowed variants tie their lifetime to the parsed
-/// record's backing buffer.
+/// String and hexadecimal values borrow from the record. Arrays own their
+/// decoded vectors. Match `AuxError::NotFound` separately from decoding errors.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Aux<'a> {
     Char(u8),
@@ -48,9 +43,7 @@ pub enum AuxError {
 
 /// Convert a `noodles` field Value into our typed `Aux`.
 ///
-/// Scalar/string variants borrow directly from the noodles value, which itself
-/// borrows from the parent record. No allocation, no arena, no leak.
-///
+/// Scalars are copied and string values borrow from the parent record.
 /// Array variants own their decoded vectors.
 pub(crate) fn aux_from_noodles<'a>(
     tag_name: [u8; 2],

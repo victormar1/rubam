@@ -15,7 +15,7 @@ Do **not** open a public GitHub issue for security-sensitive reports.
 - We will acknowledge receipt within **14 calendar days**.
 - We will provide a triage assessment (accepted / needs-info / not-a-vuln)
   within the same window.
-- Fix timelines depend on severity; critical issues are prioritized over
+- Fix timelines depend on severity. Critical issues are prioritized over
   feature work.
 
 Coordinated disclosure is welcome — propose an embargo date and we will
@@ -27,19 +27,20 @@ Security fixes are backported to currently supported minor lines only.
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 0.4.x   | Yes (once released) |
-| 0.3.x   | Yes                |
-| < 0.3   | No                 |
+| 0.6.x   | Yes                |
+| 0.5.x   | Yes                |
+| < 0.5   | No                 |
 
-When a new minor (e.g. 0.5.x) ships, the oldest supported line is dropped
-from this table.
+When a new minor version ships, the oldest supported line drops out
+of this table.
 
 ## Supply-Chain Hardening
 
 - GitHub scans for supported secrets and checks pushes. Dependabot alerts
   are enabled for known dependency vulnerabilities.
 - The security workflow runs Cargo Audit and Cargo Deny on changes to
-  main, pull requests to main and a weekly schedule. Cargo Deny includes
+  `main` and `validation/release-*`, pull requests to `main` and a weekly
+  schedule. Cargo Deny includes
   the Python feature. The fuzz harness has a separate lockfile.
 - The release workflow builds from an existing version tag. The SBOM
   workflow generates CycloneDX reports for version tags.

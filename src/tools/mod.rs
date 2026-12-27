@@ -1,9 +1,8 @@
-//! Pure-Rust ports of samtools subcommands.
+//! Alignment, reference and variant file operations.
 //!
-//! Each public function (sort, index, view, merge, flagstat, idxstats,
-//! calmd, faidx) is also re-exposed via the `rubam.tools` Python namespace
-//! and the `rubam samtools` shadow CLI binary. Implementations land in
-//! Phase B tasks B2..B8.
+//! Use [`sort`], [`index`] and [`view`] for BAM. [`bcftools`] contains
+//! the VCF and BCF operations. The standalone programs expose subsets
+//! of these functions as `rubam-samtools` and `rubam-bcftools`.
 
 pub mod bcftools;
 pub mod calmd;

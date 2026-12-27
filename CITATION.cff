@@ -2,13 +2,13 @@ cff-version: 1.2.0
 message: "If you use rubam in academic work, please cite it as below."
 title: rubam
 abstract: >-
-  Pure-Rust BAM/VCF/BCF depth, pileup, variants and statistics with Python
-  bindings. Multi-threaded, with native wheels for Linux, macOS and Windows — no htslib, no WSL.
+  Rust library and Python package for alignment coverage, pileup and statistics
+  on BAM and CRAM, and for reading, querying and sorting VCF and BCF files.
 type: software
 authors:
   - given-names: Victor
     family-names: Marin
-version: 0.6.0
+version: 0.6.1
 date-released: 2026-12-27
 license: MIT
 repository-code: "https://github.com/victormar1/rubam"

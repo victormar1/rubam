@@ -1,26 +1,14 @@
-# `samtools depth` option compatibility — empirical matrix
+# Historical depth option comparison, May 2026
 
-**Generated:** 2026-05-13 against rubam release binaries (Windows
-`target/release/rubam-samtools.exe`, `target/release/rubam-depth.exe`)
-on WSL Ubuntu 22.04 with system samtools 1.13 (`apt`).
+This snapshot describes the binaries tested on 2026-05-13. For current
+`rubam-samtools depth` options, see the [command guide](../../docs/samtools_compatibility.md)
+and [CLI tests](../test_cli_samtools.py).
 
-> **Headline finding:** `rubam-samtools depth` is **not implemented**
-> as a subcommand. Every option below returns
-> `rubam-samtools: unknown subcommand "depth"` from the shadow CLI.
-> The depth functionality is shipped as a separate binary,
-> `rubam-depth`, with its own argv surface. The "samtools-compatible"
-> manuscript claim must therefore be qualified to the `rubam-depth`
-> binary, not the `rubam-samtools depth` shape.
-
-Fixture: `data/synthetic/synth_chr20_1Mb_30x.bam` (9.8 MB, single
-chromosome `chr20`, 1 Mb, 30x synthetic coverage, MAPQ 60, BQ 30).
-Region for every test: `chr20:1-1000`.
-
-Reproduction:
-
-```bash
-bash tests/samtools_depth_options/run_matrix.sh
-```
+The Windows binaries were invoked from WSL Ubuntu 22.04 and compared
+with samtools 1.13. At that time the dispatcher returned `unknown
+subcommand "depth"` for all eleven cases. The separate `rubam-depth`
+program accepted one interval as positional arguments. The observations
+below apply to that build.
 
 ## Status legend
 
@@ -44,7 +32,7 @@ unless explicitly marked "(via rubam-depth)".
 | `-q 13`      | no        | n/a                    | `unknown subcommand "depth"`. *Fallback:* `rubam-depth -q 13` is **exact** vs `samtools depth -a -q 13`. Note `rubam-depth`'s default is `-q 13`, samtools's is `-q 0`. |
 | `-Q 10`      | no        | n/a                    | `unknown subcommand "depth"`. *Fallback:* `rubam-depth -Q 10` is **exact** vs `samtools depth -a -Q 10`.                                |
 | `-r REGION`  | no        | n/a                    | `unknown subcommand "depth"`. *Fallback:* `rubam-depth` takes the region as 3 positional args (`<chrom> <start> <end>`) — same semantics, different shape. |
-| `-b BED`     | no        | n/a                    | `unknown subcommand "depth"`. **No `rubam-depth` equivalent**: only single-region invocation is supported. Manuscript must drop the BED claim. |
+| `-b BED`     | no        | n/a                    | `unknown subcommand "depth"`. **No `rubam-depth` equivalent**: only single-region invocation is supported. |
 | `-G 0x4`     | no        | n/a                    | `unknown subcommand "depth"`. **No `rubam-depth` equivalent**: no flag-filter knob; UNMAP/SECONDARY/etc. filtering not exposed.        |
 | `-d 100`     | no        | n/a                    | `unknown subcommand "depth"`. *Fallback:* `rubam-depth -d 100` is **exact** vs `samtools depth -a -d 100`.                              |
 | `-H`         | no        | n/a                    | `unknown subcommand "depth"`. **No `rubam-depth` equivalent**: rubam never emits a header row.                                         |
@@ -66,15 +54,3 @@ unless explicitly marked "(via rubam-depth)".
 - Per-option stdout/stderr captures: `tests/samtools_depth_options/results/`
 - Machine-readable summary TSV: `tests/samtools_depth_options/results/summary.tsv`
 - BED file used for `-b`: `tests/samtools_depth_options/results/region.bed`
-
-## Recommended manuscript phrasing
-
-Replace any claim of *"drop-in `samtools depth` replacement"* with:
-
-> rubam ships a standalone `rubam-depth` CLI that reproduces
-> `samtools depth -a` output byte-exactly on the canonical option
-> subset `{-a, -aa (within-region), -q, -Q, -r, -d}` for indexed BAMs.
-> The `-b`, `-G`, `-H`, `-o`, and multi-BAM input options of
-> `samtools depth` are **not** implemented; the depth subcommand of
-> the wider `rubam-samtools` shadow CLI is **not** wired in this
-> release.

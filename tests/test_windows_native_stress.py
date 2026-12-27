@@ -159,7 +159,7 @@ def test_relative_path_resolution():
 # ---------------------------------------------------------------------------
 @WINDOWS_ONLY
 def test_pathlib_path_object():
-    """**v0.3.2** (Wave 11): both `AlignmentFile(path)` AND the depth APIs
+    """Both `AlignmentFile(path)` and the depth APIs
     (`get_depths`, `get_depths_numpy`, `depth_chunks`) accept `pathlib.Path`
     natively. The PyO3 bindings take `std::path::PathBuf`, which derives
     `FromPyObject` over `os.PathLike`."""

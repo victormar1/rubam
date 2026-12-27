@@ -1,21 +1,37 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used)]
-//! rubam — Rust BAM library with two public surfaces.
+//! Read BAM alignments, calculate depth and work with indexed variant files.
 //!
-//!   - [`api`] — pure-Rust types ([`api::AlignmentFile`], [`api::AlignedSegment`],
-//!     [`api::Header`], [`api::Cigar`], [`api::Aux`], [`api::Error`]). External
-//!     Rust crates depend on these directly without pulling in pyo3.
+//! The default Rust build includes the BAM reader in [`api`], coverage routines
+//! in [`depth`] and file operations in [`tools`]. It requires Rust 1.91 or later.
+//! The optional `python` feature builds the extension used by the
+//! [Python package](https://pypi.org/project/rubam/).
 //!
-//!   - The `_rubam` Python extension module — pyo3-built classes for Python
-//!     (`rubam.AlignmentFile`, `rubam.AlignedSegment`, …) plus the original
-//!     batch helpers `get_depths`, `pileup_bases`, `count_reads`,
-//!     `flag_stats`, built with the `python` feature.
+//! # Count alignments in an indexed BAM
 //!
-//! [`tools`] holds the samtools and bcftools equivalents behind the
-//! `rubam-samtools` and `rubam-bcftools` executables.
+//! [`api::AlignmentFile::fetch`] takes a zero-based, half-open interval.
+//! This example counts all records overlapping the first 1,000 bases of `chr1`
+//! in the small indexed BAM shipped in the source archive.
 //!
-//! All BAM I/O goes through `noodles` — no `htslib`, no C dependency, builds
-//! natively on `x86_64-pc-windows-msvc` without WSL or vcpkg.
+//! ```
+//! use rubam::api::AlignmentFile;
+//!
+//! # fn main() -> rubam::api::Result<()> {
+//! let file = AlignmentFile::open("tests/fixtures/smoke.bam")?;
+//! let mut count = 0;
+//! for record in file.fetch("chr1", 0, 1_000)? {
+//!     record?;
+//!     count += 1;
+//! }
+//! assert_eq!(count, 50);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! For an unindexed BAM use [`api::AlignmentFile::records`]. For per-base
+//! coverage, [`depth::compute_depths_native`] takes **one-based inclusive**
+//! coordinates. See the [user guides](https://github.com/victormar1/rubam/tree/main/docs)
+//! for file formats, filters and command-line examples.
 
 #[cfg(feature = "python")]
 use pyo3::prelude::*;

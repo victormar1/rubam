@@ -35,7 +35,7 @@ pub fn calmd(input: &str, reference: &str, output: &str) -> PyResult<()> {
     .map_err(|e| PyIOError::new_err(format!("calmd: {e}")))
 }
 
-/// Pure-Rust entry point used by the rubam-samtools shadow CLI in Phase C.
+/// Recompute MD and NM from the reference sequences.
 /// Accepts an open BAM writer so the CLI can route output to stdout.
 pub fn calmd_native_to<W: std::io::Write>(
     input: &str,

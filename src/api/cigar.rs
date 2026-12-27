@@ -1,16 +1,16 @@
-//! Cigar — rust-htslib-compatible enum with the 9 SAM CIGAR ops.
+//! The nine SAM CIGAR operations.
 
 use noodles::sam::alignment::record::cigar::op::Kind;
 
-/// A single CIGAR operation. Variant names match `rust_htslib::bam::record::Cigar`
-/// for drop-in compatibility with HARMOS-style code that pattern-matches:
+/// One CIGAR operation with its length. Sum operations that consume the
+/// reference to calculate the reference span, including skips and deletions.
 ///
-/// ```ignore
-/// match op {
-///     Cigar::Match(n)    => ref_pos += n as u64,
-///     Cigar::RefSkip(n)  => ref_pos += n as u64,
-///     ...
-/// }
+/// ```
+/// use rubam::api::Cigar;
+///
+/// let ops = [Cigar::SoftClip(2), Cigar::Match(10), Cigar::Del(3)];
+/// let span: u32 = ops.iter().filter(|op| op.consumes_reference()).map(Cigar::len).sum();
+/// assert_eq!(span, 13);
 /// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Cigar {

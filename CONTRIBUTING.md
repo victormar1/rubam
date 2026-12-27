@@ -1,133 +1,89 @@
 # Contributing to rubam
 
-Thanks for considering a contribution. This file collects the
-non-obvious things you need to know before writing code for rubam.
+For installation as a user, start with the [Python guide](docs/README.md)
+or [Rust walkthrough](docs/rust.md). The steps below build the repository.
 
-## Quick start
+## Build a checkout
 
-```bash
-# Clone + build (Windows, Linux, macOS — same recipe)
+Use Rust 1.91 or later with a working linker. CPython 3.11 is the version
+used for the upstream pysam comparisons. Start in a shell without another
+active virtual environment. If Conda is active, run `conda deactivate`
+before activating the project environment.
+
+```sh
 git clone https://github.com/victormar1/rubam
 cd rubam
-
-# Use a virtualenv: `maturin develop` requires one.
 python -m venv .venv
-# Linux/macOS:  source .venv/bin/activate
-# Windows:      .venv\Scripts\activate
-pip install maturin pytest numpy
-
-maturin develop --release      # builds + installs the extension into the venv
-
-# Test
-python -m pytest                          # Python test suite
-cargo test --release --no-default-features  # pure-Rust `api` tests
 ```
 
-`numpy` is only needed for the `get_depths_numpy` return path; everything
-else works without it.
+Activate the environment with `. .venv/bin/activate` on Linux or macOS,
+or `.\.venv\Scripts\Activate.ps1` in PowerShell. From the repository root,
+build both the CLI programs and the editable Python extension.
 
-## Project structure
-
-```
-src/
-├── lib.rs                       pyo3 module entry
-├── alignment.rs                 BAM read/write pyclasses
-├── api/                         Public pure-Rust crate API (no pyo3)
-│   ├── mod.rs
-│   ├── alignment_file.rs
-│   ├── aligned_segment.rs
-│   ├── aux_data.rs              ★ NOT aux.rs — see below
-│   ├── cigar.rs
-│   ├── error.rs
-│   └── header.rs
-├── common.rs                    shared BAM I/O + tolerant header reader
-├── variant.rs                   VCF/BCF read+write pyclasses
-├── tools/                       Rust ports of samtools/bcftools subcommands
-│   ├── samtools side: sort, index, view, merge, flagstat, idxstats,
-│   │   calmd, faidx
-│   └── bcftools/: view, norm, concat, query, index, sort, stats
-└── bin/                         Standalone shadow CLI binaries
-    ├── samtools.rs
-    └── bcftools.rs
-
-tests/                           Rust integration tests + Python tests
-fuzz/                            cargo-fuzz targets
-docs/                            Compatibility / conformance matrices
+```sh
+python -m pip install maturin pytest numpy
+cargo build --release --locked --bins --no-default-features
+maturin develop --release --locked
+python -m rubam.smoke_test
 ```
 
-## Windows-reserved filenames — read this first
+The default Cargo build works without Python. Maturin enables the
+`python` feature through [pyproject.toml](pyproject.toml). Rebuild the
+extension after changing Rust. If you use a custom `CARGO_TARGET_DIR`,
+point `RUBAM_SAMTOOLS_BIN` and `RUBAM_BCFTOOLS_BIN` at the release
+executables for CLI tests.
 
-The following filenames cannot be used on Windows because they are
-reserved at the kernel level by Win32:
+## Run checks
 
-```
-aux  con  prn  nul
-com1 com2 com3 com4 com5 com6 com7 com8 com9
-lpt1 lpt2 lpt3 lpt4 lpt5 lpt6 lpt7 lpt8 lpt9
-```
-
-This applies even with extensions: `aux.rs` cannot be `git add`-ed on
-Windows MSVC. **Workaround:** rename the file with a suffix or alternate
-name; the exported Rust type can keep its original name. We did this for
-`aux.rs` → `aux_data.rs`; the exported type is still `pub struct Aux`.
-If you add a file with one of the reserved stems, CI fails on the Windows
-runner.
-
-## Standalone CLI binaries
-
-The shadow CLIs (`rubam-samtools`, `rubam-bcftools`, `rubam-depth`,
-`rubam-synth-bam`) must be built **without** the default `python` feature
-so they do not link pyo3 / the Python runtime (no `python3.dll` dependency
-on Windows):
-
-```bash
-cargo build --release --bins --no-default-features
+```sh
+cargo fmt --check
+cargo test --locked --release --no-default-features
+cargo doc --locked --no-default-features --no-deps --lib
+python -m pytest -ra
 ```
 
-## Build gotcha (Conda + venv)
+The last command reports skipped cases. Install optional packages for the
+paths you change, including pandas, PyArrow or Polars for table exports.
+On Linux or macOS with CPython 3.11, install `pysam==0.24.1` for comparisons.
+Keep the upstream import separate from the rubam alias. The
+[upstream workflow](.github/workflows/pysam-compat.yml) runs pysam's own
+tests in an isolated environment. The [wheel workflow](.github/workflows/wheel-smoke-test.yml)
+tests installed packages outside the checkout.
 
-If both a Conda environment and a project venv are active, maturin errors
-with `Both VIRTUAL_ENV and CONDA_PREFIX are set.` Unset Conda first:
+## Where to make changes
 
-```bash
-unset CONDA_PREFIX CONDA_DEFAULT_ENV CONDA_SHLVL CONDA_PYTHON_EXE
-maturin develop --release
-```
+| Area | Source | Useful checks |
+|---|---|---|
+| Rust BAM API and coverage | [src/api](src/api), [src/depth.rs](src/depth.rs) | Cargo tests and Rust examples |
+| Main Python readers | [src/alignment.rs](src/alignment.rs), [src/variant.rs](src/variant.rs), [rubam](rubam) | [Alignment](tests/test_alignment_file.py), [CRAM](tests/test_cram_interfaces.py), [variants](tests/test_variant_streaming.py) |
+| pysam interface and codecs | [rubam/compat](rubam/compat), [src/compat](src/compat), [src/hts](src/hts) | [Compatibility guide](docs/pysam_compatibility_matrix.md) |
+| Native commands | [src/tools](src/tools), [src/bin](src/bin) | [samtools](docs/samtools_compatibility.md), [bcftools](docs/bcftools_compatibility.md) |
+| Parser checks | [fuzz](fuzz/README.md) | Separate nightly workflow |
 
-## Test fixtures
+Keep paths portable. Windows reserves `aux`, `con`, `prn`, `nul`,
+`com1`–`com9` and `lpt1`–`lpt9` even with extensions. Use a descriptive
+filename such as `aux_data.rs`.
 
-- `tests/example.bam` — small BAM used for integration tests, committed.
-- `tests/fixtures/smoke.bam` — bundled BAM exercised by the write-path and
-  pysam-parity tests, committed.
-- `tests/data/harmos_compat.bam` — fixture for the public Rust API contract
-  tests, committed.
-- `tests/data/validation_3sample_100rec.vcf.gz` — synthetic 3-sample VCF
-  for the cross-tool validation tests, committed.
+## Fixtures and privacy
 
-Optional large datasets (e.g. NA12878 CRAM + GRCh38 reference) are not
-bundled; point `RUBAM_TEST_CRAM` / `RUBAM_TEST_REF` at local copies to
-exercise the CRAM path, otherwise those tests skip.
+Reuse [the smoke BAM](tests/fixtures/smoke.bam) or generate a small synthetic
+fixture. The optional `RUBAM_TEST_CRAM` and `RUBAM_TEST_REF` variables
+select a local CRAM and reference for additional tests. Keep private data,
+headers, sample identifiers, local paths and captured logs out of commits,
+packages and public reports. See the [security policy](SECURITY.md) for
+private reporting.
 
-## Pull requests
+## Submit changes
 
-- Branch off `main`.
-- Run `cargo test --no-default-features`, `cargo fmt`, and `pytest` before
-  submitting.
-- Add a CHANGELOG.md entry (Unreleased section) for any user-visible change.
-- For breaking changes, document the migration path in CHANGELOG.md.
+- Branch from `main`. Add a regression test for a fix and update the
+  [guide](docs/README.md) for changed behavior.
+- Run the checks above. Report any platform or dependency exclusions.
+- Use `cargo fmt` defaults and four-space Python indentation. Type hints
+  are welcome. Write an imperative commit subject of at most 72 characters
+  and explain the reason in the body.
+- Add user-visible changes under **Unreleased** in the [changelog](CHANGELOG.md).
+  The project follows SemVer from 0.3.0. Breaking changes in the 0.x series
+  require a minor release and migration instructions.
 
-## Code style
-
-- Rust: `cargo fmt` defaults.
-- Python: 4-space indent, type hints encouraged.
-- Commit messages: imperative, ≤ 72 chars first line. Body explains the
-  why, not the what.
-
-## Versioning
-
-semver from v0.3.0 onward. v0.x can ship breaking changes between minor
-versions but each must be flagged in CHANGELOG.md with a migration path.
-
-## License
-
-MIT. By contributing you agree to license your contribution under MIT.
+By contributing you agree to license your contribution under the
+[MIT license](LICENSE).

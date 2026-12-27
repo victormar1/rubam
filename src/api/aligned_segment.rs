@@ -1,13 +1,13 @@
-//! AlignedSegment — single BAM record with HARMOS-shaped accessors.
+//! Coordinates, sequence, flags and auxiliary tags for a BAM record.
 
 use noodles::bam;
 
 use super::cigar::Cigar;
 use super::error::{Error, Result};
 
-/// A single BAM alignment record. Constructed by `AlignmentFile::records()`.
-///
-/// Shape mirrors `rust_htslib::bam::Record` for HARMOS drop-in.
+/// One BAM record with a shared reference dictionary.
+/// Check [`Self::is_unmapped`] separately from [`Self::pos`]. A record can
+/// carry a reference position even when it has no alignment.
 pub struct AlignedSegment {
     pub(crate) record: bam::Record,
     pub(crate) header: super::header::Header,
@@ -25,8 +25,7 @@ impl AlignedSegment {
         self.record.name().map(|n| n.as_ref()).unwrap_or(b"")
     }
 
-    /// Reference sequence ID (TID). Returns `-1` for unmapped reads or
-    /// records without a reference sequence.
+    /// Reference sequence ID (TID), or `-1` if missing or invalid.
     pub fn tid(&self) -> i32 {
         match self.record.reference_sequence_id() {
             Some(Ok(id)) => id as i32,
@@ -34,7 +33,7 @@ impl AlignedSegment {
         }
     }
 
-    /// 0-based start position. Returns `-1` for unmapped reads.
+    /// Zero-based start position, or `-1` if missing or invalid.
     pub fn pos(&self) -> i64 {
         match self.record.alignment_start() {
             Some(Ok(p)) => (p.get() as i64) - 1,
@@ -55,14 +54,14 @@ impl AlignedSegment {
         self.record.sequence().len()
     }
 
-    /// Sequence as a byte buffer (`&[u8]` of `b'A'`/`b'C'`/`b'G'`/`b'T'`/`b'N'`).
+    /// Borrow the sequence. [`SeqBytes::as_bytes`] allocates the decoded bases.
     pub fn seq(&self) -> SeqBytes<'_> {
         SeqBytes {
             record: &self.record,
         }
     }
 
-    /// Per-base quality scores in **raw phred** (0-93), NOT ASCII +33.
+    /// Per-base quality scores as raw Phred values.
     pub fn qual(&self) -> Vec<u8> {
         self.record.quality_scores().iter().collect()
     }
@@ -112,12 +111,8 @@ impl AlignedSegment {
 
     // ---------- CIGAR ---------- //
 
-    /// Iterator over CIGAR ops as `Cigar` enum variants (HARMOS-style match-
-    /// friendly). Yields `Result` because CIGAR decoding can fail on
-    /// malformed BAMs.
-    ///
-    /// Note: ops are decoded eagerly into a `Vec` to avoid lifetime issues
-    /// with noodles' Cigar temporary under Rust 2024 capture rules.
+    /// Decode all operations, then iterate over the [`Cigar`] values.
+    /// Each malformed operation produces an error in the iterator.
     pub fn cigar(&self) -> impl Iterator<Item = Result<Cigar>> + '_ {
         let ops: Vec<Result<Cigar>> = self
             .record
@@ -164,15 +159,13 @@ impl AlignedSegment {
     }
 }
 
-/// Borrowed view over the read's sequence bytes. `as_bytes()` returns a
-/// freshly allocated `Vec<u8>`; `iter()` yields each base as ASCII without
-/// allocating.
+/// A borrowed view of the read sequence. The length is available without decoding.
 pub struct SeqBytes<'a> {
     record: &'a bam::Record,
 }
 
 impl<'a> SeqBytes<'a> {
-    /// Materialize the sequence as a `Vec<u8>` of ASCII bases (`A`/`C`/`G`/`T`/`N`).
+    /// Decode BAM sequence symbols into a newly allocated byte vector.
     pub fn as_bytes(&self) -> Vec<u8> {
         let seq = self.record.sequence();
         let n = seq.len();

@@ -1,4 +1,4 @@
-//! Per-base depth: single-region (`get_depths`) and batched (`get_depths_regions`).
+//! Measure depth at one-based positions in an indexed BAM or CRAM.
 
 use std::sync::Arc;
 
@@ -390,9 +390,10 @@ pub fn get_depths_regions(
     })
 }
 
-/// Pure-Rust depth computation, no pyo3 dependency. Used by the
-/// `rubam-depth` binary for fair benchmarks where every byte of output is
-/// produced by Rust (no Python in the hot path).
+/// Calculate depth over a one-based inclusive interval.
+/// Returns the sampled positions and a count for each position, including zeros.
+/// Use `step = 1` for every base. Supply the matching FASTA for CRAM files
+/// with an external reference.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_depths_native(
     bam_path: &str,

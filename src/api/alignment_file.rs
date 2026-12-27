@@ -20,8 +20,7 @@ pub struct AlignmentFile {
 }
 
 impl AlignmentFile {
-    /// Open a BAM by path. Auto-detects BGZF compression. Does **not** require
-    /// a `.bai` / `.csi` index — HARMOS iterates linearly, no random access.
+    /// Open a BAM and read its header. Sequential access works without an index.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref().to_owned();
         crate::common::warn_if_truncated(&path);
@@ -45,6 +44,12 @@ impl AlignmentFile {
     ) -> Result<impl Iterator<Item = Result<AlignedSegment>>> {
         self.fetch_with_index(contig, start, end, None)
     }
+
+    /// Query the zero-based interval `[start, end)` using a specific index.
+    ///
+    /// Pass `Some(path)` for a custom index or `None` for automatic discovery.
+    /// Use the `.csi` extension for CSI. Other explicit paths are read as BAI.
+    /// The iterator owns a separate reader and may report later decoding errors.
     pub fn fetch_with_index(
         &self,
         contig: &str,
@@ -104,8 +109,8 @@ impl AlignmentFile {
     }
 
     /// Iterator over alignment records. A read error is returned once and ends
-    /// the iteration: the stream position is unknown past it. Handle it rather
-    /// than calling `.flatten()`, which would hide a truncated input.
+    /// the iteration. Propagate it with `?`. Calling `.flatten()` would silently
+    /// discard the error and hide a truncated input.
     pub fn records(&mut self) -> Records<'_> {
         Records {
             reader: &mut self.reader,

@@ -1,156 +1,81 @@
-# Wheel smoke test
+# Verify a Python wheel
 
-**Last updated: 2026-05-14 (against rubam v0.3.2).**
+A source checkout can hide a missing extension or package file. Use a fresh
+environment outside the checkout to test what users install. A compatible
+wheel needs neither a Rust compiler nor a separate HTS tool installation.
 
-## Purpose
+## Check the published package
 
-The `wheel-smoke-test.yml` workflow proves that the **built wheel** is
-functional in a clean environment, not just the source tree on a
-developer's machine.
-
-The standard CI (`integration.yaml`) runs `maturin develop` and then
-`pytest` *inside the source checkout*. That validates the code, but it
-does not catch packaging regressions where the wheel is missing a file,
-ships an unusable extension module, or fails to import in a fresh venv.
-
-This workflow adds that missing layer:
-
-1. **`build` job** — uses `PyO3/maturin-action` to build the wheel on
-   each target OS. Since `rubam` uses `pyo3` with `abi3-py38`, *one
-   wheel per OS* covers all of Python 3.8 - 3.13.
-2. **`smoke` job** (depends on `build`) — on each OS:
-   * downloads the matching wheel artifact,
-   * creates a brand-new virtualenv via `python -m venv`,
-   * installs the wheel with `pip install <wheel>`,
-   * runs `python -m rubam.smoke_test` from a scratch directory with
-     `PYTHONPATH=""`, so the rubam source tree (if any) cannot shadow
-     the installed package.
-
-## What the smoke test does
-
-`rubam/smoke_test.py`:
-
-1. `import rubam` and print `rubam.__version__`.
-2. Locate the bundled `tests/fixtures/smoke.bam` via
-   `importlib.resources` (with a filesystem fallback).
-3. Call `rubam.get_depths(bam_path, "chr1", 100, 500)`.
-4. Assert the returned `positions` and `depths` arrays are non-empty
-   and that at least one position has non-zero depth.
-5. Exit 0 on success.
-
-## OS matrix
-
-| OS               | Wheel target                               |
-|------------------|--------------------------------------------|
-| `ubuntu-latest`  | `manylinux_x_y_x86_64` (built in a container) |
-| `windows-latest` | `win_amd64`                                |
-| `macos-latest`   | `macosx_*_arm64` (Apple Silicon)            |
-| `macos-13`       | `macosx_*_x86_64` (Intel)                  |
-
-`macos-13` is kept explicitly because `macos-latest` is now ARM-only.
-Both macOS wheels are needed if we want to publish Intel + Apple Silicon
-binaries.
-
-## Running locally
-
-```bash
-# 1. Build a wheel.
-maturin build --release --out dist
-
-# 2. Create a clean venv anywhere outside the source tree.
-cd /tmp
-python -m venv smoke-venv
-source smoke-venv/bin/activate   # Windows: .\smoke-venv\Scripts\activate
-
-# 3. Install the wheel and run the smoke test.
-pip install /path/to/rubam/dist/rubam-*.whl
-cd $TMPDIR   # or any directory that is NOT the rubam source root
-PYTHONPATH="" python -m rubam.smoke_test
+```sh
+python -m pip install --only-binary=:all: "rubam==0.6.1"
+python -I -m rubam.smoke_test
+rubam doctor
 ```
 
-Expected output:
+`--only-binary=:all:` makes pip report a missing wheel instead of building
+from source. To test a local build, replace the package requirement with the
+path to one matching `.whl` file. Use a new environment for each build.
 
-```
-rubam version: 0.3.2
-smoke bam: /.../tests/fixtures/smoke.bam
+A successful run ends with
+
+```text
 sampled 401 positions, max depth = 10
 smoke test OK
 ```
 
-## Fixture
+The first line reflects the bundled fixture. The test itself checks that the
+arrays are nonempty, have equal length and contain positive coverage. It also
+prints the loaded version and fixture path. Remove local paths before sharing logs.
 
-`tests/fixtures/smoke.bam` is a tiny synthetic BAM (50 reads, 5x
-coverage over 1 kb on `chr1`, ~2 KB on disk). It is generated with the
-`rubam-synth-bam` binary:
+## What runs
 
-```bash
-cargo build --release --bin rubam-synth-bam
-./target/release/rubam-synth-bam \
-    --output tests/fixtures/smoke.bam \
-    --chrom chr1 --length 1000 \
-    --coverage 5 --read-length 100 --seed 42
-```
+[`rubam.smoke_test`](../rubam/smoke_test.py) loads the native extension and
+resolves `tests/fixtures/smoke.bam` relative to the installed package. The
+wheel also includes its BAI. This synthetic file contains 50 reads on a
+1,000-base `chr1`.
 
-Both `smoke.bam` and the auto-generated `smoke.bam.bai` index are
-committed so the workflow does not need to regenerate them.
+1. `get_depths` samples positions 100 through 500 inclusive.
+2. The test writes a temporary single-record VCF. The compatibility layer
+   converts it to BGZF VCF with `view` and builds a TBI with `index -t`.
+3. An indexed query of `[2, 3)` finds the record at position 3. The formatted
+   `query` output must be `c:3`, a tab, `v1` and a newline.
 
-## CI status
+All three bcftools calls request `native_only=True`. The test exercises
+installation, data files and a small set of native operations. The
+[upstream pysam suite](alpha.md#pysam-compatibility-checks) and
+[VCF comparisons](vcf_conformance_matrix.md) cover other cases.
 
-The workflow YAML at `.github/workflows/wheel-smoke-test.yml` runs the
-4-OS matrix on every push to `main` and on every release tag. It has
-**not yet been exercised on GitHub Actions** because the v0.3.x
-development happens on a fork that is not pushed to a GitHub remote
-(local-only tags per the project's release policy). What has been
-verified:
+## Platforms and continuous integration
 
-- **Locally on Windows** (the only OS the author has access to): the
-  full smoke pipeline runs end-to-end — `maturin develop --release` →
-  fresh `python -m venv` outside the source tree → `pip install` of
-  the just-built wheel → `python -m rubam.smoke_test` reports
-  `rubam version: 0.3.2 / sampled 401 positions, max depth = 10 / smoke test OK`.
-- **YAML syntax + step graph** validated by parsing the workflow file
-  (`python -c "import yaml; yaml.safe_load(...)"`).
-- The job graph (build → smoke with `needs:`) is reviewed for
-  correctness; the smoke step explicitly `cd`s out of the source tree
-  before running, so the installed wheel is the only `rubam` on the
-  Python import path.
+The [wheel workflow](../.github/workflows/wheel-smoke-test.yml) builds three
+`cp38-abi3` wheels with locked dependencies. It cleans the wheel metadata,
+then installs each artifact in a fresh virtual environment for each listed
+interpreter. The test runs away from the source with `PYTHONPATH` cleared.
 
-The macOS-arm64 and macOS-13-x86_64 cells of the matrix have **not**
-been verified locally either — the author has no Mac. They will be
-verified the first time this repository is pushed to GitHub and the
-workflow runs.
+| Wheel | Hosted test platform | CPython versions | Installs |
+|---|---|---|---:|
+| manylinux x86-64 | Ubuntu 24.04 | 3.8–3.13 | 6 |
+| Windows AMD64 | Windows 2022 for 3.8, Windows latest for the others | 3.8–3.13 | 6 |
+| macOS universal2 | Apple Silicon | 3.9–3.13 | 5 |
 
-## Windows linkage status of the CLI wrapper binaries
+The macOS wheel contains arm64 and x86-64 code. This matrix does not run
+on an Intel Mac or exercise Python 3.8 on macOS. The `cp38` baseline names
+the stable ABI used for the extension. It does not imply a test on every
+newer interpreter.
 
-The `rubam-samtools`, `rubam-bcftools`, `rubam-depth` and
-`rubam-synth-bam` binaries are built with
-`cargo build --release --no-default-features`, which excludes
-the optional `python` feature (and therefore the pyo3 / numpy
-dependencies) from the binary image. They run on stock Windows
-without `python3.dll` on `PATH`. The Python extension module
-(`rubam._rubam`) is built with the default features ON via
-`maturin build` / `maturin develop`. Pytest suite on Windows 11
-Pro: 189 passed, 1 skipped, 2 xfailed (the xfails are the
-documented unsupported-codec CRAM cases).
+The [0.6.0 run](https://github.com/victormar1/rubam/actions/runs/52097249266)
+completed all three builds and 17 installations. The
+[current workflow runs](https://github.com/victormar1/rubam/actions/workflows/wheel-smoke-test.yml)
+cover pushes to `main` and `validation/release-*`, pull requests to `main`
+and manual runs. The [release workflow](../.github/workflows/release.yml)
+builds separate artifacts on a version tag. Check the published files too.
 
-## `pyproject.toml` wheel-include (applied in v0.3.2)
+## Troubleshooting
 
-For the smoke test to find `smoke.bam` from an installed wheel, the
-fixture must be shipped inside the wheel. The required `include`
-directive under `[tool.maturin]` was applied in v0.3.2:
-
-```toml
-[tool.maturin]
-bindings = "pyo3"
-module-name = "rubam._rubam"
-features = ["pyo3/extension-module", "pyo3/abi3-py38"]
-include = [
-    { path = "tests/fixtures/smoke.bam",     format = "wheel" },
-    { path = "tests/fixtures/smoke.bam.bai", format = "wheel" },
-]
-```
-
-Verified locally: `maturin develop --release` produces a wheel
-carrying `tests/fixtures/smoke.bam` and `.bai`, and
-`python -m rubam.smoke_test` runs against the installed package
-reporting `rubam version: 0.3.2 ... smoke test OK`.
+| Symptom | Check |
+|---|---|
+| pip cannot find a matching distribution | Check the interpreter, architecture and pip version with `python -m pip debug --verbose`. If a wheel is unavailable, see the [source build](https://github.com/victormar1/rubam/blob/main/CONTRIBUTING.md) |
+| The import points to the checkout | Run `python -I -c "import rubam; print(rubam.__file__)"` from a new environment. An editable installation can still point to the source |
+| Extension and distribution versions differ | Run `rubam doctor`. Rebuild an editable installation or reinstall the intended wheel in that interpreter |
+| The BAM fixture is missing | Check `python -m pip show -f rubam` for both `smoke.bam` and `smoke.bam.bai`. Verify the wheel includes in [pyproject.toml](../pyproject.toml) |
+| A standalone command is missing | pip supplies `rubam`. Install the [Rust binaries](rust.md#install-the-commands) separately for `rubam-samtools` and `rubam-bcftools` |

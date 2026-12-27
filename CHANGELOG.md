@@ -6,6 +6,22 @@ versioning follows [SemVer](https://semver.org/) starting at v0.3.0.
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-27
+
+This documentation release keeps the runtime behavior and dependencies
+of 0.6.0. [Start with the README](https://github.com/victormar1/rubam/blob/v0.6.1/README.md)
+or [choose a guide](https://github.com/victormar1/rubam/tree/v0.6.1/docs).
+
+- Try the Python examples for depth, indexed VCF and BCF queries, and
+  regional export. Check coordinates, filters and sample metadata before
+  comparing or sharing results.
+- Follow the [Rust walkthrough](https://github.com/victormar1/rubam/blob/v0.6.1/docs/rust.md)
+  to install the commands or add rubam to a Cargo project and count
+  records in a synthetic BAM.
+- Check the separate command interfaces, CRAM reference requirements,
+  wheel platforms and [migration notes](https://github.com/victormar1/rubam/blob/v0.6.1/docs/regressions.md).
+  Historical benchmarks now have their own page.
+
 ## [0.6.0] - 2026-12-27
 
 This release streams regional variant queries, sorts large files on disk and

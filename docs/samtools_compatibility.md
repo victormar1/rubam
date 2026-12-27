@@ -1,11 +1,39 @@
-# Native commands in 0.6.0
+# Alignment commands in 0.6.1
+
+[Guide index](README.md) · [Installing the standalone commands](rust.md#install-the-commands)
+
+## Choose the interface
+
+- `rubam-samtools` is the standalone Rust program. This page lists its
+  options. It runs without a Python environment or an external samtools.
+- `rubam.tools` exposes file operations as Python functions. Use
+  `rubam.get_depths` for a dense depth vector.
+- `rubam.compat.pysam.samtools` accepts pysam-style command arguments.
+  Its in-process implementation handles selected options of `cat`,
+  `depth`, `faidx`, `flagstat`, `fqidx`, `head`, `idxstats`, `index`,
+  `merge`, `mpileup`, `quickcheck`, `sort` and `view`. Unsupported
+  requests can invoke samtools on `PATH`. `RUBAM_SAMTOOLS` selects an
+  explicit executable when external commands are allowed.
+- `rubam.samtools` is a separate subprocess interface. Use the
+  [native-only setting](bcftools_compatibility.md#running-without-external-tools)
+  to prevent external execution.
+
+To capture text in Python and require in-process execution, use
+
+```python
+from rubam.compat import pysam
+
+report = pysam.samtools.flagstat("sample.bam", native_only=True)
+print(report, end="")
+```
+
+## Standalone depth
 
 An unknown option or value is an error with exit code 2.
 
 `rubam-samtools depth` accepts a single indexed BAM or CRAM. It writes one row
 per selected position with tab-separated reference, one-based position and
-depth. The native executable runs without an external samtools installation.
-See [installation and API limits](alpha.md).
+depth. See [reader and reference requirements](alpha.md#cram-reader-contracts).
 
 ```sh
 rubam-samtools depth -q 13 -Q 0 -a -r chr1:1-100 in.bam
@@ -44,7 +72,7 @@ generic `rubam.samtools` subprocess interface remains a separate API.
 | `view -b -q 30 -F 0x904 -o out.bam in.bam chr1:1-100` | Filter by region, MAPQ and flags. SAM on stdout, or BAM with `-b` or a named output. `-c` counts, `-h` adds the header |
 | `sort -o out.bam in.bam`, `index in.bam` | Coordinate sort, then BAI, or CSI with `-c` |
 | `merge -o out.bam a.bam b.bam` | Merge sorted BAMs with the same references. `-f` replaces an output |
-| `flagstat`, `idxstats` | Same text as samtools |
+| `flagstat`, `idxstats` | Report flag totals or counts by reference in samtools format |
 | `calmd in.bam ref.fa` | Recompute NM and MD |
 | `faidx ref.fa chr1:1-20` | Index an uncompressed FASTA and retrieve a subsequence |
 | `fastq -1 R1.fq.gz -2 R2.fq.gz -s single.fq in.bam` | Restore primary reads in sequencing orientation. Provide name-collated input for singleton detection |

@@ -55,7 +55,7 @@ pub fn flagstat_py(input: &str) -> PyResult<String> {
         .map_err(|e| PyIOError::new_err(format!("flagstat: non-UTF-8 output: {e}")))
 }
 
-/// Pure-Rust entry point used by the rubam-samtools shadow CLI in Phase C.
+/// Count records by flag and QC status.
 /// Writes the 16 lines of samtools flagstat to `out`.
 pub fn flagstat_native<W: Write>(input: &str, out: &mut W) -> io::Result<()> {
     let c = count(input)?;

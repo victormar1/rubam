@@ -16,8 +16,8 @@ Tested dimensions
 * symbolic ALT, breakend strings and phased polyploid calls
 
 The suite is intentionally skipped wholesale when ``pysam`` is not
-importable -- e.g. on Windows where pysam ships no wheel. The CI matrix runs
-this file under WSL/Linux where pysam is available.
+importable -- e.g. on Windows where pysam ships no wheel. CI compares against
+pysam 0.24.1 on Linux and macOS with CPython 3.11.
 """
 
 from __future__ import annotations
@@ -194,7 +194,7 @@ def test_phased_gt_tuple_parity():
 
 
 def test_phased_gt_flag_exposed():
-    """**v0.3.2**: VariantSample.phased now exposed (closes the v3 xfail)."""
+    """Compare VariantSample.phased with pysam."""
     rrecs, _ = _open_both("phased_gt.vcf")
     s_phased = rrecs[0].samples["SAMP1"]
     s_unphased = rrecs[0].samples["SAMP2"]
@@ -210,7 +210,7 @@ def test_phased_gt_flag_exposed():
 
 
 def test_info_read_side_parity():
-    """**v0.3.2**: VariantRecord.info getter now exposed (closes v3 xfail).
+    """Compare VariantRecord.info with pysam.
 
     Compares the set of INFO keys with pysam. Value-level type parity is
     looser than the strict pysam dict equality the v3 xfail implied, because
@@ -242,7 +242,7 @@ def test_info_read_side_parity():
 
 
 def test_info_number_A_round_trip():
-    """**v0.3.2**: Number=A INFO fields parsed as tuple on the rubam side.
+    """Number=A INFO fields parsed as tuple on the rubam side.
 
     Note: the underlying VCF stores AF as Type=Float which round-trips through
     f32; the tuple compares with tolerance rather than exact equality.
